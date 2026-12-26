@@ -1,0 +1,121 @@
+# -*- coding: utf-8 -*-
+"""Health check operators: select stretched/out-of-bounds faces & one-click repair."""
+
+import bpy
+import bmesh
+
+from ..core.layout_service import get_layout, build_sheet_layout_map
+from ..core.health_checker import check_object_trim_health
+from ..core.slice_engine import apply_trim_sync_to_object
+from ..viewport.batch_cache import mark_dirty
+from ..utils.uv_compat import tag_redraw_all
+
+
+class TSS_OT_select_issues(bpy.types.Operator):
+    bl_idname = "tss.select_issues"
+    bl_label = "选中异常面"
+    bl_description = "立即在编辑模式下选中所有出现贴图拉伸、越界或 UV 压扁的面"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        obj = context.active_object
+        if obj is None or obj.type != "MESH":
+            self.report({"WARNING"}, "请先选中一个网格模型")
+            return {"CANCELLED"}
+
+        if obj.mode != "EDIT":
+            bpy.ops.object.mode_set(mode="EDIT")
+
+        props = context.scene.tss_settings
+        layout = get_layout(scene=context.scene)
+        sheet_layouts = build_sheet_layout_map(scene=context.scene)
+        report = check_object_trim_health(
+            obj,
+            layout,
+            tolerance=float(props.drift_tolerance) / 100.0,
+            uv_layer_name=props.target_uv_layer,
+            keep_uv_in_01=props.keep_uv_in_01,
+            sheet_layouts=sheet_layouts,
+        )
+        if not report["ok"]:
+            self.report({"WARNING"}, report["error"])
+            return {"CANCELLED"}
+        issues = set(report.get("issue_face_indices", []))
+
+        bm = bmesh.from_edit_mesh(obj.data)
+        for f_idx, f in enumerate(bm.faces):
+            f.select = (f_idx in issues)
+        bm.select_flush_mode()
+        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+        mark_dirty()
+        tag_redraw_all(context)
+
+        if not issues:
+            self.report({"INFO"}, "太棒了，当前模型没有任何异常面")
+        else:
+            self.report({"WARNING"}, f"已选中 {len(issues)} 个异常面，可直接点击“一键修好”")
+        return {"FINISHED"}
+
+
+class TSS_OT_fix_issues(bpy.types.Operator):
+    bl_idname = "tss.fix_issues"
+    bl_label = "一键修好"
+    bl_description = "按规则修复当前模型的异常面，单块平铺会按区块尺寸缩放独立矩形面"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        obj = context.active_object
+        if obj is None or obj.type != "MESH":
+            self.report({"WARNING"}, "请先选中一个网格模型")
+            return {"CANCELLED"}
+
+        props = context.scene.tss_settings
+        layout = get_layout(scene=context.scene)
+        sheet_layouts = build_sheet_layout_map(scene=context.scene)
+        report = check_object_trim_health(
+            obj,
+            layout,
+            tolerance=float(props.drift_tolerance) / 100.0,
+            uv_layer_name=props.target_uv_layer,
+            keep_uv_in_01=props.keep_uv_in_01,
+            sheet_layouts=sheet_layouts,
+        )
+        if not report["ok"]:
+            self.report({"WARNING"}, report["error"])
+            return {"CANCELLED"}
+        issues = report.get("issue_face_indices", [])
+        if not issues:
+            self.report({"INFO"}, "当前没有需要修复的异常面")
+            return {"FINISHED"}
+
+        res = apply_trim_sync_to_object(
+            obj,
+            layout,
+            face_indices=issues,
+            remainder_mode=props.remainder_mode,
+            repeat_mode=props.repeat_mode,
+            anchor_mode=props.anchor_mode,
+            uv_layer_name=props.target_uv_layer,
+            strip_scale_mode=props.strip_scale_mode,
+            keep_uv_in_01=props.keep_uv_in_01,
+            sheet_layouts=sheet_layouts,
+        )
+        mark_dirty()
+        tag_redraw_all(context)
+        if not res.get("ok"):
+            self.report({"WARNING"}, res.get("error", "修复失败"))
+            return {"CANCELLED"}
+        after = check_object_trim_health(
+            obj, layout, float(props.drift_tolerance) / 100.0, props.target_uv_layer,
+            props.keep_uv_in_01, sheet_layouts)
+        if not after.get("healthy"):
+            self.report({"WARNING"}, f"复检仍有 {len(after['issue_face_indices'])} 个异常面，请检查尺寸和密度")
+            return {"FINISHED"}
+        self.report({"INFO"}, f"已自动修复 {res['mapped_faces']} 个面（重切 {res['new_cut_edges']} 条线）")
+        return {"FINISHED"}
+
+
+CLASSES = (
+    TSS_OT_select_issues,
+    TSS_OT_fix_issues,
+)

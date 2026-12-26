@@ -1,0 +1,333 @@
+{
+  "schema_version": "1.3",
+  "python_module": "trim_sheet_studio.ai_bridge.api",
+  "tools": [
+    {
+      "name": "list_trim_sheets",
+      "description": "List all Trim Sheet texture groups registered in the current Blender scene along with their sheet_id, resolution, texel density, and region count.",
+      "input_schema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "get_trim_layout",
+      "description": "Read the current Trim Sheet layout including pixel resolution, texel density, physical region sizes, and AI semantic tags.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "image_name": {
+            "type": "string",
+            "description": "Optional Blender Image name. Omit to read active Trim image."
+          }
+        }
+      }
+    },
+    {
+      "name": "set_trim_layout",
+      "description": "Replace a complete layout and synchronize affected models. Check blocked and skipped. Use set_region_rules for a single region.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "layout_dict": {
+            "type": "object",
+            "description": "Full v1.3 layout. Preserve IDs, UUIDs, and locked fields. ai_meta is descriptive and does not set mapping behaviour."
+          },
+          "image_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "layout_dict"
+        ]
+      }
+    },
+    {
+      "name": "analyze_mesh_groups",
+      "description": "Cluster a Blender mesh object into compact face groups with normal class (TOP/BOTTOM/VERTICAL), height band (BOTTOM/MIDDLE/TOP), approximate physical width/height, quad ratio, and face_indices.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "obj_name": {
+            "type": "string"
+          },
+          "angle_threshold_deg": {
+            "type": "number",
+            "default": 35.0
+          }
+        },
+        "required": [
+          "obj_name"
+        ]
+      }
+    },
+    {
+      "name": "assign_faces_region",
+      "description": "Assign faces. FIT_LOCKED immediately sizes independent rectangles to physical_size_m. A mismatched fixed strip returns pending=true. Preview before confirming with apply_trim_sync or cancelling with cancel_assignment.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "obj_name": {
+            "type": "string"
+          },
+          "face_indices": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "region_id": {
+            "type": "integer"
+          },
+          "orient": {
+            "type": "integer",
+            "description": "Bitmask: bits 0-1 = 90deg rotation (0..3), bit 2 = flip_u, bit 3 = flip_v"
+          },
+          "uv_layer": {
+            "type": "string",
+            "default": ""
+          },
+          "image_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "obj_name",
+          "face_indices",
+          "region_id"
+        ]
+      }
+    },
+    {
+      "name": "preview_trim_cuts",
+      "description": "Read planned quad-ring cuts, resized panel dimensions and warnings. Omit face_indices to inspect a pending structural assignment.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "obj_name": {
+            "type": "string"
+          },
+          "face_indices": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "remainder_mode": {
+            "type": "string",
+            "enum": [
+              "FIT_NEAREST",
+              "STRICT_CROP",
+              "FIT_CEIL",
+              "FIT_FLOOR"
+            ],
+            "default": "FIT_NEAREST"
+          },
+          "anchor_mode": {
+            "type": "string",
+            "enum": [
+              "START",
+              "CENTER",
+              "END"
+            ],
+            "default": "START"
+          },
+          "image_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "obj_name"
+        ]
+      }
+    },
+    {
+      "name": "apply_trim_sync",
+      "description": "Dissolve previous auto-cuts, execute 0-Ngon connected quad-ring slicing, and fold/align UVs cleanly into assigned Trim regions.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "obj_name": {
+            "type": "string"
+          },
+          "face_indices": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "remainder_mode": {
+            "type": "string",
+            "enum": [
+              "FIT_NEAREST",
+              "STRICT_CROP",
+              "FIT_CEIL",
+              "FIT_FLOOR"
+            ],
+            "default": "FIT_NEAREST"
+          },
+          "repeat_mode": {
+            "type": "string",
+            "enum": [
+              "REPEAT",
+              "MIRROR"
+            ],
+            "default": "REPEAT"
+          },
+          "anchor_mode": {
+            "type": "string",
+            "enum": [
+              "START",
+              "CENTER",
+              "END"
+            ],
+            "default": "START"
+          },
+          "uv_layer": {
+            "type": "string",
+            "default": ""
+          },
+          "image_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "obj_name"
+        ]
+      }
+    },
+    {
+      "name": "check_trim_health",
+      "description": "Check ok, healthy, issue_face_indices, density_errors, incomplete_fit and aspect_stretch. A single motif at low density may require resizing. Inspect preview_trim_cuts before repair.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "obj_name": {
+            "type": "string"
+          },
+          "tolerance": {
+            "type": "number",
+            "default": 0.05
+          },
+          "uv_layer": {
+            "type": "string",
+            "default": ""
+          },
+          "image_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "obj_name"
+        ]
+      }
+    },
+    {
+      "name": "get_region_rules",
+      "description": "Return effective mapping behaviours, inherited defaults, tile_mode, physical_size_m and manual field locks, including layouts without an explicit rule.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "region_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "image_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "region_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "set_region_rules",
+      "description": "Patch unlocked fields. Set preview=true for read-only planning. A write synchronizes linked models throughout the current file. Check blocked and skipped even when ok=true.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "region_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "image_name": {
+            "type": "string"
+          },
+          "changes": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "role": {
+                "type": "string",
+                "enum": [
+                  "FIT_LOCKED",
+                  "TILE_U",
+                  "TILE_V",
+                  "TILE_UV"
+                ],
+                "description": "Choose how the artwork maps. FIT_LOCKED fits independent rectangles to physical_size_m. Repeat along U, V or both to preserve the footprint. Never infer the rule from an asset name alone."
+              },
+              "fixed_height": {
+                "type": "boolean",
+                "description": "TILE_U only. Constrain strip height separately from repetition."
+              },
+              "height_m": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Requires fixed_height=true. Zero uses the physical region height."
+              },
+              "stretch": {
+                "type": "boolean",
+                "description": "Allow vertical geometry changes for TILE_UV. Default false."
+              },
+              "crop": {
+                "type": "string",
+                "enum": [
+                  "STRICT_CROP",
+                  "FIT_NEAREST",
+                  "FIT_CEIL",
+                  "FIT_FLOOR"
+                ]
+              },
+              "repeat": {
+                "description": "REPEAT keeps the same orientation. MIRROR flips alternating copies.",
+                "type": "string",
+                "enum": [
+                  "REPEAT",
+                  "MIRROR"
+                ]
+              }
+            }
+          },
+          "preview": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "required": [
+          "region_id",
+          "changes"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "cancel_assignment",
+      "description": "Discard the pending structural assignment for one object.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "obj_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "obj_name"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+schema_version = "1.0.0"
+
+id = "trim_sheet_studio"
+version = "0.6.2"
+name = "Trim Sheet Studio"
+tagline = "Trim regions, quad slicing and linked architectural UV layouts"
+maintainer = "Trim Sheet Studio"
+type = "add-on"
+tags = ["UV", "Modeling", "Game Engine"]
+
+blender_version_min = "4.0.0"
+license = ["SPDX:GPL-3.0-or-later"]
