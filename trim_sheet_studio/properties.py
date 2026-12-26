@@ -24,10 +24,11 @@ from .core.layout_service import (
 )
 from .utils.uv_compat import tag_redraw_all, sync_uv_editors_image
 
-# Re-entrancy guards when syncing active region / sheet / TD values
+# Re-entrancy guards when syncing active region / sheet / TD / resize toggles
 _SYNCING_EDIT_PROPS = False
 _SYNCING_SHEET_ENUM = False
 _SYNCING_TD = False
+_SYNCING_RESIZE_TOGGLES = False
 # Hold enum items reference in module scope to prevent Blender dynamic EnumProperty GC corruption
 _SHEET_ENUM_ITEMS_CACHE = [("__NONE__", "未创建图组（点右侧 +）", "点击右侧 + 导入贴图或新建测试图")]
 
@@ -240,6 +241,32 @@ def _on_overlay_update(self, context):
     tag_redraw_all(context)
 
 
+def _on_auto_resize_single_update(self, context):
+    global _SYNCING_RESIZE_TOGGLES
+    if _SYNCING_RESIZE_TOGGLES:
+        return
+    if self.auto_resize_single and self.auto_resize_continuous:
+        _SYNCING_RESIZE_TOGGLES = True
+        try:
+            self.auto_resize_continuous = False
+        finally:
+            _SYNCING_RESIZE_TOGGLES = False
+    _on_overlay_update(self, context)
+
+
+def _on_auto_resize_continuous_update(self, context):
+    global _SYNCING_RESIZE_TOGGLES
+    if _SYNCING_RESIZE_TOGGLES:
+        return
+    if self.auto_resize_continuous and self.auto_resize_single:
+        _SYNCING_RESIZE_TOGGLES = True
+        try:
+            self.auto_resize_single = False
+        finally:
+            _SYNCING_RESIZE_TOGGLES = False
+    _on_overlay_update(self, context)
+
+
 def _on_active_image_update(self, context):
     global _SYNCING_SHEET_ENUM
     scene = getattr(context, "scene", None) if context else getattr(bpy.context, "scene", None)
@@ -436,11 +463,18 @@ class TSS_Settings(bpy.types.PropertyGroup):
         default=True,
     )
 
-    auto_resize_fit_locked: BoolProperty(
-        name="适配尺寸",
-        description="自动根据贴图规定尺寸调整模型大小",
+    auto_resize_single: BoolProperty(
+        name="适配单块尺寸",
+        description="自动根据贴图规定尺寸将模型调整为 1 块标准大小（不切线，适用于全部平铺类型；与“适配连续尺寸”互斥）",
         default=False,
-        update=_on_overlay_update,
+        update=_on_auto_resize_single_update,
+    )
+
+    auto_resize_continuous: BoolProperty(
+        name="适配连续尺寸",
+        description="自动根据贴图规定尺寸将模型调整为整周期连续大小并切好线（单块平铺按单块尺寸；与“适配单块尺寸”互斥）",
+        default=False,
+        update=_on_auto_resize_continuous_update,
     )
 
     strip_scale_mode: EnumProperty(

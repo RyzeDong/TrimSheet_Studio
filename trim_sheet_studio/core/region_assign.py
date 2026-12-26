@@ -29,7 +29,7 @@ from .layout_service import (
 from .uv_mapper import map_quad_face_uv, map_non_quad_face_uv
 from .ring_topology import get_quad_frame, sampling_spans, breakpoints, phase
 from .transaction import bmesh_view, snapshot, commit_group, material_slot, metric_matrix
-from .quad_slicer import stage_sync, size_single_panel
+from .quad_slicer import stage_sync
 from .placement import propose, cancel
 
 
@@ -61,7 +61,6 @@ def assign_region_to_faces(
     keep_uv_in_01=True,
     image=None,
     auto_assign_material=True,
-    auto_resize_fit_locked=False,
 ):
     """
     Assign a trim region ID to selected (or specified) faces:
@@ -208,7 +207,7 @@ def assign_region_to_faces(
                     sheet_layouts=sheets,
                     strip_scale_mode=strip_scale_mode,
                     keep_uv_in_01=keep_uv_in_01,
-                    auto_resize_fit_locked=auto_resize_fit_locked,
+                    resize_mode="NONE",
                 )
                 resized = res["resized"]
             for nf in non_quad_targets:
@@ -257,7 +256,6 @@ def transform_face_orientation(
     strip_scale_mode="KEEP_ASPECT",
     keep_uv_in_01=True,
     sheet_layouts=None,
-    auto_resize_fit_locked=False,
 ):
     """Rotate (by 90 deg steps) or flip stored UV orientation memory on target faces and refresh UV."""
     if obj is None or obj.type != "MESH":
@@ -305,8 +303,6 @@ def transform_face_orientation(
                 if uv_layer_name:
                     f[uv_key_layer] = channel_id(target_uv.name)
                 if len(f.verts) == 4:
-                    if auto_resize_fit_locked and reg["tile_mode"] == "FIT_LOCKED" and delta_rot % 2:
-                        size_single_panel(obj, f, reg, mw, layers)
                     map_quad_face_uv(
                         f,
                         reg,

@@ -17,7 +17,7 @@ from ..schema.mesh_attrs import (
     ensure_bmesh_layers,
 )
 from ..schema.layout_schema import index_regions_by_id
-from ..schema.rules import height
+from ..schema.rules import height, resize_mode_from_settings
 from .ring_topology import get_quad_frame
 from .transaction import (
     LINK_KEY,
@@ -556,9 +556,9 @@ def sync_groups(sid, layout, changed, preview=False, restrict=None, *, local=Non
                             remainder_mode=settings.get("remainder_mode", props.remainder_mode),
                             repeat_mode=settings.get("repeat_mode", props.repeat_mode),
                             anchor_mode=settings.get("anchor_mode", props.anchor_mode),
-                            auto_resize_fit_locked=settings.get(
-                                "auto_resize_fit_locked",
-                                getattr(props, "auto_resize_fit_locked", False),
+                            resize_mode=settings.get(
+                                "resize_mode",
+                                resize_mode_from_settings(props),
                             ),
                         )
                         changes.append((obj, bm, ()))

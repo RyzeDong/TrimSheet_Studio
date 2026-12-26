@@ -7,9 +7,7 @@ from ..core.layout_service import get_layout, build_sheet_layout_map
 from ..core.health_checker import check_object_trim_health
 from ..core.region_assign import select_faces_by_indices
 from ..core.slice_engine import apply_trim_sync_to_object
-from ..core.transaction import bmesh_view
-from ..schema.layout_schema import get_region_by_id
-from ..schema.mesh_attrs import get_bmesh_layers, ATTR_FACE_REGION_ID, ATTR_FACE_SHEET_ID
+from ..schema.rules import resize_mode_from_settings
 from ..viewport.batch_cache import mark_dirty, get_cached_health_report
 from ..utils.uv_compat import tag_redraw_all
 
@@ -67,36 +65,10 @@ class TSS_OT_select_issues(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def _has_fit_locked_density_error(obj, layout, sheet_layouts, density_errors):
-    if not density_errors:
-        return False
-    target = set(density_errors)
-    with bmesh_view(obj) as (bm, _is_edit):
-        layers = get_bmesh_layers(bm)
-        reg_layer = layers.get(ATTR_FACE_REGION_ID)
-        if reg_layer is None:
-            return False
-        sheet_layer = layers.get(ATTR_FACE_SHEET_ID)
-        bm.faces.ensure_lookup_table()
-        for f_idx in target:
-            if f_idx < 0 or f_idx >= len(bm.faces):
-                continue
-            f = bm.faces[f_idx]
-            rid = int(f[reg_layer])
-            if rid <= 0:
-                continue
-            sid = int(f[sheet_layer]) if sheet_layer is not None else 0
-            f_lay = (sheet_layouts or {}).get(sid, layout) if sid > 0 else layout
-            reg = get_region_by_id(f_lay, rid)
-            if reg is not None and reg.get("tile_mode") == "FIT_LOCKED":
-                return True
-    return False
-
-
 class TSS_OT_fix_issues(bpy.types.Operator):
     bl_idname = "tss.fix_issues"
     bl_label = "一键修好"
-    bl_description = "按规则修复当前模型的异常面；勾选“适配尺寸”时单块平铺会按区块尺寸缩放独立矩形面"
+    bl_description = "按规则修复当前模型的异常面；勾选“适配单块尺寸”或“适配连续尺寸”时会同步调整独立矩形面尺寸"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
@@ -128,6 +100,7 @@ class TSS_OT_fix_issues(bpy.types.Operator):
             self.report({"INFO"}, "当前没有需要修复的异常面")
             return {"FINISHED"}
 
+        resize_mode = resize_mode_from_settings(props)
         res = apply_trim_sync_to_object(
             obj,
             layout,
@@ -139,7 +112,7 @@ class TSS_OT_fix_issues(bpy.types.Operator):
             strip_scale_mode=props.strip_scale_mode,
             keep_uv_in_01=props.keep_uv_in_01,
             sheet_layouts=sheet_layouts,
-            auto_resize_fit_locked=props.auto_resize_fit_locked,
+            resize_mode=resize_mode,
         )
         mark_dirty(immediate=True)
         tag_redraw_all(context)
@@ -157,14 +130,21 @@ class TSS_OT_fix_issues(bpy.types.Operator):
         )
         if not after.get("healthy"):
             n_rem = len(after.get("issue_face_indices", []))
-            if not props.auto_resize_fit_locked and _has_fit_locked_density_error(
-                obj, layout, sheet_layouts, after.get("density_errors")
-            ):
-                self.report({"WARNING"}, f"复检仍有 {n_rem} 个异常面，请手动调整尺寸或勾选“适配尺寸”")
+            if res.get("resize_skipped") and res.get("warnings"):
+                self.report({"WARNING"}, f"复检仍有 {n_rem} 个异常面（{res['warnings'][0]}）")
+            elif resize_mode == "NONE" and after.get("density_errors"):
+                self.report(
+                    {"WARNING"},
+                    f"复检仍有 {n_rem} 个异常面，请手动调整尺寸，或勾选“适配单块尺寸”/“适配连续尺寸”",
+                )
             else:
                 self.report({"WARNING"}, f"复检仍有 {n_rem} 个异常面，请检查尺寸和密度")
             return {"FINISHED"}
-        self.report({"INFO"}, f"已自动修复 {res['mapped_faces']} 个面（重切 {res['new_cut_edges']} 条线）")
+        msg = f"已自动修复 {res['mapped_faces']} 个面（重切 {res['new_cut_edges']} 条线）"
+        if res.get("warnings"):
+            self.report({"WARNING"}, f"{msg} | 提示：{res['warnings'][0]}")
+        else:
+            self.report({"INFO"}, msg)
         return {"FINISHED"}
 
 

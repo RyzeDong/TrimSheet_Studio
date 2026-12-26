@@ -10,11 +10,36 @@ ROLES = {
     "TILE_UV": "四方连续平铺",
 }
 HINTS = {
-    "FIT_LOCKED": "完整图案只用一次；勾选“适配尺寸”时按区块尺寸缩放独立面",
-    "TILE_U": "从左到右重复，保留模型高度",
-    "TILE_V": "从下到上重复，保留模型宽度",
-    "TILE_UV": "横纵都重复，保留模型外形并按需切线",
+    "FIT_LOCKED": "完整图案只用一次；可配合“适配单块尺寸”按区块大小调整独立矩形面",
+    "TILE_U": "从左到右重复；可配合“适配单块尺寸”或“适配连续尺寸”调整独立矩形面",
+    "TILE_V": "从下到上重复；可配合“适配单块尺寸”或“适配连续尺寸”调整独立矩形面",
+    "TILE_UV": "横纵都重复；可配合“适配单块尺寸”或“适配连续尺寸”调整独立矩形面",
 }
+RESIZE_MODES = ("NONE", "SINGLE", "CONTINUOUS")
+
+
+def normalize_resize_mode(value):
+    if value is None or value is False:
+        return "NONE"
+    if value is True:
+        return "SINGLE"
+    mode = str(value).strip().upper()
+    if mode not in RESIZE_MODES:
+        raise ValueError("无效的尺寸适配模式，仅支持 NONE / SINGLE / CONTINUOUS")
+    return mode
+
+
+def resize_mode_from_settings(props):
+    """Read active resize mode ('NONE', 'SINGLE', 'CONTINUOUS') from scene TSS_Settings."""
+    if props is None:
+        return "NONE"
+    if getattr(props, "auto_resize_single", False):
+        return "SINGLE"
+    if getattr(props, "auto_resize_continuous", False):
+        return "CONTINUOUS"
+    return "NONE"
+
+
 TILES = {role: role for role in ROLES}
 OLD_FIXED = ("FIXED_U", "SKIRT", "PANEL")
 ALIASES = {
@@ -38,7 +63,7 @@ TILE_MODE_ITEMS = [
     ("TILE_U", ROLES["TILE_U"], "沿横向拉长时按区块宽度自动切线重叠"),
     ("TILE_V", ROLES["TILE_V"], "沿纵向拉高时按区块高度自动切线重叠"),
     ("TILE_UV", ROLES["TILE_UV"], "横向纵向都会按周期自动切网格重叠"),
-    ("FIT_LOCKED", ROLES["FIT_LOCKED"], "图案只出现一次；勾选“适配尺寸”时按区块物理尺寸缩放独立面"),
+    ("FIT_LOCKED", ROLES["FIT_LOCKED"], "完整图案只出现一次（勾选适配尺寸后在更新时自动缩放独立面）"),
 ]
 ANCHOR_ITEMS = [
     ("START", "从起点对齐", "起点花纹完整，零头留在末端"),

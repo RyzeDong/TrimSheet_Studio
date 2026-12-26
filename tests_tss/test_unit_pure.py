@@ -219,6 +219,45 @@ class TestGapSolverAndPeriodMath(unittest.TestCase):
         self.assertAlmostEqual(period_mod.get_face_cut_period(reg_v, "V", True, "KEEP_ASPECT", 1.0, 2.0), 2.0)
         self.assertAlmostEqual(period_mod.get_face_cut_period(reg_v, "V", True, "STRICT_TD", 1.0, 2.0), 1.0)
 
+    def test_compute_target_panel_size_all_tile_modes(self):
+        from types import SimpleNamespace
+
+        self.assertEqual(rules_mod.normalize_resize_mode(None), "NONE")
+        self.assertEqual(rules_mod.normalize_resize_mode("continuous"), "CONTINUOUS")
+        with self.assertRaises(ValueError):
+            rules_mod.normalize_resize_mode("UNKNOWN")
+        self.assertEqual(rules_mod.resize_mode_from_settings(SimpleNamespace(auto_resize_single=False, auto_resize_continuous=False)), "NONE")
+        self.assertEqual(rules_mod.resize_mode_from_settings(SimpleNamespace(auto_resize_single=True, auto_resize_continuous=False)), "SINGLE")
+        self.assertEqual(rules_mod.resize_mode_from_settings(SimpleNamespace(auto_resize_single=False, auto_resize_continuous=True)), "CONTINUOUS")
+
+        reg_fit = {"tile_mode": "FIT_LOCKED", "physical_size_m": [2.0, 1.0], "rules": {}}
+        reg_u = {"tile_mode": "TILE_U", "physical_size_m": [1.0, 0.5], "rules": {}}
+        reg_u_fixed = {
+            "tile_mode": "TILE_U",
+            "physical_size_m": [1.0, 0.5],
+            "rules": {"role": "TILE_U", "fixed_height": True, "height_m": 0.4, "crop": "STRICT_CROP"},
+        }
+        reg_v = {"tile_mode": "TILE_V", "physical_size_m": [0.5, 1.0], "rules": {}}
+        reg_uv = {"tile_mode": "TILE_UV", "physical_size_m": [1.0, 1.0], "rules": {}}
+
+        # NONE preserves original dimensions
+        self.assertEqual(period_mod.compute_target_panel_size(reg_u, 2.6, 0.8, "NONE"), (2.6, 0.8))
+        # SINGLE matches 1x (W, H) for every tile mode
+        self.assertEqual(period_mod.compute_target_panel_size(reg_fit, 4.0, 2.0, "SINGLE"), (2.0, 1.0))
+        self.assertEqual(period_mod.compute_target_panel_size(reg_u, 2.6, 0.8, "SINGLE"), (1.0, 0.5))
+        self.assertEqual(period_mod.compute_target_panel_size(reg_v, 0.9, 2.6, "SINGLE"), (0.5, 1.0))
+        self.assertEqual(period_mod.compute_target_panel_size(reg_uv, 2.6, 1.7, "SINGLE"), (1.0, 1.0))
+        # CONTINUOUS snaps tiling axis(es) to integer periods and non-tiling axis to exact region size
+        self.assertEqual(period_mod.compute_target_panel_size(reg_fit, 4.0, 2.0, "CONTINUOUS"), (2.0, 1.0))
+        self.assertEqual(period_mod.compute_target_panel_size(reg_u, 2.6, 0.8, "CONTINUOUS", "FIT_NEAREST"), (3.0, 0.5))
+        self.assertEqual(period_mod.compute_target_panel_size(reg_u, 2.3, 0.8, "CONTINUOUS", "FIT_CEIL"), (3.0, 0.5))
+        self.assertEqual(period_mod.compute_target_panel_size(reg_u, 2.7, 0.8, "CONTINUOUS", "FIT_FLOOR"), (2.0, 0.5))
+        self.assertEqual(period_mod.compute_target_panel_size(reg_u, 2.6, 0.8, "CONTINUOUS", "STRICT_CROP"), (3.0, 0.5))
+        self.assertEqual(period_mod.compute_target_panel_size(reg_u_fixed, 2.6, 0.8, "CONTINUOUS"), (3.0, 0.4))
+        self.assertEqual(period_mod.compute_target_panel_size(reg_v, 0.9, 2.6, "CONTINUOUS", "FIT_NEAREST"), (0.5, 3.0))
+        self.assertEqual(period_mod.compute_target_panel_size(reg_uv, 2.6, 1.7, "CONTINUOUS", "FIT_NEAREST"), (3.0, 2.0))
+        self.assertEqual(period_mod.compute_target_panel_size(reg_uv, 0.2, 0.2, "CONTINUOUS", "FIT_FLOOR"), (1.0, 1.0))
+
     def test_calibration_paint_region_clamped(self):
         try:
             import numpy as np

@@ -172,7 +172,7 @@
     },
     {
       "name": "assign_faces_region",
-      "description": "Assign faces to a Trim region. FIT_LOCKED maps the full single motif while preserving mesh size by default; pass auto_resize_fit_locked=true (or enable the scene 适配尺寸 toggle) to resize independent rectangles to physical_size_m. A mismatched fixed strip returns pending=true; preview before confirming with apply_trim_sync or cancelling with cancel_assignment.",
+      "description": "Assign faces to a Trim region and map initial UVs without resizing mesh geometry (resizing happens explicitly on apply_trim_sync / fix_issues). A mismatched fixed strip returns pending=true; preview before confirming with apply_trim_sync or cancelling with cancel_assignment.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -214,10 +214,6 @@
               "STRICT_TD"
             ],
             "default": "KEEP_ASPECT"
-          },
-          "auto_resize_fit_locked": {
-            "type": "boolean",
-            "description": "Override whether FIT_LOCKED automatically resizes independent rectangles to physical_size_m (defaults to scene 适配尺寸 toggle, which is false by default)."
           }
         },
         "required": [
@@ -230,7 +226,7 @@
     },
     {
       "name": "rotate_or_flip_faces",
-      "description": "Rotate (in 90 deg steps) or flip stored UV orientation memory on specified faces and refresh their UVs (multi-sheet aware).",
+      "description": "Rotate (in 90 deg steps) or flip stored UV orientation memory on specified faces and refresh their UVs without resizing mesh geometry (multi-sheet aware).",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -273,10 +269,6 @@
               "STRICT_TD"
             ],
             "default": "KEEP_ASPECT"
-          },
-          "auto_resize_fit_locked": {
-            "type": "boolean",
-            "description": "Override whether rotating a FIT_LOCKED face by 90 deg resizes the mesh (defaults to scene 适配尺寸 toggle)."
           }
         },
         "required": [
@@ -288,7 +280,7 @@
     },
     {
       "name": "preview_trim_cuts",
-      "description": "Read planned quad-ring cuts (normalized cuts_t fractions), resized panel dimensions, and pending structural info without mutating the mesh. Omit face_indices to inspect a pending structural assignment. Non-quad boundaries return ok=false with an error.",
+      "description": "Read planned quad-ring cuts (normalized cuts_t fractions), resized panel dimensions, skipped resizes, and pending structural info without mutating the mesh. Omit face_indices to inspect a pending structural assignment. Non-quad boundaries return ok=false with an error.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -335,9 +327,14 @@
             ],
             "default": "KEEP_ASPECT"
           },
-          "auto_resize_fit_locked": {
-            "type": "boolean",
-            "description": "Override whether FIT_LOCKED preview includes automatic mesh resizing (defaults to scene 适配尺寸 toggle)."
+          "resize_mode": {
+            "type": "string",
+            "enum": [
+              "NONE",
+              "SINGLE",
+              "CONTINUOUS"
+            ],
+            "description": "Optional override for automatic panel resizing preview: NONE preserves geometry, SINGLE matches 1x physical_size_m without cuts, CONTINUOUS snaps non-tiling axis to region size and tiling axis(es) to integer periods before slicing (defaults to scene 适配单块尺寸/适配连续尺寸 toggles)."
           }
         },
         "required": [
@@ -348,7 +345,7 @@
     },
     {
       "name": "apply_trim_sync",
-      "description": "Dissolve previous auto-cuts, execute 0-Ngon connected quad-ring slicing, and fold/align UVs cleanly into assigned Trim regions. Omit face_indices (or pass confirm_pending=true) to confirm a pending structural assignment.",
+      "description": "Dissolve previous auto-cuts, optionally resize eligible independent rectangles across all tile modes (safely skipping welded/trapezoid/locked/shared faces with warnings), execute 0-Ngon connected quad-ring slicing, and fold/align UVs cleanly. Omit face_indices (or pass confirm_pending=true) to confirm a pending structural assignment.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -411,9 +408,14 @@
             "type": "boolean",
             "default": false
           },
-          "auto_resize_fit_locked": {
-            "type": "boolean",
-            "description": "Override whether FIT_LOCKED automatically resizes independent rectangles to physical_size_m (defaults to scene 适配尺寸 toggle)."
+          "resize_mode": {
+            "type": "string",
+            "enum": [
+              "NONE",
+              "SINGLE",
+              "CONTINUOUS"
+            ],
+            "description": "Optional override for automatic panel resizing on independent rectangles: NONE preserves geometry, SINGLE matches 1x physical_size_m without cuts, CONTINUOUS snaps non-tiling axis to region size and tiling axis(es) to integer periods before slicing (defaults to scene 适配单块尺寸/适配连续尺寸 toggles)."
           }
         },
         "required": [
@@ -520,7 +522,7 @@
                   "TILE_V",
                   "TILE_UV"
                 ],
-                "description": "Choose how the artwork maps. FIT_LOCKED maps one full motif and resizes independent rectangles to physical_size_m when auto_resize_fit_locked is enabled. Repeat along U, V or both to preserve the footprint. Never infer the rule from an asset name alone."
+                "description": "Choose how the artwork maps. FIT_LOCKED maps one full motif; TILE_U/TILE_V/TILE_UV repeat along U, V, or both. Pair with resize_mode=SINGLE or CONTINUOUS when resizing independent rectangular panels. Never infer the rule from an asset name alone."
               },
               "fixed_height": {
                 "type": "boolean",
@@ -558,9 +560,14 @@
             "type": "boolean",
             "default": false
           },
-          "auto_resize_fit_locked": {
-            "type": "boolean",
-            "description": "Override whether FIT_LOCKED rules automatically resize independent rectangles during sync (defaults to scene 适配尺寸 toggle)."
+          "resize_mode": {
+            "type": "string",
+            "enum": [
+              "NONE",
+              "SINGLE",
+              "CONTINUOUS"
+            ],
+            "description": "Optional override for automatic panel resizing during rule sync: NONE, SINGLE, or CONTINUOUS (defaults to scene 适配单块尺寸/适配连续尺寸 toggles)."
           }
         },
         "required": [

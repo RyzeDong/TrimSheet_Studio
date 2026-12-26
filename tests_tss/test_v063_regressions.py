@@ -139,8 +139,10 @@ class TestV063Regressions(unittest.TestCase):
         self.assertTrue(self.assembly.unlink_regions("HEIGHT", [(a, 1), (b, 1)]))
         self.assertFalse(self.assembly.has_active_links(a))
         self.assertEqual(self.assembly.identity(a), "")
-        r_fit = self.api.assign_faces_region(a.name, [0], 4, image_name=img.name, auto_resize_fit_locked=True)
+        r_fit = self.api.assign_faces_region(a.name, [0], 4, image_name=img.name)
         self.assertTrue(r_fit["ok"], r_fit)
+        r_sync = self.api.apply_trim_sync(a.name, image_name=img.name, resize_mode="SINGLE")
+        self.assertTrue(r_sync["ok"], r_sync)
         self.assertAlmostEqual(a.data.polygons[0].area, 1.0, places=5)
 
     # --- B4: Closed quad ring (square pillar) works, Mobius / self-intersecting rejected ---
@@ -477,81 +479,151 @@ class TestV063Regressions(unittest.TestCase):
         tri = _make_mesh_obj("TriPanel", [(0, 0, 0), (1, 0, 0), (0.5, 0, 1)], [(0, 1, 2)])
         self.assertTrue(self.api.assign_faces_region(tri.name, [0], 4, image_name=good_img.name)["ok"])
 
-    # --- 0.6.4: Split 3D CTA row + default-off 适配尺寸 (auto_resize_fit_locked) toggle ---
-    def test_v064_auto_resize_fit_locked_toggle_and_ui_layout(self):
+    # --- 0.6.5: Mutually exclusive 适配单块尺寸 / 适配连续尺寸 across all 4 tile modes + A2 timing + A3 safe skip ---
+    def test_v065_dual_resize_modes_across_all_tile_modes(self):
         props = bpy.context.scene.tss_settings
-        self.assertFalse(props.auto_resize_fit_locked)
-        rna_prop = props.bl_rna.properties["auto_resize_fit_locked"]
-        self.assertEqual(rna_prop.name, "适配尺寸")
-        self.assertEqual(rna_prop.description, "自动根据贴图规定尺寸调整模型大小")
+        self.assertFalse(props.auto_resize_single)
+        self.assertFalse(props.auto_resize_continuous)
+        self.assertEqual(props.bl_rna.properties["auto_resize_single"].name, "适配单块尺寸")
+        self.assertEqual(props.bl_rna.properties["auto_resize_continuous"].name, "适配连续尺寸")
 
-        # 1) Create rectangular FIT_LOCKED region (2.0m x 1.0m on 1024x1024 @ 256px/m)
+        # Mutual exclusion check
+        props.auto_resize_single = True
+        self.assertTrue(props.auto_resize_single)
+        self.assertFalse(props.auto_resize_continuous)
+        props.auto_resize_continuous = True
+        self.assertFalse(props.auto_resize_single)
+        self.assertTrue(props.auto_resize_continuous)
+        props.auto_resize_continuous = False
+
+        # Sheet with all 4 tile modes on 1024x1024 @ 256 px/m (4m x 4m total):
+        # #1 FIT_LOCKED (2.0 x 1.0m), #2 TILE_U (1.0 x 0.5m), #3 TILE_V (0.5 x 1.0m), #4 TILE_UV (1.0 x 1.0m)
         img = self._make_sheet(
-            "V064ResizeSheet",
+            "V065DualResizeSheet",
             regions=[
-                {"id": 1, "name": "RectPanel", "rect_uv": [0.0, 0.0, 0.5, 0.25], "tile_mode": "FIT_LOCKED"},
+                {"id": 1, "name": "SinglePanel", "rect_uv": [0.0, 0.0, 0.5, 0.25], "tile_mode": "FIT_LOCKED"},
+                {"id": 2, "name": "HorizStrip", "rect_uv": [0.0, 0.25, 0.25, 0.375], "tile_mode": "TILE_U"},
+                {"id": 3, "name": "VertJamb", "rect_uv": [0.25, 0.25, 0.375, 0.5], "tile_mode": "TILE_V"},
+                {"id": 4, "name": "BrickTile", "rect_uv": [0.5, 0.5, 0.75, 0.75], "tile_mode": "TILE_UV"},
             ],
             res=(1024, 1024),
             td=256.0,
             pad=0,
         )
-        # 2) Toggle OFF (default): 4m x 2m independent panel keeps 4x2m geometry, maps full motif UV, still flags density
-        panel = _make_mesh_obj("PanelOff", [(0, 0, 0), (4, 0, 0), (4, 0, 2), (0, 0, 2)], [(0, 1, 2, 3)])
-        r_off = self.api.assign_faces_region(panel.name, [0], 1, image_name=img.name)
-        self.assertTrue(r_off["ok"], r_off)
-        self.assertEqual(r_off["resized"], [])
-        self.assertAlmostEqual(panel.data.polygons[0].area, 8.0, places=5)
-        h_off = self.api.check_trim_health(panel.name, image_name=img.name)
-        self.assertFalse(h_off["healthy"])
-        self.assertEqual(h_off["density_errors"], [0])
-        # Preview with OFF -> resized=[]; preview with explicit True -> resized has 1 entry without mutating mesh
-        self.assertEqual(self.api.preview_trim_cuts(panel.name, image_name=img.name)["resized"], [])
-        p_on = self.api.preview_trim_cuts(panel.name, image_name=img.name, auto_resize_fit_locked=True)
-        self.assertEqual(len(p_on["resized"]), 1)
-        self.assertAlmostEqual(panel.data.polygons[0].area, 8.0, places=5)
-        # Rotate 90 deg while OFF must NOT reshape 4x2m geometry
-        self.assertTrue(self.api.rotate_or_flip_faces(panel.name, [0], delta_rot=1, image_name=img.name)["ok"])
-        self.assertAlmostEqual(panel.data.polygons[0].area, 8.0, places=5)
-        self.assertAlmostEqual(panel.dimensions.x, 4.0, places=4)
-        self.assertAlmostEqual(panel.dimensions.z, 2.0, places=4)
-        # Reset rotation back to 0
-        self.assertTrue(self.api.rotate_or_flip_faces(panel.name, [0], delta_rot=-1, image_name=img.name)["ok"])
 
-        # 3) Toggle OFF allows FIT_LOCKED UV mapping on welded neighbors, trapezoids, and shared meshes!
-        welded = _make_mesh_obj(
-            "WeldedFit",
-            [(0, 0, 0), (3, 0, 0), (3, 0, 1.5), (0, 0, 1.5), (5, 0, 0), (5, 0, 1.5)],
-            [(0, 1, 2, 3), (1, 4, 5, 2)],
-        )
-        self.assertTrue(self.api.assign_faces_region(welded.name, [0], 1, image_name=img.name)["ok"])
-        trap = _make_mesh_obj("TrapFit", [(0, 0, 0), (3, 0, 0), (2.5, 0, 1.5), (0.5, 0, 1.5)], [(0, 1, 2, 3)])
-        self.assertTrue(self.api.assign_faces_region(trap.name, [0], 1, image_name=img.name)["ok"])
-        shared_a = _make_mesh_obj("SharedFitA", [(0, 0, 0), (3, 0, 0), (3, 0, 1.5), (0, 0, 1.5)], [(0, 1, 2, 3)])
-        shared_b = bpy.data.objects.new("SharedFitB", shared_a.data)
-        bpy.context.collection.objects.link(shared_b)
-        self.assertTrue(self.api.assign_faces_region(shared_a.name, [0], 1, image_name=img.name)["ok"])
-        bpy.data.objects.remove(shared_b, do_unlink=True)
-
-        # 4) Toggle ON via scene switch: fix_issues / sync resizes 4x2m panel -> 2x1m & becomes healthy; rotate swaps dims!
-        bpy.context.view_layer.objects.active = panel
-        props.auto_resize_fit_locked = True
         try:
-            self.assertEqual(bpy.ops.tss.fix_issues(), {"FINISHED"})
-            self.assertAlmostEqual(panel.data.polygons[0].area, 2.0, places=5)
-            self.assertTrue(self.api.check_trim_health(panel.name, image_name=img.name)["healthy"])
-            # Rotate 90 deg while ON swaps 2m x 1m -> 1m x 2m
-            self.assertEqual(bpy.ops.tss.transform_orient(delta_rot=1), {"FINISHED"})
+            # 1) A2 timing: assign & rotate NEVER resize geometry even when scene toggles are ON!
+            props.auto_resize_single = True
+            p_fit = _make_mesh_obj("P_Fit", [(0, 0, 0), (4, 0, 0), (4, 0, 2), (0, 0, 2)], [(0, 1, 2, 3)])
+            p_u = _make_mesh_obj("P_TileU", [(0, 0, 0), (2.6, 0, 0), (2.6, 0, 0.8), (0, 0, 0.8)], [(0, 1, 2, 3)])
+            p_v = _make_mesh_obj("P_TileV", [(0, 0, 0), (0.9, 0, 0), (0.9, 0, 2.6), (0, 0, 2.6)], [(0, 1, 2, 3)])
+            p_uv = _make_mesh_obj("P_TileUV", [(0, 0, 0), (2.6, 0, 0), (2.6, 0, 1.7), (0, 0, 1.7)], [(0, 1, 2, 3)])
+            for obj, rid, orig_area in ((p_fit, 1, 8.0), (p_u, 2, 2.08), (p_v, 3, 2.34), (p_uv, 4, 4.42)):
+                self.assertTrue(self.api.assign_faces_region(obj.name, [0], rid, image_name=img.name)["ok"])
+                self.assertAlmostEqual(obj.data.polygons[0].area, orig_area, places=4)
+            # Rotate 90 deg does NOT resize mesh until sync
+            self.assertTrue(self.api.rotate_or_flip_faces(p_fit.name, [0], delta_rot=1, image_name=img.name)["ok"])
+            self.assertAlmostEqual(p_fit.data.polygons[0].area, 8.0, places=4)
+            self.assertTrue(self.api.rotate_or_flip_faces(p_fit.name, [0], delta_rot=-1, image_name=img.name)["ok"])
+
+            # 2) SINGLE mode (适配单块尺寸) works across ALL 4 tile modes: 1x (W, H), 0 cuts, healthy!
+            for obj, exp_x, exp_z in (
+                (p_fit, 2.0, 1.0),
+                (p_u, 1.0, 0.5),
+                (p_v, 0.5, 1.0),
+                (p_uv, 1.0, 1.0),
+            ):
+                # Read-only preview first
+                prev = self.api.preview_trim_cuts(obj.name, image_name=img.name)
+                self.assertTrue(prev["ok"] and len(prev["resized"]) == 1 and prev["planned_cut_segments"] == 0, prev)
+                res = self.api.apply_trim_sync(obj.name, image_name=img.name)
+                self.assertTrue(res["ok"] and res["new_cut_edges"] == 0 and len(res["resized"]) == 1, res)
+                self.assertEqual(len(obj.data.polygons), 1)
+                bpy.context.view_layer.update()
+                self.assertAlmostEqual(obj.dimensions.x, exp_x, places=4)
+                self.assertAlmostEqual(obj.dimensions.z, exp_z, places=4)
+                h = self.api.check_trim_health(obj.name, image_name=img.name)
+                self.assertTrue(h["healthy"], h)
+
+            # 3) CONTINUOUS mode (适配连续尺寸) across ALL 4 tile modes: snaps to integer periods + slices cleanly!
+            props.auto_resize_continuous = True
+            self.assertFalse(props.auto_resize_single)
+            c_fit = _make_mesh_obj("C_Fit", [(0, 0, 0), (4, 0, 0), (4, 0, 2), (0, 0, 2)], [(0, 1, 2, 3)])
+            c_u = _make_mesh_obj("C_TileU", [(0, 0, 0), (2.6, 0, 0), (2.6, 0, 0.8), (0, 0, 0.8)], [(0, 1, 2, 3)])
+            c_v = _make_mesh_obj("C_TileV", [(0, 0, 0), (0.9, 0, 0), (0.9, 0, 2.6), (0, 0, 2.6)], [(0, 1, 2, 3)])
+            c_uv = _make_mesh_obj("C_TileUV", [(0, 0, 0), (2.6, 0, 0), (2.6, 0, 1.7), (0, 0, 1.7)], [(0, 1, 2, 3)])
+            for obj, rid, exp_x, exp_z, exp_faces in (
+                (c_fit, 1, 2.0, 1.0, 1),
+                (c_u, 2, 3.0, 0.5, 3),
+                (c_v, 3, 0.5, 3.0, 3),
+                (c_uv, 4, 3.0, 2.0, 6),
+            ):
+                self.assertTrue(self.api.assign_faces_region(obj.name, [0], rid, image_name=img.name)["ok"])
+                res = self.api.apply_trim_sync(obj.name, image_name=img.name, remainder_mode="FIT_NEAREST")
+                self.assertTrue(res["ok"] and len(res["resized"]) == 1, res)
+                self.assertEqual(len(obj.data.polygons), exp_faces)
+                bpy.context.view_layer.update()
+                self.assertAlmostEqual(obj.dimensions.x, exp_x, places=4)
+                self.assertAlmostEqual(obj.dimensions.z, exp_z, places=4)
+                h = self.api.check_trim_health(obj.name, image_name=img.name)
+                self.assertTrue(h["healthy"], h)
+
+            # 4) Switching an already-sliced 3x2 (6-face) TILE_UV panel to SINGLE dissolves autocuts -> 1x1m 1-quad!
+            props.auto_resize_single = True
+            r_back = self.api.apply_trim_sync(c_uv.name, image_name=img.name)
+            self.assertTrue(r_back["ok"] and len(c_uv.data.polygons) == 1, r_back)
             bpy.context.view_layer.update()
-            self.assertAlmostEqual(panel.dimensions.x, 1.0, places=4)
-            self.assertAlmostEqual(panel.dimensions.z, 2.0, places=4)
-            self.assertTrue(self.api.check_trim_health(panel.name, image_name=img.name)["healthy"])
-            # Explicit API override auto_resize_fit_locked=False still suppresses resize even when scene toggle is ON
-            big2 = _make_mesh_obj("PanelOverrideOff", [(0, 0, 0), (4, 0, 0), (4, 0, 2), (0, 0, 2)], [(0, 1, 2, 3)])
-            r_ovr = self.api.assign_faces_region(big2.name, [0], 1, image_name=img.name, auto_resize_fit_locked=False)
-            self.assertTrue(r_ovr["ok"], r_ovr)
-            self.assertAlmostEqual(big2.data.polygons[0].area, 8.0, places=5)
+            self.assertAlmostEqual(c_uv.dimensions.x, 1.0, places=4)
+            self.assertAlmostEqual(c_uv.dimensions.z, 1.0, places=4)
+            self.assertTrue(self.api.check_trim_health(c_uv.name, image_name=img.name)["healthy"])
+
+            # 5) A3 safe skip: welded wall, trapezoid, shared mesh, and mixed standalone+welded object NEVER error!
+            props.auto_resize_continuous = True
+            welded = _make_mesh_obj(
+                "WeldedMixed",
+                # Welded 2-face wall (2.6m x 0.8m + 2.0m x 0.8m) + disconnected standalone panel (2.6m x 0.8m)
+                [
+                    (0, 0, 0), (2.6, 0, 0), (2.6, 0, 0.8), (0, 0, 0.8),
+                    (4.6, 0, 0), (4.6, 0, 0.8),
+                    (10, 0, 0), (12.6, 0, 0), (12.6, 0, 0.8), (10, 0, 0.8),
+                ],
+                [(0, 1, 2, 3), (1, 4, 5, 2), (6, 7, 8, 9)],
+            )
+            self.assertTrue(self.api.assign_faces_region(welded.name, [0, 1, 2], 2, image_name=img.name)["ok"])
+            r_mix = self.api.apply_trim_sync(welded.name, image_name=img.name)
+            self.assertTrue(r_mix["ok"], r_mix)
+            self.assertEqual(len(r_mix["resized"]), 1, r_mix)  # standalone panel resized!
+            self.assertEqual(len(r_mix["resize_skipped"]), 2, r_mix)  # 2 welded faces safely skipped!
+            self.assertTrue(len(r_mix["warnings"]) >= 1, r_mix)
+            self.assertGreater(r_mix["new_cut_edges"], 0)  # still sliced & updated UV!
+
+            trap = _make_mesh_obj("TrapSkip", [(0, 0, 0), (3, 0, 0), (2.5, 0, 1.5), (0.5, 0, 1.5)], [(0, 1, 2, 3)])
+            self.assertTrue(self.api.assign_faces_region(trap.name, [0], 1, image_name=img.name)["ok"])
+            r_trap = self.api.apply_trim_sync(trap.name, image_name=img.name)
+            self.assertTrue(r_trap["ok"] and len(r_trap["resize_skipped"]) == 1 and r_trap["warnings"], r_trap)
+
+            shared_a = _make_mesh_obj("SharedSkipA", [(0, 0, 0), (2.6, 0, 0), (2.6, 0, 1.7), (0, 0, 1.7)], [(0, 1, 2, 3)])
+            shared_b = bpy.data.objects.new("SharedSkipB", shared_a.data)
+            bpy.context.collection.objects.link(shared_b)
+            try:
+                self.assertTrue(self.api.assign_faces_region(shared_a.name, [0], 4, image_name=img.name)["ok"])
+                r_sh = self.api.apply_trim_sync(shared_a.name, image_name=img.name)
+                self.assertTrue(r_sh["ok"] and len(r_sh["resize_skipped"]) == 1 and r_sh["warnings"], r_sh)
+                self.assertGreater(len(shared_a.data.polygons), 1)  # still sliced UV!
+            finally:
+                bpy.data.objects.remove(shared_b, do_unlink=True)
+
+            # 6) Explicit API override resize_mode="NONE" suppresses resize even when toggle is ON; invalid rejected
+            ovr = _make_mesh_obj("OverrideNone", [(0, 0, 0), (4, 0, 0), (4, 0, 2), (0, 0, 2)], [(0, 1, 2, 3)])
+            self.assertTrue(self.api.assign_faces_region(ovr.name, [0], 1, image_name=img.name)["ok"])
+            r_ovr = self.api.apply_trim_sync(ovr.name, image_name=img.name, resize_mode="NONE")
+            self.assertTrue(r_ovr["ok"] and r_ovr["resized"] == [], r_ovr)
+            self.assertAlmostEqual(ovr.data.polygons[0].area, 8.0, places=4)
+            r_bad = self.api.apply_trim_sync(ovr.name, image_name=img.name, resize_mode="BOGUS")
+            self.assertFalse(r_bad["ok"])
         finally:
-            props.auto_resize_fit_locked = False
+            props.auto_resize_single = False
+            props.auto_resize_continuous = False
 
 
 if __name__ == "__main__":

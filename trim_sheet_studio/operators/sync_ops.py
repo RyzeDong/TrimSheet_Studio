@@ -4,7 +4,7 @@
 import bpy
 from bpy.props import BoolProperty, EnumProperty
 
-from ..schema.rules import CROP_ITEMS, REPEAT_ITEMS, ANCHOR_ITEMS
+from ..schema.rules import CROP_ITEMS, REPEAT_ITEMS, ANCHOR_ITEMS, resize_mode_from_settings
 from ..core.layout_service import get_layout, build_sheet_layout_map
 from ..core.slice_engine import apply_trim_sync_to_object, clear_autocuts_on_object
 from ..viewport.batch_cache import mark_dirty
@@ -14,7 +14,7 @@ from ..utils.uv_compat import tag_redraw_all
 class TSS_OT_apply_trim_sync(bpy.types.Operator):
     bl_idname = "tss.apply_trim_sync"
     bl_label = "更新模型与UV"
-    bl_description = "按规则切线并对齐 UV；勾选“适配尺寸”时单块平铺会按区块尺寸缩放独立矩形面"
+    bl_description = "按规则切线并对齐 UV；勾选“适配单块尺寸”或“适配连续尺寸”时会同步调整独立矩形面尺寸"
     bl_options = {"REGISTER", "UNDO"}
 
     remainder_mode: EnumProperty(
@@ -104,7 +104,7 @@ class TSS_OT_apply_trim_sync(bpy.types.Operator):
             strip_scale_mode=props.strip_scale_mode,
             keep_uv_in_01=props.keep_uv_in_01,
             sheet_layouts=sheet_layouts,
-            auto_resize_fit_locked=props.auto_resize_fit_locked,
+            resize_mode=resize_mode_from_settings(props),
         )
         mark_dirty(immediate=True)
         tag_redraw_all(context)
@@ -113,7 +113,9 @@ class TSS_OT_apply_trim_sync(bpy.types.Operator):
             self.report({"WARNING"}, res.get("error", "切线匹配失败"))
             return {"CANCELLED"}
 
-        msg = f"完成：新切 {res['new_cut_edges']} 条线，已贴齐 {res['mapped_faces']} 个面"
+        n_resized = len(res.get("resized") or [])
+        resize_part = f"适配 {n_resized} 个面尺寸，" if n_resized else ""
+        msg = f"完成：{resize_part}新切 {res['new_cut_edges']} 条线，已贴齐 {res['mapped_faces']} 个面"
         if res.get("warnings"):
             self.report({"WARNING"}, f"{msg} | 提示：{res['warnings'][0]}")
         else:

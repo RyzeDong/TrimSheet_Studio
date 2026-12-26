@@ -25,6 +25,7 @@ from .quad_slicer import (  # re-exported for backward compatibility
     split_ring,
     resolve_target_faces,
     check_quads,
+    resize_panel,
     size_single_panel,
     stage_sync,
 )
@@ -95,7 +96,7 @@ def preview_trim_cuts_for_object(
     keep_uv_in_01=True,
     strip_scale_mode="KEEP_ASPECT",
     sheet_layouts=None,
-    auto_resize_fit_locked=False,
+    resize_mode="NONE",
     **kwargs,
 ):
     return _run(
@@ -108,7 +109,7 @@ def preview_trim_cuts_for_object(
         keep_uv_in_01=keep_uv_in_01,
         strip_scale_mode=strip_scale_mode,
         sheet_layouts=sheet_layouts,
-        auto_resize_fit_locked=auto_resize_fit_locked,
+        resize_mode=resize_mode,
         **kwargs,
     )
 
@@ -124,7 +125,7 @@ def apply_trim_sync_to_object(
     strip_scale_mode="KEEP_ASPECT",
     keep_uv_in_01=True,
     sheet_layouts=None,
-    auto_resize_fit_locked=False,
+    resize_mode="NONE",
     **kwargs,
 ):
     return _run(
@@ -139,7 +140,7 @@ def apply_trim_sync_to_object(
         strip_scale_mode=strip_scale_mode,
         keep_uv_in_01=keep_uv_in_01,
         sheet_layouts=sheet_layouts,
-        auto_resize_fit_locked=auto_resize_fit_locked,
+        resize_mode=resize_mode,
         **kwargs,
     )
 

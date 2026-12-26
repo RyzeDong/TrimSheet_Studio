@@ -90,11 +90,18 @@ p3d = _FakePanel()
 TSS_PT_main_3d.draw(p3d, bpy.context)
 assert "tss_fallback_layout_json" not in bpy.context.scene, "BUG: Panel.draw wrote to scene ID!"
 assert len(p3d.layout.calls) >= 12, f"Too few UI elements drawn in 3D panel: {len(p3d.layout.calls)}"
-assert ("prop", "auto_resize_fit_locked") in p3d.layout.calls, f"Missing 适配尺寸 toggle in 3D panel: {p3d.layout.calls}"
-rna_auto_resize = bpy.context.scene.tss_settings.bl_rna.properties["auto_resize_fit_locked"]
-assert bpy.context.scene.tss_settings.auto_resize_fit_locked is False
-assert rna_auto_resize.name == "适配尺寸"
-assert rna_auto_resize.description == "自动根据贴图规定尺寸调整模型大小"
+assert ("prop", "auto_resize_single") in p3d.layout.calls, f"Missing 适配单块尺寸 toggle in 3D panel: {p3d.layout.calls}"
+assert ("prop", "auto_resize_continuous") in p3d.layout.calls, f"Missing 适配连续尺寸 toggle in 3D panel: {p3d.layout.calls}"
+_sc_props = bpy.context.scene.tss_settings
+assert _sc_props.auto_resize_single is False and _sc_props.auto_resize_continuous is False
+assert _sc_props.bl_rna.properties["auto_resize_single"].name == "适配单块尺寸"
+assert _sc_props.bl_rna.properties["auto_resize_continuous"].name == "适配连续尺寸"
+_sc_props.auto_resize_single = True
+assert _sc_props.auto_resize_single is True and _sc_props.auto_resize_continuous is False
+_sc_props.auto_resize_continuous = True
+assert _sc_props.auto_resize_single is False and _sc_props.auto_resize_continuous is True
+_sc_props.auto_resize_continuous = False
+assert _sc_props.auto_resize_single is False and _sc_props.auto_resize_continuous is False
 
 puv = _FakePanel()
 TSS_PT_layout_uv.draw(puv, bpy.context)
@@ -328,28 +335,31 @@ assert (not h_st["healthy"]) and len(h_st["aspect_stretch"]) == 1, f"STRICT_TD f
 bpy.context.scene.tss_settings.keep_uv_in_01 = True
 bpy.context.scene.tss_settings.strip_scale_mode = "KEEP_ASPECT"
 
-# (b) 2m x 1m panel on #8 (FIT_LOCKED): default auto_resize_fit_locked=False preserves geometry & flags density;
-# enabling auto_resize_fit_locked=True resizes to the physical footprint and still detects tampered UVs.
+# (b) 2m x 1m panel on #8 (FIT_LOCKED): default preserves geometry & flags density;
+# enabling auto_resize_single=True keeps assign geometry-preserving (A2) and resizes on apply_trim_sync!
 bm_sq2 = bmesh.new()
 bm_sq2.from_mesh(obj_sq.data)
 for v in bm_sq2.verts:
     if v.co.y > 0: v.co.y = 0.0  # now 2m x 1m
 bm_sq2.to_mesh(obj_sq.data); bm_sq2.free()
-assert bpy.context.scene.tss_settings.auto_resize_fit_locked is False
+assert bpy.context.scene.tss_settings.auto_resize_single is False
+assert bpy.context.scene.tss_settings.auto_resize_continuous is False
 assert bpy.ops.tss.assign_region(region_id=8) == {"FINISHED"}
-assert abs(obj_sq.data.polygons[0].area - 2.0) < 1e-5, "Expected original 2x1m geometry preserved when 适配尺寸 is OFF"
+assert abs(obj_sq.data.polygons[0].area - 2.0) < 1e-5, "Expected original 2x1m geometry preserved when resize toggles are OFF"
 h_p8_off = check_object_trim_health(obj_sq, get_layout(scene=bpy.context.scene), tolerance=0.10)
 assert (not h_p8_off["healthy"]) and h_p8_off["density_errors"] == [0], h_p8_off
 
-bpy.context.scene.tss_settings.auto_resize_fit_locked = True
+bpy.context.scene.tss_settings.auto_resize_single = True
 assert bpy.ops.tss.assign_region(region_id=8) == {"FINISHED"}
+assert abs(obj_sq.data.polygons[0].area - 2.0) < 1e-5, "assign_region must NOT resize before apply_trim_sync"
+assert bpy.ops.tss.apply_trim_sync(selected_only=False) == {"FINISHED"}
 h_p8 = check_object_trim_health(obj_sq, get_layout(scene=bpy.context.scene), tolerance=0.10)
 assert h_p8["healthy"] and abs(obj_sq.data.polygons[0].area - 1)<1e-5, h_p8
 for loop in obj_sq.data.uv_layers.active.data:
     loop.uv.x = (loop.uv.x - 0.375) * 0.5 + 0.375
 h_bad = check_object_trim_health(obj_sq, get_layout(scene=bpy.context.scene), tolerance=0.10)
 assert h_bad["aspect_stretch"] == [0], h_bad
-bpy.context.scene.tss_settings.auto_resize_fit_locked = False
+bpy.context.scene.tss_settings.auto_resize_single = False
 
 # (c) Restore the 2 x 1 footprint to test the tiling sample.
 for v in obj_sq.data.vertices:

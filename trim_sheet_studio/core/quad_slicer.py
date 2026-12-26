@@ -28,8 +28,10 @@ from ..schema.mesh_attrs import (
     copy_face_tss_attrs,
 )
 from ..schema.layout_schema import index_regions_by_id
+from ..schema.rules import normalize_resize_mode
 from ..utils.uv_compat import ensure_bmesh_uv_layer, channel_id, uv_channels, bound_uv
 from .layout_service import build_sheet_layout_map, resolve_layout_for_face
+from .period_math import compute_target_panel_size
 from .ring_topology import (
     trace_quad_ring,
     sampling_spans,
@@ -469,25 +471,65 @@ def check_quads(bm, previous):
             raise ValueError("相邻的非四边面会被破坏")
 
 
-def size_single_panel(obj, face, reg, mw, layers):
-    """Match the two physical trim dimensions without moving the island centre."""
+def resize_panel(
+    obj,
+    face,
+    reg,
+    mw,
+    layers,
+    *,
+    resize_mode="SINGLE",
+    remainder_mode="FIT_NEAREST",
+    strip_scale_mode="KEEP_ASPECT",
+    strict=False,
+):
+    """
+    Resize an independent rectangular quad around its center to match trim region dimensions.
+
+    Supports all four tile modes:
+    - SINGLE: match 1x region physical size (W, H) without cuts.
+    - CONTINUOUS: match exact non-tiling axis and integer periods on tiling axis(es) (sliced next).
+    When `strict=False`, ineligible faces (welded neighbors, non-rectangles, shared meshes,
+    locked/structural edges, or active links) are skipped cleanly with a human-readable reason.
+    """
+    mode = normalize_resize_mode(resize_mode)
+    if mode == "NONE" or reg is None:
+        return None, None
+
+    def _fail(reason):
+        if strict:
+            raise ValueError(reason)
+        return None, reason
+
     frame = get_quad_frame(face, mw, face[layers[ATTR_FACE_ORIENT]])
     if frame is None:
-        raise ValueError("单块平铺需要独立矩形四边面")
-    w, h = reg["physical_size_m"]
+        return _fail("非有效四边面，已跳过自动调尺寸")
     u, v = frame["len_u"], frame["len_v"]
-    if min(w, h, u, v) < 1e-6:
-        raise ValueError("无法缩放零尺寸面或区块")
-    if abs(w - u) < 1e-5 and abs(h - v) < 1e-5:
-        return None
+    try:
+        target_u, target_v = compute_target_panel_size(
+            reg,
+            u,
+            v,
+            mode,
+            crop_mode=remainder_mode,
+            strip_scale_mode=strip_scale_mode,
+        )
+    except ValueError as exc:
+        return _fail(str(exc))
+
+    if min(target_u, target_v, u, v) < 1e-6:
+        return _fail("零尺寸面或区块，已跳过自动调尺寸")
+    if abs(target_u - u) < 1e-5 and abs(target_v - v) < 1e-5:
+        return None, None
     if obj.data.users > 1:
-        raise ValueError("单块缩放会影响共享网格，请先建立独立副本")
+        return _fail("共享网格无法自动调尺寸，已跳过并保留原尺寸")
     if any(e[layers[ATTR_EDGE_LOCK]] or e[layers[ATTR_EDGE_STRUCTURE]] for e in face.edges):
-        raise ValueError("单块缩放涉及锁边或结构边，已保留原网格")
+        return _fail("遇到锁边或结构边，已跳过自动调尺寸")
     if any(len(p.link_edges) != 2 or len(p.link_faces) != 1 for p in face.verts):
-        raise ValueError("单块缩放会移动相邻结构，请先分离独立面或选用连续平铺")
+        return _fail("面片与相邻结构相连，已跳过自动调尺寸")
     if has_active_links(obj):
-        raise ValueError("单块缩放涉及关联物体，请先核对关联")
+        return _fail("存在关联物体，已跳过自动调尺寸")
+
     a, b, c, d = frame["corners"]
     axis_u = b.co - a.co
     axis_v = d.co - a.co
@@ -496,13 +538,25 @@ def size_single_panel(obj, face, reg, mw, layers):
         abs((linear @ axis_u).normalized().dot((linear @ axis_v).normalized())) > 1e-4
         or (linear @ ((c.co - d.co) - axis_u)).length > 1e-5
     ):
-        raise ValueError("单块自动缩放仅适用于矩形，已保留原网格")
+        return _fail("非矩形面片，已跳过自动调尺寸")
+
     center = face.calc_center_median()
-    du = axis_u * (w / (2.0 * u))
-    dv = axis_v * (h / (2.0 * v))
+    du = axis_u * (target_u / (2.0 * u))
+    dv = axis_v * (target_v / (2.0 * v))
     for point, offset in zip((a, b, c, d), (-du - dv, du - dv, du + dv, -du + dv)):
         point.co = center + offset
-    return {"region_id": reg["id"], "from_m": [u, v], "to_m": [w, h]}
+    return {
+        "region_id": reg["id"],
+        "mode": mode,
+        "from_m": [round(u, 6), round(v, 6)],
+        "to_m": [round(target_u, 6), round(target_v, 6)],
+    }, None
+
+
+def size_single_panel(obj, face, reg, mw, layers):
+    """Backward-compatible strict 1x single-panel sizer around the island centre."""
+    change, _ = resize_panel(obj, face, reg, mw, layers, resize_mode="SINGLE", strict=True)
+    return change
 
 
 def stage_sync(
@@ -520,8 +574,10 @@ def stage_sync(
     offsets=None,
     dissolve=True,
     prefer_bindings=False,
-    auto_resize_fit_locked=False,
+    resize_mode="NONE",
+    strict_resize=False,
 ):
+    eff_resize_mode = normalize_resize_mode(resize_mode)
     previous = {f: set(f.verts) for f in bm.faces if len(f.verts) != 4}
     if not targets or any(f in previous for f in targets):
         raise ValueError("请先选中已分配的四边面")
@@ -557,19 +613,40 @@ def stage_sync(
         mapped_faces=0,
         dissolved_old_cuts=removed,
         resized=[],
+        resize_skipped=[],
     )
-    if auto_resize_fit_locked:
-        for f in scope:
+    if eff_resize_mode != "NONE":
+        bm.faces.index_update()
+        for f in bm.faces:
+            if f not in scope:
+                continue
             ref = resolve_layout_for_face(f[sheet_layer], layout, sheets)
             rmap = region_maps.get(id(ref))
             if rmap is None:
                 rmap = index_regions_by_id(ref)
                 region_maps[id(ref)] = rmap
             reg = rmap.get(f[region_layer])
-            if reg and reg["tile_mode"] == "FIT_LOCKED":
-                change = size_single_panel(obj, f, reg, mw, layers)
-                if change:
-                    report["resized"].append(change)
+            if reg is None:
+                continue
+            change, skip_reason = resize_panel(
+                obj,
+                f,
+                reg,
+                mw,
+                layers,
+                resize_mode=eff_resize_mode,
+                remainder_mode=remainder_mode,
+                strip_scale_mode=strip_scale_mode,
+                strict=strict_resize,
+            )
+            if change:
+                report["resized"].append(change)
+            elif skip_reason:
+                report["resize_skipped"].append(
+                    {"face_index": int(f.index), "region_id": int(reg["id"]), "reason": skip_reason}
+                )
+                if skip_reason not in report["warnings"]:
+                    report["warnings"].append(skip_reason)
 
     def tile_for(f):
         return _tile(

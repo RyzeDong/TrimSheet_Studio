@@ -5,7 +5,7 @@ import json
 import bpy
 
 from ..schema.layout_schema import IMAGE_PROP_KEY, get_region_by_id, normalize_layout
-from ..schema.rules import merge
+from ..schema.rules import merge, normalize_resize_mode
 from ..utils.uv_compat import get_scene_conflicts
 from .assembly import sync_groups
 from .layout_service import get_active_trim_image, get_image_sheet_id, get_layout, save_layout
@@ -30,7 +30,7 @@ def clear_post_publish_hooks():
     _POST_PUBLISH_HOOKS.clear()
 
 
-def apply_rules(img, rid, changes, *, manual=False, unlock=(), preview=False, auto_resize_fit_locked=None):
+def apply_rules(img, rid, changes, *, manual=False, unlock=(), preview=False, resize_mode=None):
     img = img or get_active_trim_image()
     if not img or img.library:
         raise ValueError("请先选择可写图组")
@@ -43,15 +43,15 @@ def apply_rules(img, rid, changes, *, manual=False, unlock=(), preview=False, au
     blocked = merge(
         region, changes, manual=manual, unlock=unlock, settings=settings
     )
-    report = publish(img, layout, {rid}, preview, auto_resize_fit_locked=auto_resize_fit_locked)
+    report = publish(img, layout, {rid}, preview, resize_mode=resize_mode)
     return dict(ok=True, region=region, blocked=blocked, **report)
 
 
-def publish(img, layout, changed, preview=False, restrict=None, auto_resize_fit_locked=None):
+def publish(img, layout, changed, preview=False, restrict=None, resize_mode=None):
     sid = get_image_sheet_id(img, persist=not preview)
     sync_settings = (
-        {"auto_resize_fit_locked": bool(auto_resize_fit_locked)}
-        if auto_resize_fit_locked is not None
+        {"resize_mode": normalize_resize_mode(resize_mode)}
+        if resize_mode is not None
         else None
     )
     result = sync_groups(sid, layout, changed, preview, restrict, settings=sync_settings)

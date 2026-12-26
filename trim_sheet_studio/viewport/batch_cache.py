@@ -218,6 +218,8 @@ def rebuild_cache_safe(context=None):
 
         # 2. Cut preview segments (pure read-only, multi-sheet aware)
         if props.show_cut_preview:
+            from ..schema.rules import resize_mode_from_settings
+
             prev = preview_trim_cuts_for_object(
                 obj,
                 layout,
@@ -226,7 +228,7 @@ def rebuild_cache_safe(context=None):
                 keep_uv_in_01=props.keep_uv_in_01,
                 strip_scale_mode=props.strip_scale_mode,
                 sheet_layouts=sheet_layouts,
-                auto_resize_fit_locked=props.auto_resize_fit_locked,
+                resize_mode=resize_mode_from_settings(props),
             )
             if prev.get("ok"):
                 for a, b in prev.get("segments", []):

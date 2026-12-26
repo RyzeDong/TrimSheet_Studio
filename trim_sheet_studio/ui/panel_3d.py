@@ -96,9 +96,10 @@ class TSS_PT_main_3d(bpy.types.Panel):
 
         # --- Row 3: Primary Action Hub (Left options slot + Right Hero CTA Button) ---
         box_act = ui.box()
-        hero_split = box_act.split(factor=0.38, align=False)
+        hero_split = box_act.split(factor=0.46, align=False)
         col_opts = hero_split.column(align=True)
-        col_opts.prop(props, "auto_resize_fit_locked", text="适配尺寸")
+        col_opts.prop(props, "auto_resize_single", text="适配单块尺寸")
+        col_opts.prop(props, "auto_resize_continuous", text="适配连续尺寸")
         hero = hero_split.row()
         hero.scale_y = 1.9
         hero.operator("tss.apply_trim_sync", text="更新模型与UV", icon="CHECKMARK")

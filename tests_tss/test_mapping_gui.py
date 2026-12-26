@@ -40,7 +40,7 @@ layout = get_preset_layout("ULTIMATE_TRIM")
 layout["regions"][8].update(name="局部砖块 (1.0m)", tile_mode="TILE_UV")
 image = generate_blockout_image(layout)["image"]
 objects = []
-assert sc.tss_settings.auto_resize_fit_locked is False
+assert sc.tss_settings.auto_resize_single is False and sc.tss_settings.auto_resize_continuous is False
 for i, rid in enumerate((7, 8, 9, 10)):
     mesh = bpy.data.meshes.new("Panel")
     mesh.from_pydata([(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)], [], [(0, 1, 2, 3)])
@@ -116,8 +116,8 @@ def run():
             simulate("ESC", "PRESS")
             simulate("ESC", "RELEASE")
         elif step == 4:
-            assert sc.tss_settings.auto_resize_fit_locked is False
-            sc.tss_settings.auto_resize_fit_locked = True
+            assert sc.tss_settings.auto_resize_single is False and sc.tss_settings.auto_resize_continuous is False
+            sc.tss_settings.auto_resize_single = True
             with bpy.context.temp_override(window=win, area=area, region=ui):
                 for rid in (7, 8, 10):
                     r = bpy.ops.tss.region_rules(rid=rid, image_name=image.name, role="FIT_LOCKED")

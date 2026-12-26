@@ -60,8 +60,9 @@ def square(name, rid=8, width=2, old_grid=False):
     return obj
 
 
-# 0.6.4: Default auto_resize_fit_locked=False preserves 2x2m geometry while still reporting target density errors.
-assert bpy.context.scene.tss_settings.auto_resize_fit_locked is False
+# 0.6.5: Default auto_resize_single/continuous=False preserves 2x2m geometry while still reporting target density errors.
+assert bpy.context.scene.tss_settings.auto_resize_single is False
+assert bpy.context.scene.tss_settings.auto_resize_continuous is False
 preserved = square("PreservedOff")
 assert preserved.data.polygons[0].area == 4
 h_off = api.check_trim_health(preserved.name)
@@ -72,9 +73,11 @@ assert bpy.ops.tss.fix_issues() == {"FINISHED"}
 assert preserved.data.polygons[0].area == 4
 bpy.data.objects.remove(preserved, do_unlink=True)
 
-# Enable 适配尺寸 (auto_resize_fit_locked=True) to verify automatic single-panel physical sizing.
-bpy.context.scene.tss_settings.auto_resize_fit_locked = True
+# Enable 适配单块尺寸 (auto_resize_single=True): assign preserves geometry (A2); sync resizes to 1x1m!
+bpy.context.scene.tss_settings.auto_resize_single = True
 green = square("Green")
+assert green.data.polygons[0].area == 4, "Assign must NOT resize before apply_trim_sync!"
+assert api.apply_trim_sync(green.name)["ok"]
 blue = square("Blue", 9, old_grid=True)
 h = api.check_trim_health(green.name)
 print("GREEN", h, flush=True)
@@ -82,7 +85,7 @@ assert h["density_px_per_m"][0] == (508.0, 508.0) and h["healthy"], h
 assert tuple(green.data.polygons[0].center) == (1, 1, 0)
 assert green.data.polygons[0].area == 1
 assert len(blue.data.polygons) == 4 and api.check_trim_health(blue.name)["healthy"]
-print("[PASS] default geometry preservation + physical sizing when enabled")
+print("[PASS] default geometry preservation + physical sizing on sync when enabled")
 
 # Reproduce an old 2 m single panel whose synced length also says 2 m.
 for v in green.data.vertices:
@@ -116,7 +119,8 @@ for p in green.data.uv_layers.active.data:
 bad = api.check_trim_health(green.name)
 assert not bad["healthy"] and bad["incomplete_fit"] == [0], bad
 assert api.apply_trim_sync(green.name)["ok"] and api.check_trim_health(green.name)["healthy"]
-assert api.check_trim_health(square("Stretched", 8, 1).name)["healthy"]
+stretched = square("Stretched", 8, 1)
+assert api.apply_trim_sync(stretched.name)["ok"] and api.check_trim_health(stretched.name)["healthy"]
 print("[PASS] real distortion, incomplete images and effective legacy mapping")
 preview = api.set_region_rules(9, {"role": "FIT_LOCKED"}, img.name, preview=True)
 assert preview["ok"] and len(blue.data.polygons) == 4
@@ -147,7 +151,7 @@ assert blue.data.polygons[0].area == 1
 for v in blue.data.vertices:
     v.co *= 2
 blue.data.update()
-assert api.set_region_rules(9, {"role": "TILE_UV"}, img.name)["ok"]
+assert api.set_region_rules(9, {"role": "TILE_UV"}, img.name, resize_mode="NONE")["ok"]
 assert len(blue.data.polygons) == 4 and api.check_trim_health(blue.name)["healthy"]
 assert bpy.ops.tss.region_rules(rid=9, image_name=img.name, role="FIT_LOCKED") == {"FINISHED"}
 assert len(blue.data.polygons) == 1 and api.get_region_rules(9, img.name)["locks"] == ["role"]
@@ -160,7 +164,7 @@ assert bpy.ops.tss.region_rules(rid=9, image_name=img.name, role="FIT_LOCKED", u
 assert not api.get_region_rules(9, img.name)["locks"]
 print("[PASS] generic behaviour names, legacy defaults, manual lock and release")
 
-assert api.set_region_rules(9, {"role": "TILE_UV"}, img.name)["ok"]
+assert api.set_region_rules(9, {"role": "TILE_UV"}, img.name, resize_mode="NONE")["ok"]
 protected = square("Protected", 9, old_grid=True)
 with draft(protected) as bm:
     layers = ensure_bmesh_layers(bm)
@@ -185,6 +189,7 @@ print("[PASS] user grid preserved")
 
 # Non-uniform scale, rotation and translation must remain object properties.
 panel = square("Transformed")
+assert api.apply_trim_sync(panel.name)["ok"]
 panel.scale = (2.5, 0.5, 1)
 panel.rotation_euler.z = 0.33
 panel.location = (10, -20, 0)
@@ -197,13 +202,15 @@ for edge in panel.data.edges:
     a, b = (mw @ panel.data.vertices[i].co for i in edge.vertices)
     assert abs((a - b).length - 1) < 1e-5
 assert api.check_trim_health(panel.name)["healthy"]
+# Locked edge: 0.6.5 safely skips resizing (preserving vertices) and warns instead of aborting UV update.
 for v in panel.data.vertices:
     v.co *= 2
 panel.data.attributes["tss_lock"].data[0].value = 1
 before = [tuple(v.co) for v in panel.data.vertices]
-assert not api.apply_trim_sync(panel.name)["ok"]
+r_locked = api.apply_trim_sync(panel.name)
+assert r_locked["ok"] and len(r_locked["resize_skipped"]) == 1 and r_locked["warnings"], r_locked
 assert before == [tuple(v.co) for v in panel.data.vertices]
-print("[PASS] centre and object transform preserved, locked panel rejected")
+print("[PASS] centre and object transform preserved, locked panel safely skipped resize")
 
 from trim_sheet_studio.schema.layout_schema import normalize_layout
 
@@ -229,10 +236,10 @@ for v in band.data.vertices:
 band.data.update()
 for direction in ("MIRROR", "REPEAT"):
     assert api.set_region_rules(
-        1, {"role": "TILE_U", "repeat": direction, "crop": "STRICT_CROP"}, img.name
+        1, {"role": "TILE_U", "repeat": direction, "crop": "STRICT_CROP"}, img.name, resize_mode="NONE"
     )["ok"]
     for keep in (True, False):
-        r = api.apply_trim_sync(band.name, image_name=img.name, keep_uv_in_01=keep)
+        r = api.apply_trim_sync(band.name, image_name=img.name, keep_uv_in_01=keep, resize_mode="NONE")
         assert r["ok"], r
         mesh = band.data
         slopes = []
@@ -251,6 +258,7 @@ print("[PASS] alternating mirror and normal repeat with wrap on and off")
 assert api.set_region_rules(5, {"role": "FIT_LOCKED"}, img.name)["ok"]
 thin = square("Thin", 5)
 assert api.assign_faces_region(thin.name, [0], 5, orient=1, image_name=img.name)["ok"]
+assert api.apply_trim_sync(thin.name, image_name=img.name)["ok"]
 bpy.context.view_layer.update()
 assert abs(thin.dimensions.x - 0.25) < 1e-5 and abs(thin.dimensions.y - 4) < 1e-5, thin.dimensions
 h = api.check_trim_health(thin.name)

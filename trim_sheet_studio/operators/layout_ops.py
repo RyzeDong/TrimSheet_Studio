@@ -196,6 +196,8 @@ class TSS_OT_reflow_scene_uv(bpy.types.Operator):
             face_indices = list(range(len(bmesh.from_edit_mesh(obj.data).faces)))
         else:
             face_indices = list(range(len(obj.data.polygons)))
+        from ..schema.rules import resize_mode_from_settings
+
         res = apply_trim_sync_to_object(
             obj,
             layout,
@@ -207,7 +209,7 @@ class TSS_OT_reflow_scene_uv(bpy.types.Operator):
             strip_scale_mode=props.strip_scale_mode,
             keep_uv_in_01=props.keep_uv_in_01,
             sheet_layouts=sheet_layouts,
-            auto_resize_fit_locked=props.auto_resize_fit_locked,
+            resize_mode=resize_mode_from_settings(props),
         )
         mark_dirty(immediate=True)
         tag_redraw_all(context)

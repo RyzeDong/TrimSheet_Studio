@@ -214,12 +214,14 @@ def analyze_mesh_groups(obj_name, angle_threshold_deg=35.0):
     return _analyze_mesh_groups(obj, angle_threshold_deg=float(angle_threshold_deg))
 
 
-def _resolve_auto_resize(auto_resize_fit_locked):
-    if auto_resize_fit_locked is not None:
-        return bool(auto_resize_fit_locked)
+def _resolve_resize_mode(resize_mode):
+    from ..schema.rules import normalize_resize_mode, resize_mode_from_settings
+
+    if resize_mode is not None:
+        return normalize_resize_mode(resize_mode)
     scene = getattr(bpy.context, "scene", None)
     props = getattr(scene, "tss_settings", None) if scene else None
-    return bool(getattr(props, "auto_resize_fit_locked", False))
+    return resize_mode_from_settings(props)
 
 
 @_checked_target
@@ -233,7 +235,6 @@ def assign_faces_region(
     auto_assign_material=True,
     keep_uv_in_01=True,
     strip_scale_mode="KEEP_ASPECT",
-    auto_resize_fit_locked=None,
 ):
     """Assign a Trim Region ID (and optional orientation mask & material) to specified face indices."""
     obj = _get_mesh_obj(obj_name)
@@ -253,7 +254,6 @@ def assign_faces_region(
         keep_uv_in_01=keep_uv_in_01,
         image=img,
         auto_assign_material=auto_assign_material,
-        auto_resize_fit_locked=_resolve_auto_resize(auto_resize_fit_locked),
     )
     mark_dirty(immediate=True)
     tag_redraw_all()
@@ -271,7 +271,6 @@ def rotate_or_flip_faces(
     uv_layer="",
     keep_uv_in_01=True,
     strip_scale_mode="KEEP_ASPECT",
-    auto_resize_fit_locked=None,
 ):
     """Rotate (90 deg increments) or flip UV orientation memory on specified faces (multi-sheet aware)."""
     obj = _get_mesh_obj(obj_name)
@@ -290,7 +289,6 @@ def rotate_or_flip_faces(
         strip_scale_mode=strip_scale_mode,
         keep_uv_in_01=keep_uv_in_01,
         sheet_layouts=sheet_layouts,
-        auto_resize_fit_locked=_resolve_auto_resize(auto_resize_fit_locked),
     )
     mark_dirty(immediate=True)
     tag_redraw_all()
@@ -306,9 +304,9 @@ def preview_trim_cuts(
     image_name=None,
     keep_uv_in_01=True,
     strip_scale_mode="KEEP_ASPECT",
-    auto_resize_fit_locked=None,
+    resize_mode=None,
 ):
-    """Dry-run cut planner returning ring summaries, resized panel dimensions, and pending info (no mesh mutation)."""
+    """Dry-run cut planner returning ring summaries, resized panel dimensions, skipped resizes, and pending info (no mesh mutation)."""
     obj = _get_mesh_obj(obj_name)
     if obj is None:
         return {"ok": False, "error": f"找不到网格物体: {obj_name}"}
@@ -323,7 +321,7 @@ def preview_trim_cuts(
         keep_uv_in_01=keep_uv_in_01,
         strip_scale_mode=strip_scale_mode,
         sheet_layouts=sheet_layouts,
-        auto_resize_fit_locked=_resolve_auto_resize(auto_resize_fit_locked),
+        resize_mode=_resolve_resize_mode(resize_mode),
     )
     if not res.get("ok"):
         return res
@@ -331,6 +329,7 @@ def preview_trim_cuts(
         "ok": True,
         "planned_cut_segments": len(res.get("segments", [])),
         "resized": res.get("resized", []),
+        "resize_skipped": res.get("resize_skipped", []),
         "rings": res.get("rings", []),
         "warnings": res.get("warnings", []),
     }
@@ -353,9 +352,9 @@ def apply_trim_sync(
     keep_uv_in_01=True,
     strip_scale_mode="KEEP_ASPECT",
     confirm_pending=False,
-    auto_resize_fit_locked=None,
+    resize_mode=None,
 ):
-    """Execute reversible 0-Ngon quad-ring auto-slicing and folded UV alignment."""
+    """Execute reversible 0-Ngon quad-ring auto-slicing, optional panel resizing, and folded UV alignment."""
     obj = _get_mesh_obj(obj_name)
     if obj is None:
         return {"ok": False, "error": f"找不到网格物体: {obj_name}"}
@@ -373,7 +372,7 @@ def apply_trim_sync(
         keep_uv_in_01=keep_uv_in_01,
         sheet_layouts=sheet_layouts,
         confirm_pending=bool(confirm_pending),
-        auto_resize_fit_locked=_resolve_auto_resize(auto_resize_fit_locked),
+        resize_mode=_resolve_resize_mode(resize_mode),
     )
     mark_dirty(immediate=True)
     tag_redraw_all()
@@ -430,14 +429,14 @@ def get_region_rules(region_id, image_name=None):
 
 
 @_checked_target
-def set_region_rules(region_id, changes, image_name=None, preview=False, auto_resize_fit_locked=None):
+def set_region_rules(region_id, changes, image_name=None, preview=False, resize_mode=None):
     """Patch unlocked fields. Manual overrides are available only in the UI."""
     return _apply_rules(
         _get_image(image_name),
         region_id,
         changes,
         preview=preview,
-        auto_resize_fit_locked=auto_resize_fit_locked,
+        resize_mode=resize_mode,
     )
 
 
