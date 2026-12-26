@@ -309,6 +309,21 @@ class TestContractsAndArchitecture(unittest.TestCase):
         self.assertTrue(callable(build_mod.build_zip))
         self.assertTrue(callable(build_mod.main))
 
+    def test_changelog_structure_and_build_verification(self):
+        build_mod = _load_module_direct("build_trim_zip_test_changelog", ROOT / "build_trim_zip.py")
+        ver = build_mod._read_manifest_version(str(PKG_ROOT))
+        self.assertEqual(ver, build_mod._read_init_version(str(PKG_ROOT)))
+        build_mod._verify_changelog(str(ROOT), ver)
+        with self.assertRaises(ValueError):
+            build_mod._verify_changelog(str(ROOT), "9.9.9")
+
+        index_text = (ROOT / "开发日志" / "更新日志.md").read_text(encoding="utf-8")
+        archive_dir = ROOT / "开发日志" / "archive"
+        archived = sorted(p.name for p in archive_dir.glob("*.md"))
+        self.assertGreaterEqual(len(archived), 4)
+        for fname in archived:
+            self.assertIn(f"archive/{fname}", index_text, f"{fname} missing from 更新日志.md index")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

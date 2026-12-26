@@ -57,13 +57,27 @@ def _read_init_version(pkg_dir):
 
 
 def _verify_changelog(root_dir, version):
+    agents_path = os.path.join(root_dir, "AGENTS.md")
+    if not os.path.isfile(agents_path):
+        raise ValueError("仓库根目录缺少常青交接文档 AGENTS.md")
     log_dir = os.path.join(root_dir, "开发日志")
-    md_files = sorted(s for s in os.listdir(log_dir) if s.lower().endswith(".md"))
+    md_files = sorted(
+        s for s in os.listdir(log_dir) if s.lower().endswith(".md") and os.path.isfile(os.path.join(log_dir, s))
+    )
     if md_files != ["更新日志.md"]:
-        raise ValueError("开发日志目录只应保留更新日志.md")
-    with open(os.path.join(log_dir, "更新日志.md"), encoding="utf-8") as log:
+        raise ValueError("开发日志根目录只应保留更新日志.md，版本详单请放入 开发日志/archive/")
+    index_path = os.path.join(log_dir, "更新日志.md")
+    with open(index_path, encoding="utf-8") as index_f:
+        index_text = index_f.read()
+    archive_rel = f"archive/{version}.md"
+    if archive_rel not in index_text:
+        raise ValueError(f"请在 开发日志/更新日志.md 索引表中登记 {archive_rel}")
+    archive_path = os.path.join(log_dir, "archive", f"{version}.md")
+    if not os.path.isfile(archive_path):
+        raise ValueError(f"缺少版本详单文件：开发日志/{archive_rel}")
+    with open(archive_path, encoding="utf-8") as log:
         if not re.search(r"^## [0-9.]+ → " + re.escape(version) + r"$", log.read(), re.MULTILINE):
-            raise ValueError(f"请在统一更新日志中记录 {version}")
+            raise ValueError(f"请在 开发日志/{archive_rel} 中使用二级标题 '## <起始版本> → {version}'")
 
 
 def _should_skip_file(fname):
