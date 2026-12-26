@@ -8,6 +8,12 @@ from ..schema.mesh_attrs import (
     ATTR_FACE_SHEET_ID,
     ATTR_FACE_REGION_ID,
     ATTR_FACE_ORIENT,
+    ATTR_FACE_FIT_MODE,
+    ATTR_FACE_SYNCED_U,
+    ATTR_FACE_SYNCED_V,
+    ATTR_FACE_ZONE,
+    ATTR_FACE_WEIGHT,
+    ATTR_FACE_UV,
     ensure_bmesh_layers,
     decode_orient,
     encode_orient,
@@ -15,15 +21,16 @@ from ..schema.mesh_attrs import (
 from ..schema.layout_schema import get_region_by_id
 from ..utils.uv_compat import ensure_bmesh_uv_layer, channel_id, uv_channels, bound_uv
 from .layout_service import (
+    build_sheet_layout_map,
     ensure_trim_material_for_image,
     get_image_sheet_id,
     resolve_layout_for_face,
 )
 from .uv_mapper import map_quad_face_uv, map_non_quad_face_uv
 from .ring_topology import get_quad_frame, sampling_spans, breakpoints, phase
-
-
-from .transaction import snapshot, commit_group, material_slot, metric_matrix
+from .transaction import bmesh_view, snapshot, commit_group, material_slot, metric_matrix
+from .quad_slicer import stage_sync, size_single_panel
+from .placement import propose, cancel
 
 
 def _initial_uv(face, reg, mw, orient, keep, scale):
@@ -57,18 +64,19 @@ def assign_region_to_faces(
 ):
     """
     Assign a trim region ID to selected (or specified) faces:
-    - Optionally auto-assigns the matching Trim Sheet material to those faces!
-    - Maps initial UV cleanly inside [0, 1] when keep_uv_in_01=True.
+    - Optionally auto-assigns the matching Trim Sheet material to those faces
+    - Maps initial UV cleanly inside [0, 1] when keep_uv_in_01=True
     """
     if obj is None or obj.type != "MESH":
         return {"ok": False, "error": "目标不是网格物体"}
 
-    # Resolve target before staging. Material slots are appended only at commit.
     img = image
     if img is None and layout and layout.get("image_name"):
         img = bpy.data.images.get(layout["image_name"])
-    if region_id and (not layout or not get_region_by_id(layout, region_id)):
+    reg = get_region_by_id(layout, region_id) if (layout and region_id > 0) else None
+    if region_id and reg is None:
         return {"ok": False, "error": "目标区块不存在"}
+
     bm, is_edit = snapshot(obj), obj.mode == "EDIT"
     try:
         bm.faces.ensure_lookup_table()
@@ -76,6 +84,13 @@ def assign_region_to_faces(
         sheet_layer = layers[ATTR_FACE_SHEET_ID]
         region_layer = layers[ATTR_FACE_REGION_ID]
         orient_layer = layers[ATTR_FACE_ORIENT]
+        zone_layer = layers[ATTR_FACE_ZONE]
+        uv_key_layer = layers[ATTR_FACE_UV]
+        weight_layer = layers[ATTR_FACE_WEIGHT]
+        fit_layer = layers[ATTR_FACE_FIT_MODE]
+        sync_u_layer = layers[ATTR_FACE_SYNCED_U]
+        sync_v_layer = layers[ATTR_FACE_SYNCED_V]
+
         uv_layer = ensure_bmesh_uv_layer(bm, uv_layer_name) if map_uv_immediately else None
 
         if face_indices is not None:
@@ -89,44 +104,75 @@ def assign_region_to_faces(
         if not targets:
             return {"ok": False, "error": "请先选中至少一个面"}
 
-        from .placement import propose, cancel
-
         cancel(obj)
         if region_id and map_uv_immediately:
             proposal = propose(
                 obj,
                 bm,
                 targets,
-                get_region_by_id(layout, region_id),
+                reg,
                 layout,
                 img,
                 uv_layer_name,
                 auto_assign_material,
+                orient=orient,
+                keep_uv_in_01=keep_uv_in_01,
+                strip_scale_mode=strip_scale_mode,
             )
             if proposal is not None:
                 return proposal
-        sheet_id = get_image_sheet_id(img, persist=True) if img and region_id else 0
-        mat_slot_idx, mat_name_assigned, materials = -1, "", ()
-        if auto_assign_material and region_id and img:
-            mat = ensure_trim_material_for_image(img, uv_layer_name)
-            mat_slot_idx, materials = material_slot(obj, mat)
-            mat_name_assigned = mat.name
-        reg = get_region_by_id(layout, region_id) if (layout and region_id > 0) else None
+
+        # Compute sheet_id without persisting until all staging validations succeed
+        sheet_id = get_image_sheet_id(img, persist=False) if img and region_id else 0
         mw = metric_matrix(obj)
 
-        zone = layers["tss_zone"]
-        next_zone = max((f[zone] for f in bm.faces), default=0) + 1
+        # Detect partial reassignment of an existing zone so different regions never share one zone ID
+        target_set = set(targets)
+        zone_counts = {}
+        for f in bm.faces:
+            z = f[zone_layer]
+            if z > 0:
+                zone_counts[z] = zone_counts.get(z, 0) + 1
+        target_zone_counts = {}
         for f in targets:
-            if not f[zone]:
-                f[zone] = next_zone
+            z = f[zone_layer]
+            if z > 0:
+                target_zone_counts[z] = target_zone_counts.get(z, 0) + 1
+        partial_zones = {z for z, c in target_zone_counts.items() if c < zone_counts.get(z, 0)}
+
+        next_zone = max((f[zone_layer] for f in bm.faces), default=0) + 1
+        split_zone_map = {}
+
+        for f in targets:
+            if int(region_id) <= 0:
+                f[zone_layer] = 0
+                f[uv_key_layer] = 0
+                f[region_layer] = 0
+                f[sheet_layer] = 0
+                f[fit_layer] = 0
+                f[weight_layer] = 0.0
+                f[sync_u_layer] = 0.0
+                f[sync_v_layer] = 0.0
+                if orient is not None:
+                    f[orient_layer] = int(orient)
+                continue
+
+            cur_z = f[zone_layer]
+            if cur_z == 0:
+                f[zone_layer] = next_zone
                 next_zone += 1
-            f[layers["tss_uv_key"]] = channel_id(uv_layer.name) if region_id and uv_layer else 0
+            elif cur_z in partial_zones:
+                if cur_z not in split_zone_map:
+                    split_zone_map[cur_z] = next_zone
+                    next_zone += 1
+                f[zone_layer] = split_zone_map[cur_z]
+
+            f[uv_key_layer] = channel_id(uv_layer.name) if uv_layer else 0
             f[region_layer] = int(region_id)
-            f[sheet_layer] = int(sheet_id) if int(region_id) > 0 else 0
+            f[sheet_layer] = int(sheet_id)
             if orient is not None:
                 f[orient_layer] = int(orient)
-            if mat_slot_idx >= 0:
-                f.material_index = mat_slot_idx
+
             if map_uv_immediately and reg is not None and reg["tile_mode"] != "FIT_LOCKED":
                 if len(f.verts) == 4:
                     map_quad_face_uv(
@@ -145,24 +191,44 @@ def assign_region_to_faces(
 
         resized = []
         if map_uv_immediately and reg and reg["tile_mode"] == "FIT_LOCKED":
-            from .slice_engine import stage_sync
-            from .layout_service import build_sheet_layout_map
+            quad_targets = [f for f in targets if len(f.verts) == 4]
+            non_quad_targets = [f for f in targets if len(f.verts) != 4]
+            if quad_targets:
+                sheets = build_sheet_layout_map()
+                if sheets.get(sheet_id, {}).get("ambiguous"):
+                    raise ValueError("图组身份重复，请先核对图组")
+                sheets[sheet_id] = layout
+                res = stage_sync(
+                    obj,
+                    bm,
+                    layout,
+                    quad_targets,
+                    uv_layer_name=uv_layer_name,
+                    sheet_layouts=sheets,
+                    strip_scale_mode=strip_scale_mode,
+                    keep_uv_in_01=keep_uv_in_01,
+                )
+                resized = res["resized"]
+            for nf in non_quad_targets:
+                map_non_quad_face_uv(nf, reg, layout, mw, uv_layer, layers)
 
-            sheets = build_sheet_layout_map()
-            if sheets.get(sheet_id, {}).get("ambiguous"):
-                raise ValueError("图组身份重复，请先核对图组")
-            sheets[sheet_id] = layout
-            res = stage_sync(
-                obj,
-                bm,
-                layout,
-                targets,
-                uv_layer_name=uv_layer_name,
-                sheet_layouts=sheets,
-                strip_scale_mode=strip_scale_mode,
-                keep_uv_in_01=keep_uv_in_01,
-            )
-            resized = res["resized"]
+        # Defer external Blender ID writes (material creation & sheet_id persist) until staging passes!
+        mat_slot_idx, mat_name_assigned, materials = -1, "", ()
+        if auto_assign_material and region_id and img:
+            mat = ensure_trim_material_for_image(img, uv_layer_name)
+            mat_slot_idx, materials = material_slot(obj, mat)
+            mat_name_assigned = mat.name if mat else ""
+            if mat_slot_idx >= 0:
+                for f in bm.faces:
+                    if f.is_valid and (f in target_set or (
+                        f[region_layer] == int(region_id)
+                        and f[sheet_layer] == int(sheet_id)
+                        and f[zone_layer] in {tf[zone_layer] for tf in targets if tf.is_valid}
+                    )):
+                        f.material_index = mat_slot_idx
+
+        if img and region_id:
+            get_image_sheet_id(img, persist=True)
         commit_group([(obj, bm, materials)])
         return {
             "ok": True,
@@ -172,7 +238,7 @@ def assign_region_to_faces(
             "assigned_faces": len(targets),
             "material_assigned": mat_name_assigned,
         }
-    except Exception as exc:
+    except (ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
     finally:
         bm.free()
@@ -201,6 +267,7 @@ def transform_face_orientation(
         sheet_layer = layers[ATTR_FACE_SHEET_ID]
         region_layer = layers[ATTR_FACE_REGION_ID]
         orient_layer = layers[ATTR_FACE_ORIENT]
+        uv_key_layer = layers[ATTR_FACE_UV]
         uv_layer = ensure_bmesh_uv_layer(bm, uv_layer_name)
         mw = metric_matrix(obj)
 
@@ -230,38 +297,71 @@ def transform_face_orientation(
             sid = int(f[sheet_layer])
             f_layout = resolve_layout_for_face(sid, layout, sheet_layouts)
             reg = get_region_by_id(f_layout, rid) if rid > 0 else None
-            if reg is not None and len(f.verts) == 4:
-                if reg["tile_mode"] == "FIT_LOCKED" and delta_rot % 2:
-                    from .slice_engine import size_single_panel
-
-                    size_single_panel(obj, f, reg, mw, layers)
-                map_quad_face_uv(
-                    f,
-                    reg,
-                    f_layout,
-                    mw,
-                    uv_layer if uv_layer_name else bound_uv(f, layers, channels, uv_layer),
-                    layers,
-                    strip_scale_mode=strip_scale_mode,
-                    keep_uv_in_01=keep_uv_in_01,
-                    **_initial_uv(f, reg, mw, f[orient_layer], keep_uv_in_01, strip_scale_mode),
-                )
+            if reg is not None:
+                target_uv = uv_layer if uv_layer_name else bound_uv(f, layers, channels, uv_layer)
+                if uv_layer_name:
+                    f[uv_key_layer] = channel_id(target_uv.name)
+                if len(f.verts) == 4:
+                    if reg["tile_mode"] == "FIT_LOCKED" and delta_rot % 2:
+                        size_single_panel(obj, f, reg, mw, layers)
+                    map_quad_face_uv(
+                        f,
+                        reg,
+                        f_layout,
+                        mw,
+                        target_uv,
+                        layers,
+                        strip_scale_mode=strip_scale_mode,
+                        keep_uv_in_01=keep_uv_in_01,
+                        **_initial_uv(f, reg, mw, f[orient_layer], keep_uv_in_01, strip_scale_mode),
+                    )
+                else:
+                    map_non_quad_face_uv(f, reg, f_layout, mw, target_uv, layers)
             updated += 1
 
         commit_group([(obj, bm, ())])
         return {"ok": True, "updated_faces": updated}
-    except Exception as exc:
+    except (ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
     finally:
         bm.free()
 
 
-def _open_bm(obj):
-    if obj.mode == "EDIT":
-        return bmesh.from_edit_mesh(obj.data), True
-    bm = bmesh.new()
-    bm.from_mesh(obj.data)
-    return bm, False
+def select_faces_in_edit_mode(obj, predicate):
+    """
+    Select faces matching `predicate(face_idx, face, bm)` reliably across Vertex, Edge,
+    and Face select modes in Edit Mode (clearing all stale vert/edge/face selection first).
+    """
+    if obj is None or obj.type != "MESH" or obj.mode != "EDIT":
+        return {"ok": False, "error": "请在编辑模式下选择面"}
+
+    bm = bmesh.from_edit_mesh(obj.data)
+    # Clear all element selections first so Vertex/Edge select modes never drop or leak selection
+    for v in bm.verts:
+        v.select_set(False)
+    for e in bm.edges:
+        e.select_set(False)
+    for f in bm.faces:
+        f.select_set(False)
+
+    count = 0
+    for f_idx, f in enumerate(bm.faces):
+        if predicate(f_idx, f, bm):
+            f.select_set(True)
+            for v in f.verts:
+                v.select_set(True)
+            for e in f.edges:
+                e.select_set(True)
+            count += 1
+    bm.select_flush(True)
+    bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+    return {"ok": True, "selected_faces": count}
+
+
+def select_faces_by_indices(obj, face_indices):
+    """Select exact face indices in Edit Mode across any selection mode."""
+    idx_set = set(face_indices)
+    return select_faces_in_edit_mode(obj, lambda f_idx, _f, _bm: f_idx in idx_set)
 
 
 def select_faces_by_region(obj, region_id, sheet_id=0):
@@ -272,18 +372,14 @@ def select_faces_by_region(obj, region_id, sheet_id=0):
     bm = bmesh.from_edit_mesh(obj.data)
     region_layer = bm.faces.layers.int.get(ATTR_FACE_REGION_ID)
     sheet_layer = bm.faces.layers.int.get(ATTR_FACE_SHEET_ID)
-    count = 0
-    for f in bm.faces:
+
+    def _match(_f_idx, f, _bm):
         rid_ok = region_layer is not None and int(f[region_layer]) == int(region_id)
         sid = int(f[sheet_layer]) if sheet_layer is not None else 0
         sid_ok = sheet_id <= 0 or sid == 0 or sid == int(sheet_id)
-        hit = rid_ok and sid_ok
-        f.select = hit
-        if hit:
-            count += 1
-    bm.select_flush_mode()
-    bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
-    return {"ok": True, "selected_faces": count}
+        return rid_ok and sid_ok
+
+    return select_faces_in_edit_mode(obj, _match)
 
 
 def pick_sheet_and_region_from_selection(obj):
@@ -291,8 +387,7 @@ def pick_sheet_and_region_from_selection(obj):
     if obj is None or obj.type != "MESH":
         return {"ok": False, "error": "请先选中一个网格模型"}
 
-    bm, is_edit = _open_bm(obj)
-    try:
+    with bmesh_view(obj) as (bm, is_edit):
         region_layer = bm.faces.layers.int.get(ATTR_FACE_REGION_ID)
         sheet_layer = bm.faces.layers.int.get(ATTR_FACE_SHEET_ID)
         if region_layer is None:
@@ -320,6 +415,3 @@ def pick_sheet_and_region_from_selection(obj):
         rid = int(target[region_layer])
         sid = int(target[sheet_layer]) if sheet_layer is not None else 0
         return {"ok": True, "sheet_id": sid, "region_id": rid}
-    finally:
-        if not is_edit:
-            bm.free()

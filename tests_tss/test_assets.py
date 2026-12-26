@@ -2,10 +2,12 @@
 
 from pathlib import Path
 from time import perf_counter
+import os
 import sys
 import bpy
 
 ROOT = Path(__file__).resolve().parents[1]
+SAMPLES = Path(os.environ.get("TSS_SAMPLES_DIR", str(ROOT / "samples")))
 sys.path.insert(0, str(ROOT))
 import trim_sheet_studio as tss
 
@@ -25,7 +27,7 @@ for name, n, h in [
     ("Building_before", 24, 0.6),
     ("Building_after", 24, 0.45),
 ]:
-    bpy.ops.wm.open_mainfile(filepath=str(ROOT / "samples" / (name + ".blend")), load_ui=False)
+    bpy.ops.wm.open_mainfile(filepath=str(SAMPLES / (name + ".blend")), load_ui=False)
     sc = bpy.context.scene
     image = sc.tss_settings.active_image
     assert image and image.packed_file
@@ -80,7 +82,7 @@ print("[PASS] saved samples, geometry roundtrip and rename performance")
 
 # Standalone wall. Emulate artist size changes and request the same preview that
 # drives the green lines, checking that only the input positions vary.
-bpy.ops.wm.open_mainfile(filepath=str(ROOT / "samples" / "Calibration.blend"), load_ui=False)
+bpy.ops.wm.open_mainfile(filepath=str(SAMPLES / "Calibration.blend"), load_ui=False)
 reference = bpy.data.objects["02  Reference - 15 cm"]
 assert api.check_trim_health(reference.name)["healthy"]
 assert len(reference.data.polygons) == 2

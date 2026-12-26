@@ -18,7 +18,17 @@ class TSS_PT_layout_uv(bpy.types.Panel):
     def draw(self, context):
         ui = self.layout
         props = context.scene.tss_settings
-        layout_data = get_layout(scene=context.scene)
+        try:
+            layout_data = get_layout(scene=context.scene)
+        except ValueError as exc:
+            box_bad = ui.box()
+            row_bad = box_bad.row()
+            row_bad.alert = True
+            row_bad.label(text=str(exc), icon="ERROR")
+            box_bad.prop(props, "active_sheet_enum", text="切换图组")
+            box_bad.operator("tss.add_sheet_menu", text="新增/导入图组", icon="ADD")
+            return
+
         regions = layout_data.get("regions", [])
         res_w, res_h = layout_data["resolution"]
         active_rid = int(props.active_region_id)
@@ -58,7 +68,7 @@ class TSS_PT_layout_uv(bpy.types.Panel):
         op_sv.direction = "VERTICAL"
         row_q2.operator("tss.duplicate_region", text="复制", icon="DUPLICATE")
 
-        # --- Selected Region Live Inline Editor (No Blocking Popups!) ---
+        # --- Selected Region Live Inline Editor ---
         if active_reg is not None:
             box_ed = ui.box()
             hdr = box_ed.row(align=True)
@@ -84,7 +94,7 @@ class TSS_PT_layout_uv(bpy.types.Panel):
             row_meta.label(text=f"物理尺寸：{pw:g}m × {ph:g}m", icon="GRID")
             row_meta.prop(props, "edit_padding_px", text="边距")
 
-        # --- Region List (Click to Select, No Popup) ---
+        # --- Region List (Click to Select) ---
         box_list = ui.box()
         row_hdr = box_list.row(align=True)
         row_hdr.label(text=f"全部分区（共 {len(regions)} 块）", icon="MESH_GRID")
@@ -110,6 +120,8 @@ class TSS_PT_layout_uv(bpy.types.Panel):
         row_td = box_top.row(align=True)
         row_td.prop(props, "td_preset", text="标准")
         row_td.label(text=f"{res_w}×{res_h}")
+        if props.td_preset == "CUSTOM":
+            box_top.prop(props, "texel_density", text="像素/米")
 
         row_pre = box_top.row(align=True)
         row_pre.prop(props, "preset_choice", text="")

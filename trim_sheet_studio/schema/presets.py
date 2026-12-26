@@ -153,22 +153,27 @@ def get_preset_layout(preset_key, image_name="", resolution=(2048, 2048), texel_
         }
         return normalize_layout(raw)
 
-    # Default: simple 4-strip architectural layout
-    raw = {
-        "image_name": image_name,
-        "resolution": res,
-        "texel_density_px_per_m": td,
-        "default_padding_px": 2,
-        "grid_snap_px": 32,
-        "regions": [
-            {"id": 1, "name": "墙体主块 (1.0m)", "rect_uv": [0.0, 0.0, 0.25, 0.5], "tile_mode": "TILE_U"},
-            {"id": 2, "name": "踢脚线 (0.5m)", "rect_uv": [0.25, 0.0, 0.375, 0.25], "tile_mode": "TILE_U"},
-            {"id": 3, "name": "装饰腰线 (0.25m)", "rect_uv": [0.375, 0.0, 0.4375, 0.125], "tile_mode": "TILE_U"},
-            {"id": 4, "name": "通栏屋檐 (免切线)", "rect_uv": [0.0, 0.75, 1.0, 1.0], "tile_mode": "TILE_U"},
-        ],
-    }
-    return normalize_layout(raw)
+    if preset_key == "SIMPLE_ARCH":
+        # Simple 4-strip architectural layout
+        raw = {
+            "image_name": image_name,
+            "resolution": res,
+            "texel_density_px_per_m": td,
+            "default_padding_px": 2,
+            "grid_snap_px": 32,
+            "regions": [
+                {"id": 1, "name": "墙体主块 (1.0m)", "rect_uv": [0.0, 0.0, 0.25, 0.5], "tile_mode": "TILE_U"},
+                {"id": 2, "name": "踢脚线 (0.5m)", "rect_uv": [0.25, 0.0, 0.375, 0.25], "tile_mode": "TILE_U"},
+                {"id": 3, "name": "装饰腰线 (0.25m)", "rect_uv": [0.375, 0.0, 0.4375, 0.125], "tile_mode": "TILE_U"},
+                {"id": 4, "name": "通栏屋檐 (免切线)", "rect_uv": [0.0, 0.75, 1.0, 1.0], "tile_mode": "TILE_U"},
+            ],
+        }
+        return normalize_layout(raw)
 
+    raise ValueError(f"未知的布局模板: {preset_key}")
+
+
+VALID_PRESETS = ("MIXED_TEST_BLOCKS", "ULTIMATE_TRIM", "SIMPLE_ARCH")
 
 PRESET_ITEMS = [
     ("MIXED_TEST_BLOCKS", "标准混合测试模板（含0.5m/1.0m/0.25m区块+通栏）", "包含多种局部切线区块、双向格栅、独立门板与通栏石檐，最适合上手与实测"),

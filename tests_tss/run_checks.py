@@ -1,10 +1,11 @@
-"""Run tests in new Blender processes, including a restart from isolated preferences."""
+"""Run pure-Python and Blender regression tests in isolated processes."""
 
 import argparse
 from pathlib import Path
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import re
 
@@ -18,6 +19,11 @@ parser.add_argument(
 parser.add_argument("--install-only", action="store_true")
 parser.add_argument("--views", action="store_true", help="Regenerate the seam renders")
 parser.add_argument("--report", type=Path)
+parser.add_argument(
+    "--gpu-backend",
+    choices=("opengl", "vulkan"),
+    help="Optional Blender --gpu-backend override for GUI runs (e.g. opengl under Xvfb)",
+)
 args = parser.parse_args()
 exe = args.blender.resolve(strict=True)
 manifest = (ROOT / "trim_sheet_studio" / "blender_manifest.toml").read_text(encoding="utf-8")
@@ -27,7 +33,28 @@ if args.report:
     args.report.mkdir(parents=True, exist_ok=True)
 
 
-def run(folder, name, gui=False, restart=False, **config):
+def run_pure_unit_tests():
+    cmd = [sys.executable, "-m", "unittest", "tests_tss/test_unit_pure.py", "-v"]
+    result = subprocess.run(
+        cmd,
+        cwd=ROOT,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=60,
+    )
+    output = result.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    if args.report:
+        (args.report / "test_unit_pure.txt").write_text(output, encoding="utf-8")
+    passed = result.returncode == 0
+    print("[OK]" if passed else "[FAIL]", "test_unit_pure", flush=True)
+    if not passed:
+        raise RuntimeError(output[-6000:])
+
+
+def run(folder, name, gui=False, restart=False, extra_args=(), **config):
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
     env = {
         **os.environ,
         "TEMP": str(folder),
@@ -38,6 +65,7 @@ def run(folder, name, gui=False, restart=False, **config):
         "BLENDER_USER_EXTENSIONS": str(folder / "extensions"),
         "TSS_TEST_OUTPUT": str(folder),
         "TSS_ZIP_PATH": str(package),
+        "TSS_EXPECTED_VERSION": version,
         "TSS_RESTART": str(int(restart)),
         "TSS_SAVE_PREFS": "0",
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -46,6 +74,8 @@ def run(folder, name, gui=False, restart=False, **config):
     }
     flags = [] if restart else ["--factory-startup"]
     if gui:
+        if args.gpu_backend:
+            flags += ["--gpu-backend", args.gpu_backend]
         flags += ["--enable-event-simulate", "-p", "100", "100", "1360", "920"]
     else:
         flags += ["--background"]
@@ -58,6 +88,8 @@ def run(folder, name, gui=False, restart=False, **config):
         "--python",
         TESTS / (name + ".py"),
     ]
+    if extra_args:
+        cmd += ["--", *extra_args]
     options = {}
     if os.name == "nt":
         info = subprocess.STARTUPINFO()
@@ -87,22 +119,53 @@ def run(folder, name, gui=False, restart=False, **config):
                 shutil.copy2(folder / "rules.png", args.report / "Rule_editor.png")
     print("[OK]" if passed else "[FAIL]", label, flush=True)
     if not passed:
-        raise RuntimeError(output[-2100:])
+        raise RuntimeError(output[-6000:])
     for line in output.splitlines():
         if line.startswith(("[METRIC]", "[ASSET]", "[ZIP REAL USE]", "Building undo", "Building redo")):
             print(line.replace(str(folder), "<profile>"), flush=True)
 
 
+def _resolve_samples_dir(base_temp):
+    env_samples = os.environ.get("TSS_SAMPLES_DIR")
+    if env_samples and (Path(env_samples) / "Kit_08.blend").exists():
+        return Path(env_samples)
+    repo_samples = ROOT / "samples"
+    if (repo_samples / "Kit_08.blend").exists() and (repo_samples / "Calibration.blend").exists():
+        return repo_samples
+    generated = base_temp / "_samples"
+    run(
+        base_temp / "build_kit",
+        "build_kit",
+        extra_args=("--fast",),
+        TSS_SAMPLES_DIR=str(generated),
+    )
+    return generated
+
+
 if not args.install_only:
+    run_pure_unit_tests()
     with tempfile.TemporaryDirectory(prefix="tss-source-") as temp:
         path = Path(temp)
-        for name in ("test_in_blender", "test_rules", "test_mapping", "test_assets"):
-            run(path, name)
+        samples_dir = _resolve_samples_dir(path)
+        for name in (
+            "test_in_blender",
+            "test_rules",
+            "test_mapping",
+            "test_v063_regressions",
+            "test_assets",
+        ):
+            run(path / name, name, TSS_SAMPLES_DIR=str(samples_dir))
         if args.views:
-            run(path, "test_views")
+            run(path / "test_views", "test_views", TSS_SAMPLES_DIR=str(samples_dir))
         if args.gui:
-            run(path, "test_gui", gui=True)
-            run(path, "test_mapping_gui", gui=True)
+            run(path / "test_gui", "test_gui", gui=True, TSS_SAMPLES_DIR=str(samples_dir))
+            run(
+                path / "test_mapping_gui",
+                "test_mapping_gui",
+                gui=True,
+                TSS_SAMPLES_DIR=str(samples_dir),
+            )
 with tempfile.TemporaryDirectory(prefix="tss-install-") as temp:
-    run(Path(temp), "test_zip_install", TSS_SAVE_PREFS="1")
-    run(Path(temp), "test_zip_install", restart=True)
+    install_dir = Path(temp)
+    run(install_dir, "test_zip_install", TSS_SAVE_PREFS="1")
+    run(install_dir, "test_zip_install", restart=True)

@@ -1,0 +1,485 @@
+# -*- coding: utf-8 -*-
+"""
+Dedicated Blender background regression suite for v0.6.3 bug fixes, architecture invariants,
+and previously uncovered geometry / operator / AI Bridge / lifecycle paths.
+
+Each test runs in an isolated empty Blender scene (`read_factory_settings(use_empty=True)`).
+"""
+
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+import bpy
+import bmesh
+from mathutils import Vector
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import trim_sheet_studio as tss
+
+
+def _make_mesh_obj(name, verts, faces):
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    return obj
+
+
+class TestV063Regressions(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not bpy.app.background or bpy.data.filepath:
+            raise RuntimeError("Run in a clean factory-startup background Blender process")
+        tss.register()
+
+    @classmethod
+    def tearDownClass(cls):
+        tss.unregister()
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        # Ensure addon remains registered cleanly across factory reset
+        if not hasattr(bpy.context.scene, "tss_settings"):
+            tss.register()
+        self.api = __import__("trim_sheet_studio.ai_bridge.api", fromlist=["*"])
+        self.ls = __import__("trim_sheet_studio.core.layout_service", fromlist=["*"])
+        self.assembly = __import__("trim_sheet_studio.core.assembly", fromlist=["*"])
+        self.placement = __import__("trim_sheet_studio.core.placement", fromlist=["*"])
+        self.batch_cache = __import__("trim_sheet_studio.viewport.batch_cache", fromlist=["*"])
+        self.picker = __import__("trim_sheet_studio.viewport.overlay_picker_3d", fromlist=["*"])
+
+    def _make_sheet(self, name="SheetA", regions=None, res=(1024, 1024), td=256.0, pad=0):
+        raw = {
+            "resolution": list(res),
+            "texel_density_px_per_m": td,
+            "default_padding_px": pad,
+            "regions": regions
+            or [
+                {"id": 1, "name": "WallU", "rect_uv": [0.0, 0.0, 0.25, 0.25], "tile_mode": "TILE_U"},
+                {"id": 2, "name": "VertV", "rect_uv": [0.25, 0.0, 0.50, 0.25], "tile_mode": "TILE_V"},
+                {"id": 3, "name": "GridUV", "rect_uv": [0.50, 0.0, 0.75, 0.25], "tile_mode": "TILE_UV"},
+                {"id": 4, "name": "Single", "rect_uv": [0.75, 0.0, 1.0, 0.25], "tile_mode": "FIT_LOCKED"},
+                {"id": 5, "name": "FullU", "rect_uv": [0.0, 0.50, 1.0, 0.75], "tile_mode": "TILE_U"},
+                {"id": 6, "name": "FullV", "rect_uv": [0.0, 0.0, 0.25, 1.0], "tile_mode": "TILE_V"},
+            ],
+        }
+        return self.ls.generate_blockout_image(raw, image_name=name)["image"]
+
+    # --- B1: Autocut expansion must not swallow vertex-adjacent triangles/floors ---
+    def test_b1_autocut_expansion_ignores_corner_touching_triangle(self):
+        img = self._make_sheet("B1Sheet")
+        # 3m x 1m quad wall (0,1,2,3) + unrelated triangle sharing vertex 2 (top-right corner)
+        obj = _make_mesh_obj(
+            "WallWithCornerTri",
+            [
+                (0, 0, 0), (3, 0, 0), (3, 0, 1), (0, 0, 1),  # wall quad
+                (4, 1, 1), (3, 1, 2),                         # corner-touching triangle
+            ],
+            [(0, 1, 2, 3), (2, 4, 5)],
+        )
+        self.assertTrue(self.api.assign_faces_region(obj.name, [0], 1, image_name=img.name)["ok"])
+        r1 = self.api.apply_trim_sync(obj.name, [0], image_name=img.name)
+        self.assertTrue(r1["ok"], r1)
+        self.assertEqual(len(obj.data.polygons), 4)  # 3 wall quads + 1 untouched tri
+        # Re-syncing one sub-quad on the wall must NOT pull in the corner-touching triangle!
+        quad_idx = next(i for i, p in enumerate(obj.data.polygons) if len(p.vertices) == 4)
+        r2 = self.api.apply_trim_sync(obj.name, [quad_idx], image_name=img.name)
+        self.assertTrue(r2["ok"], r2)
+        self.assertEqual(sorted(len(p.vertices) for p in obj.data.polygons), [3, 4, 4, 4])
+
+    # --- B2: Legacy preset FIT_LOCKED/TILE_U protected against structural cut ---
+    def test_b2_structural_cut_protects_legacy_preset_non_wall(self):
+        img = self.ls.create_new_trim_sheet_group("LegacyProt", preset_key="ULTIMATE_TRIM")["image"]
+        # Add a fixed_height skirt rule on region 6 (0.125m tall)
+        self.assertTrue(self.api.set_region_rules(6, {"role": "TILE_U", "fixed_height": True}, img.name)["ok"])
+        # Two welded horizontal quads: left is unassigned, right is assigned to legacy #7 (FIT_LOCKED, rules={})
+        obj = _make_mesh_obj(
+            "WeldedPanel",
+            [(0, 0, 0), (1, 0, 0), (2, 0, 0), (2, 0, 1), (1, 0, 1), (0, 0, 1)],
+            [(0, 1, 4, 5), (1, 2, 3, 4)],
+        )
+        # Tag face 1 with legacy #7 (FIT_LOCKED, rules == {}) without resizing
+        from trim_sheet_studio.core.region_assign import assign_region_to_faces
+
+        self.assertTrue(
+            assign_region_to_faces(obj, 7, self.ls.get_layout(img), [1], map_uv_immediately=False, image=img)["ok"]
+        )
+        res = self.api.assign_faces_region(obj.name, [0], 6, image_name=img.name)
+        self.assertFalse(res["ok"], f"Expected structural cut across legacy FIT_LOCKED to be blocked: {res}")
+        self.assertIn("固定装饰或图案", res["error"])
+
+    # --- B3: Unlinking or failed link must NOT permanently lock out FIT_LOCKED sizing ---
+    def test_b3_member_id_cleanup_after_unlink_and_failed_link(self):
+        img = self._make_sheet("B3Sheet")
+        a = _make_mesh_obj("PanelA", [(0, 0, 0), (2, 0, 0), (2, 0, 2), (0, 0, 2)], [(0, 1, 2, 3)])
+        b = _make_mesh_obj("PanelB", [(0, 0, 2), (2, 0, 2), (2, 0, 4), (0, 0, 4)], [(0, 1, 2, 3)])
+        self.assertTrue(self.api.assign_faces_region(a.name, [0], 1, image_name=img.name)["ok"])
+        self.assertTrue(self.api.assign_faces_region(b.name, [0], 1, image_name=img.name)["ok"])
+        # Failed link (wrong order for HEIGHT) must NOT write tss_member_id
+        with self.assertRaises(ValueError):
+            self.assembly.link_regions("HEIGHT", [(b, 1), (a, 1)])
+        self.assertEqual(self.assembly.identity(a), "")
+        self.assertEqual(self.assembly.identity(b), "")
+        # Valid link then unlink must clean up tss_member_id and allow FIT_LOCKED auto-sizing!
+        self.assembly.link_regions("HEIGHT", [(a, 1), (b, 1)])
+        self.assertTrue(self.assembly.has_active_links(a))
+        self.assertTrue(self.assembly.unlink_regions("HEIGHT", [(a, 1), (b, 1)]))
+        self.assertFalse(self.assembly.has_active_links(a))
+        self.assertEqual(self.assembly.identity(a), "")
+        r_fit = self.api.assign_faces_region(a.name, [0], 4, image_name=img.name)
+        self.assertTrue(r_fit["ok"], r_fit)
+        self.assertAlmostEqual(a.data.polygons[0].area, 1.0, places=5)
+
+    # --- B4: Closed quad ring (square pillar) works, Mobius / self-intersecting rejected ---
+    def test_b4_closed_pillar_ring_slices_cleanly(self):
+        img = self._make_sheet("B4Sheet")
+        # 4-sided 2m-tall, 1m-wide square pillar (open top & bottom) -> closed vertical ring around V!
+        verts = [
+            (0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0),
+            (0, 0, 2), (1, 0, 2), (1, 1, 2), (0, 1, 2),
+        ]
+        faces = [(0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
+        pillar = _make_mesh_obj("Pillar", verts, faces)
+        self.assertTrue(self.api.assign_faces_region(pillar.name, [0, 1, 2, 3], 2, image_name=img.name)["ok"])
+        res = self.api.apply_trim_sync(pillar.name, image_name=img.name)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(pillar.data.polygons), 8)  # 4 sides x 2m/1m = 8 pure quads
+        self.assertTrue(all(len(p.vertices) == 4 for p in pillar.data.polygons))
+        self.assertTrue(self.api.check_trim_health(pillar.name, image_name=img.name)["healthy"])
+
+    def test_b4_mobius_closed_ring_rejected_cleanly(self):
+        from trim_sheet_studio.core.ring_topology import trace_quad_ring
+
+        # 3-quad Mobius strip (orientation-reversing loop)
+        bm = bmesh.new()
+        try:
+            v0, v1 = bm.verts.new((0, 0, 0)), bm.verts.new((0, 0, 1))
+            v2, v3 = bm.verts.new((1, 0, 0)), bm.verts.new((1, 0, 1))
+            v4, v5 = bm.verts.new((2, 0, 0)), bm.verts.new((2, 0, 1))
+            f0 = bm.faces.new((v0, v2, v3, v1))
+            bm.faces.new((v2, v4, v5, v3))
+            # Close with twist: v4->v1, v5->v0
+            bm.faces.new((v4, v1, v0, v5))
+            bm.normal_update()
+            from mathutils import Matrix
+
+            ring = trace_quad_ring(f0, "V", Matrix.Identity(4))
+            self.assertTrue(ring["invalid_topology"], f"Expected Mobius rejection, got {ring}")
+        finally:
+            bm.free()
+
+    # --- B6: Persistent load_pre resets caches & prevents same-name Cube false hit ---
+    def test_b6_load_pre_persists_and_resets_caches_across_file_loads(self):
+        img = self._make_sheet("B6Sheet")
+        cube = _make_mesh_obj("Cube", [(0, 0, 0), (2, 0, 0), (2, 0, 1), (0, 0, 1)], [(0, 1, 2, 3)])
+        self.assertTrue(self.api.assign_faces_region(cube.name, [0], 1, image_name=img.name)["ok"])
+        self.batch_cache.rebuild_cache_safe(bpy.context)
+        self.assertIsNotNone(self.batch_cache.get_cached_health_report(cube))
+
+        # Trigger two consecutive factory resets / file loads and verify load_pre stayed persistent!
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.assertIsNone(self.batch_cache.get_draw_cache()["cache_key"])
+        self.assertIsNone(self.batch_cache.get_cached_health_report())
+        self.assertEqual(len(self.picker.DOCK_STATE["tab_active"]), 0)
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.assertIn(self.picker._on_load_pre, bpy.app.handlers.load_pre)
+
+    # --- B7: set_trim_layout on brand-new image & unloaded 0x0 image ---
+    def test_b7_set_trim_layout_brand_new_image_and_unloaded_image(self):
+        new_img = bpy.data.images.new("BrandNewTrim", width=2048, height=1024)
+        custom = {
+            "schema_version": "1.3",
+            "resolution": [2048, 1024],
+            "texel_density_px_per_m": 512.0,
+            "regions": [
+                {"id": 1, "uuid": "custom_r1", "name": "StripA", "rect_uv": [0, 0, 1, 0.5], "tile_mode": "TILE_U"},
+                {"id": 2, "uuid": "custom_r2", "name": "PanelB", "rect_uv": [0, 0.5, 0.5, 1], "tile_mode": "FIT_LOCKED"},
+            ],
+        }
+        res = self.api.set_trim_layout(custom, image_name=new_img.name)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual([r["uuid"] for r in res["layout"]["regions"]], ["custom_r1", "custom_r2"])
+
+        # Unloaded external image (size == (0, 0)) must keep declared resolution instead of clamping to [64, 64]
+        unloaded = bpy.data.images.new("UnloadedExt", width=1, height=1)
+        unloaded.source = "FILE"
+        unloaded.filepath = "/nonexistent/path/missing.png"
+        unloaded.reload()
+        self.assertEqual(tuple(unloaded.size), (0, 0))
+        res2 = self.api.set_trim_layout(custom, image_name=unloaded.name)
+        self.assertTrue(res2["ok"], res2)
+        self.assertEqual(res2["layout"]["resolution"], [2048, 1024])
+
+    # --- Health checker fixes: rotated UV, narrow padded strip, drifted sibling ---
+    def test_health_checker_rotated_uv_and_narrow_padded_strip(self):
+        # Narrow 32px-tall strip with 2px padding (4px = 12.5% inset > 10% tolerance!)
+        img = self._make_sheet(
+            "PadSheet",
+            regions=[{"id": 1, "name": "ThinTrim", "rect_uv": [0.0, 0.0, 1.0, 0.03125], "tile_mode": "TILE_U", "padding_px": 2}],
+            res=(1024, 1024),
+            td=512.0,
+            pad=2,
+        )
+        # 2m x 0.0625m strip -> exact match for 1024x32px @ 512px/m
+        strip = _make_mesh_obj("ThinStrip", [(0, 0, 0), (2, 0, 0), (2, 0, 0.0625), (0, 0, 0.0625)], [(0, 1, 2, 3)])
+        self.assertTrue(self.api.assign_faces_region(strip.name, [0], 1, image_name=img.name)["ok"])
+        h = self.api.check_trim_health(strip.name, image_name=img.name)
+        self.assertTrue(h["healthy"], f"Narrow padded strip falsely failed health check: {h}")
+        # Effective density reports true post-padding value: (32 - 4) / 0.0625 = 448.0 px/m
+        self.assertAlmostEqual(h["density_px_per_m"][0][1], 448.0, places=1)
+        # Also verify 1m partial strip under STRICT_CROP stays healthy with padding compensation
+        self.assertTrue(self.api.set_region_rules(1, {"role": "TILE_U", "crop": "STRICT_CROP"}, img.name)["ok"])
+        short_strip = _make_mesh_obj("ShortThinStrip", [(0, 0, 0), (1, 0, 0), (1, 0, 0.0625), (0, 0, 0.0625)], [(0, 1, 2, 3)])
+        self.assertTrue(self.api.assign_faces_region(short_strip.name, [0], 1, image_name=img.name)["ok"])
+        h_short = self.api.check_trim_health(short_strip.name, image_name=img.name)
+        self.assertTrue(h_short["healthy"], f"Short STRICT_CROP padded strip falsely failed: {h_short}")
+
+        # Manual 90 deg UV rotation on a 1x1 square panel must NOT trigger degenerate_uv!
+        sq_img = self._make_sheet("RotUVSheet", res=(1024, 1024), td=256.0, pad=0)
+        sq = _make_mesh_obj("RotUVSq", [(0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1)], [(0, 1, 2, 3)])
+        self.assertTrue(self.api.assign_faces_region(sq.name, [0], 4, image_name=sq_img.name)["ok"])
+        # Rotate UVs by 90 degrees around region 4 center (0.875, 0.125)
+        for lp in sq.data.uv_layers.active.data:
+            dx, dy = lp.uv.x - 0.875, lp.uv.y - 0.125
+            lp.uv = (0.875 - dy, 0.125 + dx)
+        h_rot = self.api.check_trim_health(sq.name, image_name=sq_img.name)
+        self.assertEqual(h_rot["degenerate_uv"], [], h_rot)
+        self.assertTrue(h_rot["healthy"], h_rot)
+
+    # --- TILE_V, FIT_CEIL, FIT_FLOOR, keep_uv_in_01=False health, negative scale, slope ---
+    def test_tile_v_fit_ceil_fit_floor_and_negative_scale(self):
+        img = self._make_sheet("ModesSheet")
+        # 1) TILE_V vertical tiling (1m x 2.3m -> FIT_CEIL=3 quads, FIT_FLOOR=2 quads)
+        col = _make_mesh_obj("VertCol", [(0, 0, 0), (1, 0, 0), (1, 0, 2.3), (0, 0, 2.3)], [(0, 1, 2, 3)])
+        self.assertTrue(self.api.assign_faces_region(col.name, [0], 2, image_name=img.name)["ok"])
+        r_ceil = self.api.apply_trim_sync(col.name, remainder_mode="FIT_CEIL", image_name=img.name)
+        self.assertTrue(r_ceil["ok"] and len(col.data.polygons) == 3, r_ceil)
+        r_floor = self.api.apply_trim_sync(col.name, remainder_mode="FIT_FLOOR", image_name=img.name)
+        self.assertTrue(r_floor["ok"] and len(col.data.polygons) == 2, r_floor)
+
+        # 2) Unwrapped full-span strip (keep_uv_in_01=False) passes check_trim_health(keep_uv_in_01=False)
+        band = _make_mesh_obj("UnwrappedBand", [(0, 0, 0), (8, 0, 0), (8, 0, 1), (0, 0, 1)], [(0, 1, 2, 3)])
+        self.assertTrue(self.api.assign_faces_region(band.name, [0], 5, image_name=img.name, keep_uv_in_01=False)["ok"])
+        self.assertTrue(self.api.apply_trim_sync(band.name, image_name=img.name, keep_uv_in_01=False)["ok"])
+        self.assertEqual(len(band.data.polygons), 1)
+        self.assertTrue(self.api.check_trim_health(band.name, image_name=img.name, keep_uv_in_01=False)["healthy"])
+
+        # 3) Negative scale (mirrored) + 3D tilted ramp
+        ramp = _make_mesh_obj("MirroredRamp", [(0, 0, 0), (2, 0, 0), (2, 1, 0), (0, 1, 0)], [(0, 1, 2, 3)])
+        ramp.scale = (-1.0, 1.0, 1.0)
+        ramp.rotation_euler = (math.radians(30), math.radians(15), 0.0)
+        bpy.context.view_layer.update()
+        self.assertTrue(self.api.assign_faces_region(ramp.name, [0], 1, image_name=img.name)["ok"])
+        self.assertTrue(self.api.apply_trim_sync(ramp.name, image_name=img.name)["ok"])
+        self.assertEqual(len(ramp.data.polygons), 2)
+        self.assertTrue(self.api.check_trim_health(ramp.name, image_name=img.name)["healthy"])
+
+    # --- Edit Mode newly extruded faces (-1 index), Vert/Edge select mode, clear_autocuts snapshot ---
+    def test_edit_mode_new_faces_selection_modes_and_clear_autocuts_snapshot(self):
+        img = self._make_sheet("EditSheet")
+        obj = _make_mesh_obj("EditWall", [(0, 0, 0), (2, 0, 0), (2, 0, 1), (0, 0, 1)], [(0, 1, 2, 3)])
+        self.assertTrue(self.api.assign_faces_region(obj.name, [0], 1, image_name=img.name)["ok"])
+
+        bpy.ops.object.mode_set(mode="EDIT")
+        bm = bmesh.from_edit_mesh(obj.data)
+        # Create a brand-new face directly in EditBMesh (its .index is -1 until index_update!)
+        v0 = bm.verts.new((0, 0, 2))
+        v1 = bm.verts.new((2, 0, 2))
+        v2 = bm.verts.new((2, 0, 3))
+        v3 = bm.verts.new((0, 0, 3))
+        nf = bm.faces.new((v0, v1, v2, v3))
+        self.assertEqual(nf.index, -1)
+        bmesh.update_edit_mesh(obj.data)
+        # analyze_mesh_groups must return valid non-negative face indices
+        grp = self.api.analyze_mesh_groups(obj.name)
+        self.assertTrue(grp["ok"])
+        all_idx = [i for g in grp["groups"] for i in g["face_indices"]]
+        self.assertEqual(sorted(all_idx), [0, 1])
+
+        # Assign new face and run apply_trim_sync(selected_only=False) in Edit Mode
+        self.assertTrue(self.api.assign_faces_region(obj.name, [1], 1, image_name=img.name)["ok"])
+        self.assertEqual(bpy.ops.tss.apply_trim_sync(selected_only=False), {"FINISHED"})
+        bm = bmesh.from_edit_mesh(obj.data)
+        self.assertEqual(len(bm.faces), 4)  # 2 walls x 2 quads each
+
+        # Switch to VERTEX select mode and verify select_by_region works!
+        bpy.context.tool_settings.mesh_select_mode = (True, False, False)
+        bpy.ops.mesh.select_all(action="DESELECT")
+        self.assertEqual(bpy.ops.tss.select_by_region(region_id=1), {"FINISHED"})
+        bm = bmesh.from_edit_mesh(obj.data)
+        self.assertEqual(sum(1 for f in bm.faces if f.select), 4)
+
+        # Clear autocuts -> merged faces must refresh synced_len_u/v so no false stretch_drift
+        self.assertEqual(bpy.ops.tss.clear_autocuts(), {"FINISHED"})
+        bpy.ops.object.mode_set(mode="OBJECT")
+        h_after_clear = self.api.check_trim_health(obj.name, image_name=img.name)
+        self.assertEqual(h_after_clear["stretch_drift"], [], h_after_clear)
+
+    # --- Multi-sheet rotate_or_flip_faces, JSON-out APIs, pending orient preservation ---
+    def test_ai_bridge_multi_sheet_orient_json_out_and_pending_options(self):
+        # create_new_trim_sheet_group & create_blockout_texture return pure JSON
+        g1 = self.api.create_new_trim_sheet_group("MS_One", preset_key="MIXED_TEST_BLOCKS")
+        self.assertTrue(g1["ok"])
+        json.dumps(g1)
+        g2 = self.api.create_new_trim_sheet_group("MS_Two", preset_key="ULTIMATE_TRIM")
+        self.assertTrue(g2["ok"])
+        json.dumps(g2)
+
+        # Missing object in create_blockout_texture returns ok=False
+        bad_blk = self.api.create_blockout_texture("BlkTest", assign_object_names=["DoesNotExist"])
+        self.assertFalse(bad_blk["ok"])
+
+        # Multi-sheet rotate_or_flip_faces must keep face 0 in MS_One's UV bounds even while MS_Two is active!
+        obj = _make_mesh_obj(
+            "MultiObj",
+            [(0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1), (0, 0, 2), (1, 0, 2), (1, 0, 3), (0, 0, 3)],
+            [(0, 1, 2, 3), (4, 5, 6, 7)],
+        )
+        self.assertTrue(self.api.assign_faces_region(obj.name, [0], 1, image_name=g1["image_name"])["ok"])
+        self.assertTrue(self.api.assign_faces_region(obj.name, [1], 8, image_name=g2["image_name"])["ok"])
+        # Active sheet is MS_Two; flip face 0 without passing image_name -> must stay in MS_One #1 rect [0..0.125, 0..0.25]
+        r_rot = self.api.rotate_or_flip_faces(obj.name, [0], flip_u=True)
+        self.assertTrue(r_rot["ok"], r_rot)
+        uv0 = [obj.data.uv_layers.active.data[i].uv[:] for i in obj.data.polygons[0].loop_indices]
+        self.assertTrue(all(u <= 0.13 and v <= 0.26 for u, v in uv0), uv0)
+
+        # import_trim_sheet_image_group with sidecar .trim.json returns pure JSON
+        with tempfile.TemporaryDirectory() as tmp:
+            png_path = str(Path(tmp) / "ext_trim.png")
+            sidecar_path = str(Path(tmp) / "ext_trim.trim.json")
+            src_img = bpy.data.images[g1["image_name"]]
+            src_img.filepath_raw = png_path
+            src_img.file_format = "PNG"
+            src_img.save()
+            Path(sidecar_path).write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.3",
+                        "resolution": [2048, 2048],
+                        "texel_density_px_per_m": 512.0,
+                        "regions": [{"id": 1, "name": "SidecarStrip", "rect_uv": [0, 0, 1, 0.25]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            imp = self.api.import_trim_sheet_image_group(png_path)
+            self.assertTrue(imp["ok"], imp)
+            json.dumps(imp)
+            self.assertEqual(imp["layout"]["regions"][0]["name"], "SidecarStrip")
+
+        # Pending structural assignment preserves orient and returns actual material_assigned
+        skirt_img = self._make_sheet(
+            "SkirtOrient",
+            regions=[{"id": 1, "rect_uv": [0, 0, 1, 0.0375], "rules": {"role": "TILE_U", "fixed_height": True}}],
+            res=(1024, 1024),
+            td=256.0,
+            pad=0,
+        )
+        w = _make_mesh_obj("PendingOrientWall", [(0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1)], [(0, 1, 2, 3)])
+        prop = self.api.assign_faces_region(w.name, [0], 1, orient=4, image_name=skirt_img.name)
+        self.assertTrue(prop["pending"], prop)
+        prev = self.api.preview_trim_cuts(w.name)
+        self.assertTrue(prev["ok"] and prev.get("pending") and prev.get("height_m"), prev)
+        conf = self.api.apply_trim_sync(w.name)
+        self.assertTrue(conf["ok"] and conf["material_assigned"].startswith("MAT_"), conf)
+        # Verify orient=4 (flip_u) was preserved on the newly created bottom strip face!
+        bottom_idx = min(range(len(w.data.polygons)), key=lambda i: w.data.polygons[i].center.z)
+        self.assertEqual(w.data.attributes["tss_orient"].data[bottom_idx].value, 4)
+
+        # cancel_assignment on object with nothing pending returns ok=False with explicit error
+        c_res = self.api.cancel_assignment(w.name)
+        self.assertFalse(c_res["ok"])
+        self.assertIn("error", c_res)
+
+    # --- Corrupt JSON isolation, locked remove_region, shape keys, single-sheet dock hit-test, zero-width edit ---
+    def test_resilience_corrupt_json_locks_shapekeys_and_ui_edge_cases(self):
+        good_img = self._make_sheet("GoodSheet")
+        bad_img = bpy.data.images.new("CorruptSheet", width=512, height=512)
+        bad_img["tss_layout_json"] = '{"schema_version": "999.0", "regions": []}'
+
+        # Corrupt sheet must NOT crash build_sheet_layout_map or list_trim_sheets or panels
+        smap = self.ls.build_sheet_layout_map(bpy.context.scene)
+        self.assertTrue(any(v.get("corrupt") for v in smap.values()))
+        listed = self.api.list_trim_sheets()
+        self.assertTrue(listed["ok"])
+        self.assertTrue(any("error" in s for s in listed["sheets"]))
+
+        # Panels draw cleanly even when active image is corrupt!
+        bpy.context.scene.tss_settings.active_image = bad_img
+        from trim_sheet_studio.ui.panel_3d import TSS_PT_main_3d
+        from trim_sheet_studio.ui.panel_uv import TSS_PT_layout_uv
+
+        class _MockUI:
+            def __init__(self):
+                self.alert = False
+                self.scale_y = 1.0
+                self.labels = []
+            def box(self): return self
+            def row(self, align=False): return self
+            def column(self, align=False): return self
+            def label(self, text="", icon="NONE"): self.labels.append(text)
+            def prop(self, *a, **kw): pass
+            def operator(self, *a, **kw): return SimpleNamespace(step=0, region_id=0, delta_rot=0, flip_u=False, flip_v=False, direction="", action="", reverse=False, name="")
+            def menu(self, *a, **kw): pass
+
+        p3 = SimpleNamespace(layout=_MockUI())
+        TSS_PT_main_3d.draw(p3, bpy.context)
+        self.assertTrue(any("损坏" in t or "版本" in t for t in p3.layout.labels), p3.layout.labels)
+        puv = SimpleNamespace(layout=_MockUI())
+        TSS_PT_layout_uv.draw(puv, bpy.context)
+        self.assertTrue(any("损坏" in t or "版本" in t for t in puv.layout.labels), puv.layout.labels)
+
+        # Switch back to good sheet -> locked region cannot be deleted via remove_region
+        bpy.context.scene.tss_settings.active_image = good_img
+        self.assertEqual(bpy.ops.tss.region_rules(rid=1, image_name=good_img.name, role="TILE_U", repeat="MIRROR"), {"FINISHED"})
+        with self.assertRaises(ValueError):
+            self.ls.remove_region(self.ls.get_layout(good_img), 1, image=good_img)
+
+        # Live editor zero-width clamp at edit_x_px = 1024 never makes u0 == u1
+        props = bpy.context.scene.tss_settings
+        props.active_region_id = 1
+        props.edit_x_px = 1024
+        reg1 = self.ls.get_layout(good_img)["regions"][0]
+        self.assertGreater(reg1["rect_uv"][2] - reg1["rect_uv"][0], 0.003)
+
+        # Single-sheet hit_test_dock_map hides invisible PREV_SHEET/NEXT_SHEET buttons
+        fake_reg = SimpleNamespace(width=300, height=900, type="UI", as_pointer=lambda: 123456)
+        rects = self.picker.get_dock_map_rects(fake_reg)
+        lx0, ly0, lx1, ly1 = rects["prev_btn"]
+        part_single, _ = self.picker.hit_test_dock_map(
+            0.5 * (lx0 + lx1), 0.5 * (ly0 + ly1), fake_reg, self.ls.get_layout(good_img), n_sheets=1
+        )
+        self.assertNotEqual(part_single, "PREV_SHEET")
+
+        # Shape key mesh rejected cleanly without crashing
+        sk = _make_mesh_obj("ShapeKeyWall", [(0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1)], [(0, 1, 2, 3)])
+        sk.shape_key_add(name="Basis")
+        self.assertFalse(self.api.assign_faces_region(sk.name, [0], 1, image_name=good_img.name)["ok"])
+
+        # cancel_assignment operator with no active object must not crash
+        bpy.context.view_layer.objects.active = None
+        self.assertEqual(bpy.ops.tss.cancel_assignment(), {"CANCELLED"})
+
+        # Non-quad FIT_LOCKED does not crash
+        tri = _make_mesh_obj("TriPanel", [(0, 0, 0), (1, 0, 0), (0.5, 0, 1)], [(0, 1, 2)])
+        self.assertTrue(self.api.assign_faces_region(tri.name, [0], 4, image_name=good_img.name)["ok"])
+
+
+if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestV063Regressions)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if not result.wasSuccessful():
+        sys.exit(1)

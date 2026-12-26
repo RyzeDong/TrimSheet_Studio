@@ -1,17 +1,18 @@
 # -*- coding: utf-8 -*-
 """
-Multi-Trim-Sheet Management & Settings Dialog Operators:
+Multi-Trim-Sheet Management & Settings Popup Operators:
 - Cycle prev/next Trim Sheet group
 - Import a real Trim texture image from disk as a new group (auto-loads sidecar .trim.json & material)
 - Create a brand-new named blockout test sheet group (never overwrites existing groups)
 - Eyedropper: switch directly to the Trim Sheet & region assigned to the currently selected 3D face
-- Settings popup dialog housing all infrequently changed toggles (keeps main panel ultra-clean!)
+- Settings popup housing all infrequently changed toggles
 """
 
 import bpy
 from bpy.props import EnumProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 
+from ..schema.presets import PRESET_ITEMS
 from ..core.layout_service import (
     list_trim_sheet_images,
     get_active_trim_image,
@@ -22,16 +23,7 @@ from ..core.layout_service import (
 from ..core.region_assign import pick_sheet_and_region_from_selection
 from ..properties import sync_edit_props_from_active
 from ..viewport.batch_cache import mark_dirty
-from ..utils.uv_compat import tag_redraw_all
-
-
-def _sync_uv_editors_image(context, img):
-    if img is None or context is None or not getattr(context, "window_manager", None):
-        return
-    for win in context.window_manager.windows:
-        for area in win.screen.areas:
-            if area.type == "IMAGE_EDITOR" and area.spaces.active:
-                area.spaces.active.image = img
+from ..utils.uv_compat import tag_redraw_all, sync_uv_editors_image
 
 
 class TSS_OT_cycle_sheet(bpy.types.Operator):
@@ -59,12 +51,8 @@ class TSS_OT_cycle_sheet(bpy.types.Operator):
         new_idx = (idx + int(self.step)) % len(sheets)
         target = sheets[new_idx]
 
-        props = context.scene.tss_settings
-        props.active_image = target
-        sync_edit_props_from_active(context.scene)
-        _sync_uv_editors_image(context, target)
-        mark_dirty(immediate=True)
-        tag_redraw_all(context)
+        # Setting active_image triggers _on_active_image_update (single sync + UV editor + rebuild)
+        context.scene.tss_settings.active_image = target
         self.report({"INFO"}, f"已切换至 Trim 图组 ({new_idx + 1}/{len(sheets)})：{target.name}")
         return {"FINISHED"}
 
@@ -76,7 +64,7 @@ class TSS_OT_add_sheet_menu(bpy.types.Operator):
     bl_options = {"REGISTER"}
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self, width=280)
+        return context.window_manager.invoke_popup(self, width=280)
 
     def draw(self, context):
         ui = self.layout
@@ -105,11 +93,7 @@ class TSS_OT_import_sheet_image(bpy.types.Operator, ImportHelper):
     preset_choice: EnumProperty(
         name="初始分区模板",
         description="若同目录没有现成的 .trim.json 配置文件，则以此模板初始化分区",
-        items=[
-            ("ULTIMATE_TRIM", "经典全能条带模板", "Insomniac 风格条带 + 独立面板"),
-            ("MIXED_TEST_BLOCKS", "标准混合区块模板", "0.5m / 1.0m / 0.25m 区块 + 双向格栅"),
-            ("SIMPLE_ARCH", "精简建筑 4 分区", "墙体 + 踢脚线 + 腰线 + 屋檐"),
-        ],
+        items=PRESET_ITEMS,
         default="ULTIMATE_TRIM",
     )
 
@@ -119,10 +103,7 @@ class TSS_OT_import_sheet_image(bpy.types.Operator, ImportHelper):
             self.report({"ERROR"}, res.get("error", "导入失败"))
             return {"CANCELLED"}
         img = res["image"]
-        sync_edit_props_from_active(context.scene)
-        _sync_uv_editors_image(context, img)
-        mark_dirty(immediate=True)
-        tag_redraw_all(context)
+        sync_uv_editors_image(context, img)
         self.report({"INFO"}, f"已导入 Trim 图组：{img.name}（材质 {res['material'].name}）")
         return {"FINISHED"}
 
@@ -136,11 +117,7 @@ class TSS_OT_new_test_sheet(bpy.types.Operator):
     sheet_name: StringProperty(name="图组名称", default="Trim_石材")
     preset_choice: EnumProperty(
         name="布局模板",
-        items=[
-            ("ULTIMATE_TRIM", "经典全能条带模板", "底部大中小条带 + 顶部独立面板与砖块"),
-            ("MIXED_TEST_BLOCKS", "标准混合测试模板", "含 0.5m / 1.0m / 0.25m 局部区块与双向格栅"),
-            ("SIMPLE_ARCH", "精简建筑 4 分区", "墙体 + 踢脚线 + 腰线 + 屋檐"),
-        ],
+        items=PRESET_ITEMS,
         default="ULTIMATE_TRIM",
     )
 
@@ -161,10 +138,7 @@ class TSS_OT_new_test_sheet(bpy.types.Operator):
             self.report({"ERROR"}, "创建测试图组失败")
             return {"CANCELLED"}
         img = res["image"]
-        sync_edit_props_from_active(context.scene)
-        _sync_uv_editors_image(context, img)
-        mark_dirty(immediate=True)
-        tag_redraw_all(context)
+        sync_uv_editors_image(context, img)
         self.report({"INFO"}, f"已新建 Trim 图组：{img.name}")
         return {"FINISHED"}
 
@@ -186,13 +160,16 @@ class TSS_OT_pick_sheet_from_face(bpy.types.Operator):
         rid = int(res["region_id"])
         props = context.scene.tss_settings
         img = find_image_by_sheet_id(sid, context.scene)
-        if img is not None:
+        switched = False
+        if img is not None and props.active_image != img:
             props.active_image = img
-            _sync_uv_editors_image(context, img)
-        props.active_region_id = rid
-        sync_edit_props_from_active(context.scene)
-        mark_dirty(immediate=True)
-        tag_redraw_all(context)
+            switched = True
+        if props.active_region_id != rid:
+            props.active_region_id = rid
+        elif not switched:
+            sync_edit_props_from_active(context.scene)
+            mark_dirty(immediate=True)
+            tag_redraw_all(context)
         sheet_label = img.name if img is not None else "当前图组"
         self.report({"INFO"}, f"已切换到：{sheet_label} -> 分区 #{rid}")
         return {"FINISHED"}
@@ -221,13 +198,12 @@ class TSS_OT_open_settings(bpy.types.Operator):
     bl_options = {"REGISTER"}
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self, width=340)
+        return context.window_manager.invoke_popup(self, width=340)
 
     def draw(self, context):
         ui = self.layout
         props = context.scene.tss_settings
 
-        # 1. Texel Density & UV Target
         box_std = ui.box()
         box_std.label(text="贴图标准与通道", icon="IMAGE_DATA")
         box_std.prop(props, "td_preset", text="像素标准")
@@ -235,7 +211,6 @@ class TSS_OT_open_settings(bpy.types.Operator):
             box_std.prop(props, "texel_density", text="像素/米")
         box_std.prop(props, "target_uv_layer", text="目标 UV 层")
 
-        # 2. Automation & Slicing Defaults (normally kept ON!)
         box_auto = ui.box()
         box_auto.label(text="默认自动规则（建议保持开启）", icon="PREFERENCES")
         box_auto.prop(props, "auto_assign_material", text="分块时自动赋对应材质球")
@@ -244,7 +219,6 @@ class TSS_OT_open_settings(bpy.types.Operator):
         box_auto.prop(props, "remainder_mode", text="铺不整时")
         box_auto.prop(props, "repeat_mode", text="图案方向")
 
-        # 3. Viewport Visuals & Health Diagnostics
         box_vis = ui.box()
         box_vis.label(text="视图显示与健康提醒", icon="HIDE_OFF")
         box_vis.prop(props, "show_docked_map", text="在插件最下方固定显示分区图")
@@ -258,7 +232,6 @@ class TSS_OT_open_settings(bpy.types.Operator):
         row_h.prop(props, "show_health_overlay", text="异常面标红提醒")
         row_h.prop(props, "drift_tolerance", text="容差")
 
-        # 4. Utility actions
         box_util = ui.box()
         box_util.label(text="快捷工具", icon="TOOL_SETTINGS")
         row_u = box_util.row(align=True)

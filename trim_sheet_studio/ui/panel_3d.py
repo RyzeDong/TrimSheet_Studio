@@ -1,19 +1,45 @@
 # -*- coding: utf-8 -*-
 """
-3D Viewport N-Panel (v0.5.0 Ultra-Clean Edition):
-- Multi-Trim-Sheet quick switching bar (prev / dropdown / next / + add / eyedropper / UV canvas / settings)
-- Prominent primary CTA button: '更新模型与UV' (impossible to miss!)
-- Zero text region list clutter (kept purely in data/API for AI/MCP agents; humans use the visual docked map)
-- Infrequently changed toggles cleanly housed inside the '⚙ 设置' popup dialog
-- Health alert bar only surfaces when stretched/out-of-bounds faces exist
-- Fixed bottom docked visual Trim Map with hover highlight & pager arrows
+3D Viewport N-Panel & Assembly Menu:
+- Multi-Trim-Sheet quick switching bar (remains usable even if one sheet has corrupt/newer JSON!)
+- Primary CTA button: '更新模型与UV'
+- Health alert bar scoped strictly to active object
+- Fixed bottom docked visual Trim Map placeholder
 """
 
 import bpy
 
 from ..core.layout_service import get_layout, list_trim_sheet_images
+from ..core.placement import pending
+from ..utils.uv_compat import get_scene_conflicts
 from ..viewport.batch_cache import get_cached_health_report
 from ..viewport.overlay_picker_3d import mark_dock_panel_visible, get_dock_map_rects
+
+
+class TSS_MT_assembly(bpy.types.Menu):
+    bl_label = "选择区域后操作"
+    bl_idname = "TSS_MT_assembly"
+
+    def draw(self, context):
+        ui = self.layout
+        for key, label in (
+            ("HEIGHT", "关联上下区域"),
+            ("UNHEIGHT", "解除几何关联"),
+            ("RUN", "连续铺设（按 X、Y 顺序）"),
+            ("RUN", "连续铺设（反向）"),
+            ("UNRUN", "解除连续铺设"),
+            ("LOCK", "锁定选中边"),
+            ("UNLOCK", "解除锁边"),
+            ("RATIO", "记住选区设计比例"),
+            ("RETRY", "重新同步选区所在组"),
+        ):
+            op = ui.operator("tss.assembly", text=label)
+            op.action = key
+            op.reverse = "反向" in label
+        for row in get_scene_conflicts(getattr(context, "scene", None)):
+            ui.label(text=row.get("reason", "存在冲突"), icon="ERROR")
+            for name in row.get("objects", ()):
+                ui.operator("tss.locate_conflict", text=name).name = name
 
 
 class TSS_PT_main_3d(bpy.types.Panel):
@@ -29,17 +55,24 @@ class TSS_PT_main_3d(bpy.types.Panel):
         props = scene.tss_settings
         sheets = list_trim_sheet_images(scene)
 
+        layout_error = ""
+        density = props.texel_density
+        if props.active_image:
+            try:
+                density = get_layout(scene=scene)["texel_density_px_per_m"]
+            except ValueError as exc:
+                layout_error = str(exc)
+
         # Inform docked bottom map renderer that this N-panel tab is currently visible (0 ID write)
-        if props.show_docked_map:
+        if props.show_docked_map and not layout_error:
             mark_dock_panel_visible(getattr(context, "region", None))
 
         # --- Row 1: Compact Header (Current TD indicator + Settings gear button) ---
         hdr = ui.row(align=True)
-        density = get_layout(scene=scene)["texel_density_px_per_m"] if props.active_image else props.texel_density
-        hdr.label(text=f"{density:g} px/m · {len(sheets)} 组",icon="IMAGE_DATA")
+        hdr.label(text=f"{density:g} px/m · {len(sheets)} 组", icon="IMAGE_DATA")
         hdr.operator("tss.open_settings", text="设置", icon="PREFERENCES")
 
-        # --- Row 2: Multi-Trim-Sheet Quick Switcher ---
+        # --- Row 2: Multi-Trim-Sheet Quick Switcher (always visible for recovery) ---
         box_sheet = ui.box()
         row_sw = box_sheet.row(align=True)
         op_prev = row_sw.operator("tss.cycle_sheet", text="", icon="TRIA_LEFT")
@@ -53,21 +86,32 @@ class TSS_PT_main_3d(bpy.types.Panel):
         row_tools.operator("tss.pick_sheet_from_face", text="吸管", icon="EYEDROPPER")
         row_tools.operator("tss.open_uv_canvas", text="编辑分区", icon="UV")
 
+        if layout_error:
+            box_bad = ui.box()
+            row_bad = box_bad.row()
+            row_bad.alert = True
+            row_bad.label(text=layout_error, icon="ERROR")
+            box_bad.label(text="请切换到其他图组，或新建/导入新图组", icon="INFO")
+            return
+
         # --- Row 3: Primary Action Hub (Hero CTA Button: '更新模型与UV') ---
         box_act = ui.box()
         hero = box_act.row()
         hero.scale_y = 1.9
         hero.operator("tss.apply_trim_sync", text="更新模型与UV", icon="CHECKMARK")
 
-        from ..core.placement import pending
-        if pending(context.active_object):
-            box_act.operator("tss.cancel_assignment",text="取消条带预览",icon="X")
+        active_obj = getattr(context, "active_object", None)
+        if pending(active_obj):
+            box_act.operator("tss.cancel_assignment", text="取消条带预览", icon="X")
         if hasattr(box_act, "menu"):
-            conflicts = scene.get("tss_conflicts","[]") != "[]"
-            box_act.menu("TSS_MT_assembly",text="关联与锁边 · 有冲突" if conflicts else "关联与锁边",
-                         icon="ERROR" if conflicts else "LINKED")
+            conflicts = bool(get_scene_conflicts(scene))
+            box_act.menu(
+                "TSS_MT_assembly",
+                text="关联与锁边 · 有冲突" if conflicts else "关联与锁边",
+                icon="ERROR" if conflicts else "LINKED",
+            )
 
-        # High-frequency visual & cleanup helpers (1 compact row)
+        # High-frequency visual & cleanup helpers
         row_aux = box_act.row(align=True)
         row_aux.operator("tss.clear_autocuts", text="撤回切线", icon="LOOP_BACK")
         row_aux.prop(props, "show_id_overlay", text="彩色视图", toggle=True, icon="HIDE_OFF")
@@ -85,8 +129,8 @@ class TSS_PT_main_3d(bpy.types.Panel):
         op_fv.flip_v = True
         row_ori.operator("tss.clear_region_tag", text="", icon="X")
 
-        # --- Row 4: Health Alert Bar (ONLY takes space when issues actually exist!) ---
-        health = get_cached_health_report()
+        # --- Row 4: Health Alert Bar (scoped to active_object) ---
+        health = get_cached_health_report(active_obj)
         if health and not health.get("ok"):
             ui.label(text=health.get("error", "无法检查 UV"), icon="ERROR")
         if health and health.get("ok"):
@@ -118,10 +162,10 @@ class TSS_PT_main_3d(bpy.types.Panel):
                 act.operator("tss.select_issues", text="选中异常面", icon="RESTRICT_SELECT_OFF")
                 act.operator("tss.fix_issues", text="一键修好", icon="FILE_REFRESH")
 
-        # --- Exact Embedded Placeholder for the Visual Trim Map (zero wasted gap, zero hover tooltip!) ---
+        # --- Exact Embedded Placeholder for the Visual Trim Map ---
         if props.show_docked_map:
             region = getattr(context, "region", None)
-            rects = get_dock_map_rects(region, show_ruler=bool(props.show_dock_ruler))
+            rects = get_dock_map_rects(region, show_ruler=bool(props.show_dock_ruler), active_obj=active_obj)
             unit_px = 20.0 * rects.get("dpi_scale", 1.0)
             spacer_col = ui.column(align=True)
             spacer_col.scale_y = max(2.0, (rects["panel_h"] + 4.0) / max(10.0, unit_px))
@@ -129,5 +173,6 @@ class TSS_PT_main_3d(bpy.types.Panel):
 
 
 CLASSES = (
+    TSS_MT_assembly,
     TSS_PT_main_3d,
 )

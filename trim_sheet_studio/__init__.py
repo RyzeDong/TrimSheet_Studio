@@ -4,7 +4,7 @@
 bl_info = {
     "name": "Trim Sheet Studio (Trim 贴图助手)",
     "author": "Trim Sheet Studio",
-    "version": (0, 6, 2),
+    "version": (0, 6, 3),
     "blender": (4, 0, 0),
     "location": "3D 视图侧边栏 (N) > Trim 贴图 | UV 编辑器侧边栏 (N) > Trim 贴图",
     "description": "可视化划分贴图区块、3D 彩色分区视图、拖拽绿色虚线预览、0 多边面环带统一切线折叠 UV、拉伸健康提醒与 AI/MCP 自动化接口",
@@ -18,19 +18,24 @@ _SUBMODULE_ORDER = (
     "schema.presets",
     "utils.uv_compat",
     "core.transaction",
+    "core.calibration",
+    "core.gap_solver",
+    "core.blockout_generator",
     "core.layout_service",
+    "core.period_math",
     "core.ring_topology",
     "core.uv_mapper",
-    "core.slice_engine",
-    "core.calibration",
-    "core.assembly",
-    "core.policy",
+    "core.quad_slicer",
     "core.placement",
+    "core.assembly",
+    "core.slice_engine",
+    "core.policy",
     "core.region_assign",
     "core.health_checker",
     "core.mesh_analyzer",
     "viewport.uv_interact_state",
     "viewport.batch_cache",
+    "viewport.dock_layout",
     "viewport.overlay_3d",
     "viewport.overlay_uv",
     "viewport.overlay_picker_3d",
@@ -55,8 +60,12 @@ def _reload_loaded_submodules():
     import sys
 
     pkg = __name__
-    if f"{pkg}.registration" not in sys.modules:
+    reg_mod = sys.modules.get(f"{pkg}.registration")
+    if reg_mod is None:
         return
+    # Unregister active handlers/keymaps BEFORE reloading resets module-level handle globals!
+    if getattr(reg_mod, "_IS_REGISTERED", False):
+        reg_mod.unregister()
     for sub in _SUBMODULE_ORDER:
         full = f"{pkg}.{sub}"
         mod = sys.modules.get(full)

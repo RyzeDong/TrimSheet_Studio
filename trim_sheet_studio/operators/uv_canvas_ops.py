@@ -4,10 +4,9 @@ Interactive Photoshop/Figma-style UV Canvas Region Editor + One-Click Layout Hel
 - Drag region body to move (magnetic snap to neighbor edges & pixel grid)
 - Drag any of 8 handles (4 corners + 4 edges) to resize
 - Drag on empty canvas to draw a brand new region directly
-- Double-click empty gap to auto-fill exact empty space between neighbors!
-- Single-key shortcuts: W (full width), H (split left/right), V (split top/bottom),
-  Shift+D (duplicate), X/Del (delete), Alt (bypass snap), Right-click/ESC (exit)
-- Middle-mouse pan, scroll zoom, and N-panel clicks pass straight through!
+- Double-click empty gap to auto-fill exact empty space between neighbors
+- Every committed edit pushes a Blender Undo step (`ed.undo_push`)
+- Safe `cancel()` and ReferenceError guard when UV windows close or files reload
 """
 
 import time
@@ -40,9 +39,12 @@ SNAP_SCREEN_PX = 10.0
 def _find_window_region(area):
     if area is None:
         return None
-    for r in area.regions:
-        if r.type == "WINDOW":
-            return r
+    try:
+        for r in area.regions:
+            if r.type == "WINDOW":
+                return r
+    except ReferenceError:
+        return None
     return None
 
 
@@ -76,7 +78,6 @@ def _hit_test_handles(mx, my, rect_uv, region):
     lx, rx = min(x0, x1), max(x0, x1)
     by, ty = min(y0, y1), max(y0, y1)
 
-    # 1. Corners first
     corners = (
         ("BL", lx, by),
         ("BR", rx, by),
@@ -87,7 +88,6 @@ def _hit_test_handles(mx, my, rect_uv, region):
         if abs(mx - cx) <= HANDLE_HIT_PX and abs(my - cy) <= HANDLE_HIT_PX:
             return tag
 
-    # 2. Edges
     if by - EDGE_HIT_PX <= my <= ty + EDGE_HIT_PX:
         if abs(mx - lx) <= EDGE_HIT_PX:
             return "L"
@@ -99,7 +99,6 @@ def _hit_test_handles(mx, my, rect_uv, region):
         if abs(my - ty) <= EDGE_HIT_PX:
             return "T"
 
-    # 3. Body interior
     if lx <= mx <= rx and by <= my <= ty:
         return "BODY"
     return "NONE"
@@ -114,7 +113,6 @@ def _hit_test_all_regions(mx, my, layout, active_rid, region):
         if h != "NONE":
             return int(active_reg["id"]), h
 
-    # Test smallest regions first so small blocks inside/near big strips remain clickable
     ordered = sorted(
         regions,
         key=lambda r: (r["rect_uv"][2] - r["rect_uv"][0]) * (r["rect_uv"][3] - r["rect_uv"][1]),
@@ -166,6 +164,31 @@ def _cursor_for_handle(handle):
     }.get(handle, "CROSSHAIR")
 
 
+def _post_layout_edit(context, new_active_rid=None, *, undo_msg=None):
+    """Shared post-mutation sync: active ID, side-panel edit props, blockout texture, GPU cache, undo."""
+    scene = context.scene
+    if new_active_rid is not None:
+        scene.tss_settings.active_region_id = int(new_active_rid)
+    sync_edit_props_from_active(scene)
+    auto_refresh_blockout_if_needed(scene=scene)
+    mark_dirty(immediate=True)
+    tag_redraw_all(context)
+    if undo_msg:
+        try:
+            bpy.ops.ed.undo_push(message=undo_msg)
+        except RuntimeError:
+            pass
+
+
+def _stretch_region_full_width(context, layout, rid):
+    reg = get_region_by_id(layout, rid)
+    if reg is None:
+        return None
+    _, v0, _, v1 = reg["rect_uv"]
+    update_region(layout, rid, {"rect_uv": [0.0, v0, 1.0, v1]}, scene=context.scene)
+    return reg
+
+
 class TSS_OT_uv_canvas_edit(bpy.types.Operator):
     bl_idname = "tss.uv_canvas_edit"
     bl_label = "在画布上拖拉分区"
@@ -173,26 +196,36 @@ class TSS_OT_uv_canvas_edit(bpy.types.Operator):
         "进入像 PS/Figma 一样的鼠标直拖模式：拖内部移动、拖白点改尺寸、"
         "空白处拉框新建、双击空白一键严丝合缝填满空隙（右键或 ESC 退出）"
     )
-    bl_options = {"REGISTER"}
+    bl_options = {"REGISTER", "UNDO"}
 
     def _finish(self, context, msg=None):
         reset_uv_edit_state()
-        if context.window:
-            context.window.cursor_modal_restore()
-        if getattr(self, "_area", None):
+        win = getattr(context, "window", None)
+        if win is not None:
             try:
-                self._area.header_text_set(None)
-            except Exception:
+                win.cursor_modal_restore()
+            except (RuntimeError, ReferenceError):
                 pass
+        area = getattr(self, "_area", None)
+        if area is not None:
+            try:
+                area.header_text_set(None)
+            except (RuntimeError, ReferenceError):
+                pass
+        self._area = None
+        self._region = None
         tag_redraw_all(context)
         if msg:
             self.report({"INFO"}, msg)
         return {"FINISHED"}
 
+    def cancel(self, context):
+        self._finish(context)
+
     def invoke(self, context, event):
         if UV_EDIT_STATE["active"]:
-            # Toggle off if clicked again while active
-            UV_EDIT_STATE["active"] = False
+            # Toggle off cleanly even if previous modal died unexpectedly
+            reset_uv_edit_state()
             tag_redraw_all(context)
             return {"FINISHED"}
 
@@ -228,32 +261,180 @@ class TSS_OT_uv_canvas_edit(bpy.types.Operator):
         tag_redraw_all(context)
         return {"RUNNING_MODAL"}
 
+    def _handle_shortcut(self, context, event, layout, active_rid):
+        if active_rid <= 0:
+            return None
+
+        if event.type == "W" and not (event.ctrl or event.alt or event.oskey):
+            if _stretch_region_full_width(context, layout, active_rid) is not None:
+                _post_layout_edit(context, undo_msg=f"Trim 撑满全宽 #{active_rid}")
+                self.report({"INFO"}, f"已将 #{active_rid} 横向撑满全宽")
+            return {"RUNNING_MODAL"}
+
+        if event.type in {"H", "V"} and not (event.ctrl or event.alt or event.oskey):
+            direction = "HORIZONTAL" if event.type == "H" else "VERTICAL"
+            _saved, new_r = split_region(layout, active_rid, direction=direction, scene=context.scene)
+            if new_r:
+                _post_layout_edit(context, new_active_rid=new_r["id"], undo_msg="Trim 均分分区")
+                self.report({"INFO"}, "已均分为两块")
+            return {"RUNNING_MODAL"}
+
+        if event.type == "D" and event.shift and not (event.ctrl or event.alt or event.oskey):
+            _saved, new_r = duplicate_region(layout, active_rid, scene=context.scene)
+            if new_r:
+                _post_layout_edit(context, new_active_rid=new_r["id"], undo_msg=f"Trim 复制分区 #{new_r['id']}")
+                self.report({"INFO"}, f"已复制出分区 #{new_r['id']}")
+            return {"RUNNING_MODAL"}
+
+        if event.type in {"X", "DEL"} and not (event.ctrl or event.alt or event.oskey):
+            try:
+                saved = remove_region(layout, active_rid, scene=context.scene)
+            except ValueError as exc:
+                self.report({"WARNING"}, str(exc))
+                return {"RUNNING_MODAL"}
+            nxt_rid = int(saved["regions"][0]["id"]) if saved["regions"] else 0
+            _post_layout_edit(context, new_active_rid=nxt_rid, undo_msg=f"Trim 删除分区 #{active_rid}")
+            self.report({"INFO"}, f"已删除分区 #{active_rid}")
+            return {"RUNNING_MODAL"}
+
+        return None
+
+    def _compute_move_rect(self, mu, mv, layout, snap_tol_u, snap_tol_v, res_w, res_h, grid_px, disable_snap):
+        du = mu - self._drag_start_uv[0]
+        dv = mv - self._drag_start_uv[1]
+        ou0, ov0, ou1, ov1 = self._orig_rect_uv
+        w, h = ou1 - ou0, ov1 - ov0
+        raw_u0 = max(0.0, min(1.0 - w, ou0 + du))
+        raw_v0 = max(0.0, min(1.0 - h, ov0 + dv))
+        raw_u1, raw_v1 = raw_u0 + w, raw_v0 + h
+
+        nbr_u, nbr_v = _collect_neighbor_lines(layout, exclude_rid=self._drag_rid)
+        guides_u, guides_v = [], []
+
+        su0, gu0 = snap_value_with_guides(raw_u0, nbr_u, snap_tol_u, res_w, grid_px, disable_snap)
+        su1, gu1 = snap_value_with_guides(raw_u1, nbr_u, snap_tol_u, res_w, grid_px, disable_snap)
+        if gu0 is not None and (gu1 is None or abs(raw_u0 - gu0) <= abs(raw_u1 - gu1)):
+            nu0 = max(0.0, min(1.0 - w, gu0))
+            guides_u.append(gu0)
+        elif gu1 is not None:
+            nu0 = max(0.0, min(1.0 - w, gu1 - w))
+            guides_u.append(gu1)
+        else:
+            nu0 = max(0.0, min(1.0 - w, su0))
+
+        sv0, gv0 = snap_value_with_guides(raw_v0, nbr_v, snap_tol_v, res_h, grid_px, disable_snap)
+        sv1, gv1 = snap_value_with_guides(raw_v1, nbr_v, snap_tol_v, res_h, grid_px, disable_snap)
+        if gv0 is not None and (gv1 is None or abs(raw_v0 - gv0) <= abs(raw_v1 - gv1)):
+            nv0 = max(0.0, min(1.0 - h, gv0))
+            guides_v.append(gv0)
+        elif gv1 is not None:
+            nv0 = max(0.0, min(1.0 - h, gv1 - h))
+            guides_v.append(gv1)
+        else:
+            nv0 = max(0.0, min(1.0 - h, sv0))
+
+        rect = (round(nu0, 6), round(nv0, 6), round(nu0 + w, 6), round(nv0 + h, 6))
+        return rect, guides_u, guides_v
+
+    def _compute_resize_rect(self, mu, mv, layout, snap_tol_u, snap_tol_v, res_w, res_h, grid_px, disable_snap):
+        u0, v0, u1, v1 = self._orig_rect_uv
+        nbr_u, nbr_v = _collect_neighbor_lines(layout, exclude_rid=self._drag_rid)
+        min_u = max(0.004, 8.0 / float(res_w))
+        min_v = max(0.004, 8.0 / float(res_h))
+        hnd = self._drag_handle
+        guides_u, guides_v = [], []
+
+        if "L" in hnd:
+            val, g = snap_value_with_guides(mu, nbr_u, snap_tol_u, res_w, grid_px, disable_snap)
+            u0 = min(u1 - min_u, max(0.0, val))
+            if g is not None:
+                guides_u.append(g)
+        if "R" in hnd:
+            val, g = snap_value_with_guides(mu, nbr_u, snap_tol_u, res_w, grid_px, disable_snap)
+            u1 = max(u0 + min_u, min(1.0, val))
+            if g is not None:
+                guides_u.append(g)
+        if "B" in hnd:
+            val, g = snap_value_with_guides(mv, nbr_v, snap_tol_v, res_h, grid_px, disable_snap)
+            v0 = min(v1 - min_v, max(0.0, val))
+            if g is not None:
+                guides_v.append(g)
+        if "T" in hnd:
+            val, g = snap_value_with_guides(mv, nbr_v, snap_tol_v, res_h, grid_px, disable_snap)
+            v1 = max(v0 + min_v, min(1.0, val))
+            if g is not None:
+                guides_v.append(g)
+
+        return (round(u0, 6), round(v0, 6), round(u1, 6), round(v1, 6)), guides_u, guides_v
+
+    def _compute_create_rect(self, mu, mv, layout, snap_tol_u, snap_tol_v, res_w, res_h, grid_px, disable_snap):
+        nbr_u, nbr_v = _collect_neighbor_lines(layout, exclude_rid=-1)
+        su, gu = snap_value_with_guides(mu, nbr_u, snap_tol_u, res_w, grid_px, disable_snap)
+        sv, gv = snap_value_with_guides(mv, nbr_v, snap_tol_v, res_h, grid_px, disable_snap)
+        guides_u = [gu] if gu is not None else []
+        guides_v = [gv] if gv is not None else []
+        au, av = self._drag_start_uv
+        return (min(au, su), min(av, sv), max(au, su), max(av, sv)), guides_u, guides_v
+
+    def _commit_drag(self, context, layout):
+        mode = UV_EDIT_STATE["drag_mode"]
+        rect = UV_EDIT_STATE["preview_rect_uv"]
+        UV_EDIT_STATE["drag_mode"] = "NONE"
+        UV_EDIT_STATE["preview_rect_uv"] = None
+        UV_EDIT_STATE["snap_guides_u"] = []
+        UV_EDIT_STATE["snap_guides_v"] = []
+        UV_EDIT_STATE["hud_text"] = ""
+
+        if rect is not None:
+            u0, v0, u1, v1 = rect
+            if mode in ("MOVE", "RESIZE") and self._drag_rid > 0:
+                update_region(layout, self._drag_rid, {"rect_uv": [u0, v0, u1, v1]}, scene=context.scene)
+                _post_layout_edit(context, undo_msg=f"Trim 调整分区 #{self._drag_rid}")
+                return
+            if mode == "CREATE":
+                res_w, res_h = layout["resolution"]
+                min_u = max(0.004, 8.0 / float(res_w))
+                min_v = max(0.004, 8.0 / float(res_h))
+                if (u1 - u0) >= min_u and (v1 - v0) >= min_v:
+                    _saved, new_r = add_region(layout, rect_uv=[u0, v0, u1, v1], scene=context.scene)
+                    if new_r:
+                        _post_layout_edit(
+                            context,
+                            new_active_rid=new_r["id"],
+                            undo_msg=f"Trim 新建分区 #{new_r['id']}",
+                        )
+                        self.report({"INFO"}, f"已拉框新建分区 #{new_r['id']}")
+                        return
+        tag_redraw_all(context)
+
     def modal(self, context, event):
-        # Allow external toggle-off
         if not UV_EDIT_STATE["active"]:
             return self._finish(context, "已退出画布拖拉模式")
 
-        # Validate area/region still alive
         area = getattr(self, "_area", None)
+        try:
+            area_type = area.type if area is not None else None
+        except ReferenceError:
+            return self._finish(context)
+
         region = _find_window_region(area)
-        if area is None or region is None or area.type != "IMAGE_EDITOR":
+        if area is None or region is None or area_type != "IMAGE_EDITOR":
             return self._finish(context)
         self._region = region
 
-        # Exit on ESC or Right-Click (when not mid-drag, or cancel drag first)
+        # Exit on ESC or Right-Click (cancel active drag first if mid-drag)
         if event.type in {"ESC", "RIGHTMOUSE"} and event.value == "PRESS":
             if UV_EDIT_STATE["drag_mode"] != "NONE":
-                # Cancel current drag gracefully without exiting mode
                 UV_EDIT_STATE["drag_mode"] = "NONE"
                 UV_EDIT_STATE["preview_rect_uv"] = None
                 UV_EDIT_STATE["snap_guides_u"] = []
                 UV_EDIT_STATE["snap_guides_v"] = []
                 UV_EDIT_STATE["hud_text"] = ""
-                tag_redraw_all(context)
+                region.tag_redraw()
                 return {"RUNNING_MODAL"}
             return self._finish(context, "已退出画布拖拉模式")
 
-        # Always pass navigation events through so user can freely zoom & pan!
+        # Always pass navigation events through
         if event.type in {
             "MIDDLEMOUSE", "WHEELUPMOUSE", "WHEELDOWNMOUSE",
             "TRACKPADPAN", "TRACKPADZOOM", "NDOF_MOTION",
@@ -263,81 +444,51 @@ class TSS_OT_uv_canvas_edit(bpy.types.Operator):
         props = context.scene.tss_settings
         in_canvas = _mouse_in_region(event, region)
 
-        # Let N-panel / Header / other regions work seamlessly when mouse is outside canvas!
         if not in_canvas and UV_EDIT_STATE["drag_mode"] == "NONE":
             if context.window:
                 context.window.cursor_modal_restore()
             return {"PASS_THROUGH"}
 
-        layout = get_layout(scene=context.scene)
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError as exc:
+            self.report({"WARNING"}, str(exc))
+            return self._finish(context)
+
         active_rid = int(props.active_region_id)
         res_w, res_h = layout["resolution"]
         grid_px = int(props.grid_snap_px)
 
-        # Single-key shortcuts while hovering canvas & not dragging
+        # Canvas shortcuts when idle
         if UV_EDIT_STATE["drag_mode"] == "NONE" and event.value == "PRESS":
-            if event.type == "W" and active_rid > 0:
-                reg = get_region_by_id(layout, active_rid)
-                if reg:
-                    _, v0, _, v1 = reg["rect_uv"]
-                    update_region(layout, active_rid, {"rect_uv": [0.0, v0, 1.0, v1]}, scene=context.scene)
-                    sync_edit_props_from_active(context.scene)
-                    auto_refresh_blockout_if_needed(scene=context.scene)
-                    mark_dirty()
-                    tag_redraw_all(context)
-                    self.report({"INFO"}, f"已将 #{active_rid} 横向撑满全宽")
-                return {"RUNNING_MODAL"}
+            handled = self._handle_shortcut(context, event, layout, active_rid)
+            if handled is not None:
+                return handled
+            # Allow standard Blender shortcuts (Ctrl+Z, Ctrl+S, N, Home, etc.) to pass through!
+            if event.type not in {"LEFTMOUSE", "MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}:
+                return {"PASS_THROUGH"}
 
-            if event.type in {"H", "V"} and active_rid > 0:
-                direction = "HORIZONTAL" if event.type == "H" else "VERTICAL"
-                _saved, new_r = split_region(layout, active_rid, direction=direction, scene=context.scene)
-                if new_r:
-                    props.active_region_id = int(new_r["id"])
-                    sync_edit_props_from_active(context.scene)
-                    auto_refresh_blockout_if_needed(scene=context.scene)
-                    mark_dirty()
-                    tag_redraw_all(context)
-                    self.report({"INFO"}, "已均分为两块")
-                return {"RUNNING_MODAL"}
-
-            if event.type == "D" and event.shift and active_rid > 0:
-                _saved, new_r = duplicate_region(layout, active_rid, scene=context.scene)
-                if new_r:
-                    props.active_region_id = int(new_r["id"])
-                    sync_edit_props_from_active(context.scene)
-                    auto_refresh_blockout_if_needed(scene=context.scene)
-                    mark_dirty()
-                    tag_redraw_all(context)
-                    self.report({"INFO"}, f"已复制出分区 #{new_r['id']}")
-                return {"RUNNING_MODAL"}
-
-            if event.type in {"X", "DEL"} and active_rid > 0:
-                saved = remove_region(layout, active_rid, scene=context.scene)
-                props.active_region_id = int(saved["regions"][0]["id"]) if saved["regions"] else 0
-                sync_edit_props_from_active(context.scene)
-                auto_refresh_blockout_if_needed(scene=context.scene)
-                mark_dirty()
-                tag_redraw_all(context)
-                self.report({"INFO"}, f"已删除分区 #{active_rid}")
-                return {"RUNNING_MODAL"}
-
-        # Mouse coordinates in UV & region-local pixels
         (mu, mv), (mx, my) = _mouse_to_uv(event, region)
         ppu_x, ppu_y = _pixels_per_uv(region)
         snap_tol_u = SNAP_SCREEN_PX / ppu_x
         snap_tol_v = SNAP_SCREEN_PX / ppu_y
 
-        # Hover update when idle
-        if event.type == "MOUSEMOVE" and UV_EDIT_STATE["drag_mode"] == "NONE":
+        # Idle hover (only redraw this region when hover target actually changes!)
+        if event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"} and UV_EDIT_STATE["drag_mode"] == "NONE":
             hit_rid, hit_h = _hit_test_all_regions(mx, my, layout, active_rid, region)
-            UV_EDIT_STATE["hover_region_id"] = hit_rid
-            UV_EDIT_STATE["hover_handle"] = hit_h
-            if context.window:
-                context.window.cursor_modal_set(_cursor_for_handle(hit_h))
-            tag_redraw_all(context)
+            changed = (
+                UV_EDIT_STATE["hover_region_id"] != hit_rid
+                or UV_EDIT_STATE["hover_handle"] != hit_h
+            )
+            if changed:
+                UV_EDIT_STATE["hover_region_id"] = hit_rid
+                UV_EDIT_STATE["hover_handle"] = hit_h
+                if context.window:
+                    context.window.cursor_modal_set(_cursor_for_handle(hit_h))
+                region.tag_redraw()
             return {"RUNNING_MODAL"}
 
-        # Left-click press: select / start drag / double-click empty gap to auto-fill / drag-create
+        # Left-click press
         if event.type == "LEFTMOUSE" and event.value == "PRESS":
             hit_rid, hit_h = _hit_test_all_regions(mx, my, layout, active_rid, region)
             if hit_rid > 0:
@@ -352,10 +503,9 @@ class TSS_OT_uv_canvas_edit(bpy.types.Operator):
                 UV_EDIT_STATE["preview_rect_uv"] = self._orig_rect_uv
                 UV_EDIT_STATE["hud_text"] = _format_hud(self._orig_rect_uv, layout)
                 UV_EDIT_STATE["hud_pos_px"] = (mx + 14.0, my + 16.0)
-                tag_redraw_all(context)
+                region.tag_redraw()
                 return {"RUNNING_MODAL"}
 
-            # Clicked in empty UV space [0, 1]^2
             if 0.0 <= mu <= 1.0 and 0.0 <= mv <= 1.0:
                 now = time.monotonic()
                 dt = now - self._last_blank_click_time
@@ -363,21 +513,19 @@ class TSS_OT_uv_canvas_edit(bpy.types.Operator):
                 self._last_blank_click_time = now
                 self._last_blank_click_px = (mx, my)
 
-                # Double-click on empty gap -> Auto-fill exact gap!
                 if dt < 0.38 and dist < 10.0:
                     gap = find_empty_gap_rect(layout, mu, mv)
                     if gap is not None:
                         _saved, new_r = add_region(layout, rect_uv=list(gap), scene=context.scene)
                         if new_r:
-                            props.active_region_id = int(new_r["id"])
-                            sync_edit_props_from_active(context.scene)
-                            auto_refresh_blockout_if_needed(scene=context.scene)
-                            mark_dirty()
-                            tag_redraw_all(context)
+                            _post_layout_edit(
+                                context,
+                                new_active_rid=new_r["id"],
+                                undo_msg=f"Trim 填满空白 #{new_r['id']}",
+                            )
                             self.report({"INFO"}, f"已严丝合缝填满空白区 -> 新建 #{new_r['id']}")
                     return {"RUNNING_MODAL"}
 
-                # Single click & drag in empty space -> Drag-to-Create new region!
                 nbr_u, nbr_v = _collect_neighbor_lines(layout, exclude_rid=-1)
                 su, _ = snap_value_with_guides(mu, nbr_u, snap_tol_u, res_w, grid_px, disable_snap=event.alt)
                 sv, _ = snap_value_with_guides(mv, nbr_v, snap_tol_v, res_h, grid_px, disable_snap=event.alt)
@@ -387,128 +535,42 @@ class TSS_OT_uv_canvas_edit(bpy.types.Operator):
                 UV_EDIT_STATE["drag_mode"] = "CREATE"
                 UV_EDIT_STATE["preview_rect_uv"] = (su, sv, su, sv)
                 UV_EDIT_STATE["hud_pos_px"] = (mx + 14.0, my + 16.0)
-                tag_redraw_all(context)
+                region.tag_redraw()
                 return {"RUNNING_MODAL"}
 
             return {"RUNNING_MODAL"}
 
-        # Dragging update (MOVE / RESIZE / CREATE)
-        if event.type == "MOUSEMOVE" and UV_EDIT_STATE["drag_mode"] != "NONE":
+        # Drag update
+        if event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"} and UV_EDIT_STATE["drag_mode"] != "NONE":
             disable_snap = bool(event.alt)
-            guides_u = []
-            guides_v = []
-
-            if UV_EDIT_STATE["drag_mode"] == "MOVE":
-                du = mu - self._drag_start_uv[0]
-                dv = mv - self._drag_start_uv[1]
-                ou0, ov0, ou1, ov1 = self._orig_rect_uv
-                w = ou1 - ou0
-                h = ov1 - ov0
-                raw_u0 = max(0.0, min(1.0 - w, ou0 + du))
-                raw_v0 = max(0.0, min(1.0 - h, ov0 + dv))
-                raw_u1 = raw_u0 + w
-                raw_v1 = raw_v0 + h
-
-                nbr_u, nbr_v = _collect_neighbor_lines(layout, exclude_rid=self._drag_rid)
-                # Dual-edge magnetic snap preserving exact width & height!
-                su0, gu0 = snap_value_with_guides(raw_u0, nbr_u, snap_tol_u, res_w, grid_px, disable_snap)
-                su1, gu1 = snap_value_with_guides(raw_u1, nbr_u, snap_tol_u, res_w, grid_px, disable_snap)
-                if gu0 is not None and (gu1 is None or abs(raw_u0 - gu0) <= abs(raw_u1 - gu1)):
-                    nu0 = max(0.0, min(1.0 - w, gu0))
-                    guides_u.append(gu0)
-                elif gu1 is not None:
-                    nu0 = max(0.0, min(1.0 - w, gu1 - w))
-                    guides_u.append(gu1)
-                else:
-                    nu0 = max(0.0, min(1.0 - w, su0))
-
-                sv0, gv0 = snap_value_with_guides(raw_v0, nbr_v, snap_tol_v, res_h, grid_px, disable_snap)
-                sv1, gv1 = snap_value_with_guides(raw_v1, nbr_v, snap_tol_v, res_h, grid_px, disable_snap)
-                if gv0 is not None and (gv1 is None or abs(raw_v0 - gv0) <= abs(raw_v1 - gv1)):
-                    nv0 = max(0.0, min(1.0 - h, gv0))
-                    guides_v.append(gv0)
-                elif gv1 is not None:
-                    nv0 = max(0.0, min(1.0 - h, gv1 - h))
-                    guides_v.append(gv1)
-                else:
-                    nv0 = max(0.0, min(1.0 - h, sv0))
-
-                rect = (round(nu0, 6), round(nv0, 6), round(nu0 + w, 6), round(nv0 + h, 6))
-
-            elif UV_EDIT_STATE["drag_mode"] == "RESIZE":
-                u0, v0, u1, v1 = self._orig_rect_uv
-                nbr_u, nbr_v = _collect_neighbor_lines(layout, exclude_rid=self._drag_rid)
-                min_u = max(0.004, 8.0 / float(res_w))
-                min_v = max(0.004, 8.0 / float(res_h))
-                hnd = self._drag_handle
-
-                if "L" in hnd:
-                    val, g = snap_value_with_guides(mu, nbr_u, snap_tol_u, res_w, grid_px, disable_snap)
-                    u0 = min(u1 - min_u, max(0.0, val))
-                    if g is not None: guides_u.append(g)
-                if "R" in hnd:
-                    val, g = snap_value_with_guides(mu, nbr_u, snap_tol_u, res_w, grid_px, disable_snap)
-                    u1 = max(u0 + min_u, min(1.0, val))
-                    if g is not None: guides_u.append(g)
-                if "B" in hnd:
-                    val, g = snap_value_with_guides(mv, nbr_v, snap_tol_v, res_h, grid_px, disable_snap)
-                    v0 = min(v1 - min_v, max(0.0, val))
-                    if g is not None: guides_v.append(g)
-                if "T" in hnd:
-                    val, g = snap_value_with_guides(mv, nbr_v, snap_tol_v, res_h, grid_px, disable_snap)
-                    v1 = max(v0 + min_v, min(1.0, val))
-                    if g is not None: guides_v.append(g)
-
-                rect = (round(u0, 6), round(v0, 6), round(u1, 6), round(v1, 6))
-
-            else:  # CREATE
-                nbr_u, nbr_v = _collect_neighbor_lines(layout, exclude_rid=-1)
-                su, gu = snap_value_with_guides(mu, nbr_u, snap_tol_u, res_w, grid_px, disable_snap)
-                sv, gv = snap_value_with_guides(mv, nbr_v, snap_tol_v, res_h, grid_px, disable_snap)
-                if gu is not None: guides_u.append(gu)
-                if gv is not None: guides_v.append(gv)
-                au, av = self._drag_start_uv
-                rect = (min(au, su), min(av, sv), max(au, su), max(av, sv))
+            mode = UV_EDIT_STATE["drag_mode"]
+            if mode == "MOVE":
+                rect, gu, gv = self._compute_move_rect(
+                    mu, mv, layout, snap_tol_u, snap_tol_v, res_w, res_h, grid_px, disable_snap
+                )
+            elif mode == "RESIZE":
+                rect, gu, gv = self._compute_resize_rect(
+                    mu, mv, layout, snap_tol_u, snap_tol_v, res_w, res_h, grid_px, disable_snap
+                )
+            else:
+                rect, gu, gv = self._compute_create_rect(
+                    mu, mv, layout, snap_tol_u, snap_tol_v, res_w, res_h, grid_px, disable_snap
+                )
 
             UV_EDIT_STATE["preview_rect_uv"] = rect
-            UV_EDIT_STATE["snap_guides_u"] = guides_u
-            UV_EDIT_STATE["snap_guides_v"] = guides_v
+            UV_EDIT_STATE["snap_guides_u"] = gu
+            UV_EDIT_STATE["snap_guides_v"] = gv
             UV_EDIT_STATE["hud_text"] = _format_hud(rect, layout)
             UV_EDIT_STATE["hud_pos_px"] = (mx + 14.0, my + 16.0)
-            tag_redraw_all(context)
+            region.tag_redraw()
             return {"RUNNING_MODAL"}
 
-        # Release Left-Click -> Commit drag!
+        # Commit drag on release
         if event.type == "LEFTMOUSE" and event.value == "RELEASE" and UV_EDIT_STATE["drag_mode"] != "NONE":
-            mode = UV_EDIT_STATE["drag_mode"]
-            rect = UV_EDIT_STATE["preview_rect_uv"]
-            UV_EDIT_STATE["drag_mode"] = "NONE"
-            UV_EDIT_STATE["preview_rect_uv"] = None
-            UV_EDIT_STATE["snap_guides_u"] = []
-            UV_EDIT_STATE["snap_guides_v"] = []
-            UV_EDIT_STATE["hud_text"] = ""
-
-            if rect is not None:
-                u0, v0, u1, v1 = rect
-                if mode in ("MOVE", "RESIZE") and self._drag_rid > 0:
-                    update_region(layout, self._drag_rid, {"rect_uv": [u0, v0, u1, v1]}, scene=context.scene)
-                    sync_edit_props_from_active(context.scene)
-                    auto_refresh_blockout_if_needed(scene=context.scene)
-                    mark_dirty()
-                elif mode == "CREATE":
-                    if (u1 - u0) >= 0.01 and (v1 - v0) >= 0.01:
-                        _saved, new_r = add_region(layout, rect_uv=[u0, v0, u1, v1], scene=context.scene)
-                        if new_r:
-                            props.active_region_id = int(new_r["id"])
-                            sync_edit_props_from_active(context.scene)
-                            auto_refresh_blockout_if_needed(scene=context.scene)
-                            mark_dirty()
-                            self.report({"INFO"}, f"已拉框新建分区 #{new_r['id']}")
-
-            tag_redraw_all(context)
+            self._commit_drag(context, layout)
             return {"RUNNING_MODAL"}
 
-        return {"RUNNING_MODAL"}
+        return {"PASS_THROUGH"} if UV_EDIT_STATE["drag_mode"] == "NONE" else {"RUNNING_MODAL"}
 
 
 class TSS_OT_select_active_region(bpy.types.Operator):
@@ -534,18 +596,18 @@ class TSS_OT_fill_largest_gap(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        layout = get_layout(scene=context.scene)
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
         gap = find_largest_empty_gap(layout)
         if gap is None:
             self.report({"WARNING"}, "贴图已经被分区填满了，没有剩余空白区")
             return {"CANCELLED"}
         _saved, new_r = add_region(layout, rect_uv=list(gap), scene=context.scene)
         if new_r:
-            context.scene.tss_settings.active_region_id = int(new_r["id"])
-            sync_edit_props_from_active(context.scene)
-            auto_refresh_blockout_if_needed(scene=context.scene)
-            mark_dirty()
-            tag_redraw_all(context)
+            _post_layout_edit(context, new_active_rid=new_r["id"])
             pw, ph = new_r["physical_size_m"]
             self.report({"INFO"}, f"已严丝合缝填满空白 -> #{new_r['id']} ({pw:g}×{ph:g}m)")
         return {"FINISHED"}
@@ -558,19 +620,16 @@ class TSS_OT_stretch_full_width(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        props = context.scene.tss_settings
-        rid = int(props.active_region_id)
-        layout = get_layout(scene=context.scene)
-        reg = get_region_by_id(layout, rid)
-        if reg is None:
+        rid = int(context.scene.tss_settings.active_region_id)
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
+        if _stretch_region_full_width(context, layout, rid) is None:
             self.report({"WARNING"}, "请先选中一个分区")
             return {"CANCELLED"}
-        _, v0, _, v1 = reg["rect_uv"]
-        update_region(layout, rid, {"rect_uv": [0.0, v0, 1.0, v1]}, scene=context.scene)
-        sync_edit_props_from_active(context.scene)
-        auto_refresh_blockout_if_needed(scene=context.scene)
-        mark_dirty()
-        tag_redraw_all(context)
+        _post_layout_edit(context)
         self.report({"INFO"}, f"已将 #{rid} 横向撑满全宽")
         return {"FINISHED"}
 
@@ -597,18 +656,17 @@ class TSS_OT_split_region(bpy.types.Operator):
         return "把当前分区上下均分成两块"
 
     def execute(self, context):
-        props = context.scene.tss_settings
-        rid = int(props.active_region_id)
-        layout = get_layout(scene=context.scene)
+        rid = int(context.scene.tss_settings.active_region_id)
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
         _saved, new_r = split_region(layout, rid, direction=self.direction, scene=context.scene)
         if new_r is None:
             self.report({"WARNING"}, "请先选中一个分区")
             return {"CANCELLED"}
-        props.active_region_id = int(new_r["id"])
-        sync_edit_props_from_active(context.scene)
-        auto_refresh_blockout_if_needed(scene=context.scene)
-        mark_dirty()
-        tag_redraw_all(context)
+        _post_layout_edit(context, new_active_rid=new_r["id"])
         self.report({"INFO"}, f"已均分为 #{rid} 和 #{new_r['id']}")
         return {"FINISHED"}
 
@@ -620,18 +678,17 @@ class TSS_OT_duplicate_region(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        props = context.scene.tss_settings
-        rid = int(props.active_region_id)
-        layout = get_layout(scene=context.scene)
+        rid = int(context.scene.tss_settings.active_region_id)
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
         _saved, new_r = duplicate_region(layout, rid, scene=context.scene)
         if new_r is None:
             self.report({"WARNING"}, "请先选中一个分区")
             return {"CANCELLED"}
-        props.active_region_id = int(new_r["id"])
-        sync_edit_props_from_active(context.scene)
-        auto_refresh_blockout_if_needed(scene=context.scene)
-        mark_dirty()
-        tag_redraw_all(context)
+        _post_layout_edit(context, new_active_rid=new_r["id"])
         self.report({"INFO"}, f"已复制出新分区 #{new_r['id']}")
         return {"FINISHED"}
 

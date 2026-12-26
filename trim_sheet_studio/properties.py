@@ -2,7 +2,6 @@
 """Scene-level properties for Trim Sheet Studio (including live side-panel region editor)."""
 
 import bpy
-from .schema.rules import CROP_ITEMS, REPEAT_ITEMS
 from bpy.props import (
     BoolProperty,
     EnumProperty,
@@ -13,14 +12,23 @@ from bpy.props import (
     StringProperty,
 )
 
-from .core.layout_service import get_layout, save_layout, update_region, list_trim_sheet_images
+from .schema.rules import CROP_ITEMS, REPEAT_ITEMS, TILE_MODE_ITEMS, ANCHOR_ITEMS
+from .schema.presets import PRESET_ITEMS
 from .schema.layout_schema import get_region_by_id
-from .utils.uv_compat import tag_redraw_all
+from .core.layout_service import (
+    get_layout,
+    save_layout,
+    update_region,
+    list_trim_sheet_images,
+    auto_refresh_blockout_if_needed,
+)
+from .utils.uv_compat import tag_redraw_all, sync_uv_editors_image
 
-# Re-entrancy guard when syncing active region values into side-panel edit properties
+# Re-entrancy guards when syncing active region / sheet / TD values
 _SYNCING_EDIT_PROPS = False
 _SYNCING_SHEET_ENUM = False
-# Hold enum items reference in module scope to prevent Blender dynamic EnumProperty GC corruption!
+_SYNCING_TD = False
+# Hold enum items reference in module scope to prevent Blender dynamic EnumProperty GC corruption
 _SHEET_ENUM_ITEMS_CACHE = [("__NONE__", "未创建图组（点右侧 +）", "点击右侧 + 导入贴图或新建测试图")]
 
 
@@ -41,7 +49,7 @@ def _get_sheet_enum_items(self, context):
 
 def _on_sheet_enum_update(self, context):
     global _SYNCING_SHEET_ENUM
-    if _SYNCING_SHEET_ENUM or not context or not context.scene:
+    if _SYNCING_SHEET_ENUM or not context or not getattr(context, "scene", None):
         return
     val = self.active_sheet_enum
     if not val or val == "__NONE__":
@@ -50,20 +58,32 @@ def _on_sheet_enum_update(self, context):
     if img is not None and self.active_image != img:
         _SYNCING_SHEET_ENUM = True
         try:
+            # Assigning active_image triggers _on_active_image_update (single sync + rebuild)
             self.active_image = img
         finally:
             _SYNCING_SHEET_ENUM = False
-        # Sync open UV Editors cleanly
-        wm = getattr(context, "window_manager", None)
-        if wm:
-            for win in wm.windows:
-                for area in win.screen.areas:
-                    if area.type == "IMAGE_EDITOR" and area.spaces.active:
-                        area.spaces.active.image = img
-        sync_edit_props_from_active(context.scene)
-        from .viewport.batch_cache import mark_dirty
-        mark_dirty(immediate=True)
-        tag_redraw_all(context)
+
+
+def sync_td_props_from_layout(scene, layout):
+    """Sync scene texel_density & td_preset display from the active sheet's layout without triggering writes."""
+    global _SYNCING_TD
+    if scene is None or not hasattr(scene, "tss_settings") or not layout:
+        return
+    props = scene.tss_settings
+    td = float(layout.get("texel_density_px_per_m", 512.0))
+    _SYNCING_TD = True
+    try:
+        props.texel_density = td
+        if abs(td - 256.0) < 1e-3:
+            props.td_preset = "256"
+        elif abs(td - 512.0) < 1e-3:
+            props.td_preset = "512"
+        elif abs(td - 1024.0) < 1e-3:
+            props.td_preset = "1024"
+        else:
+            props.td_preset = "CUSTOM"
+    finally:
+        _SYNCING_TD = False
 
 
 def sync_edit_props_from_active(scene):
@@ -72,7 +92,10 @@ def sync_edit_props_from_active(scene):
     if scene is None or not hasattr(scene, "tss_settings"):
         return
     props = scene.tss_settings
-    layout = get_layout(scene=scene)
+    try:
+        layout = get_layout(scene=scene)
+    except ValueError:
+        return
     reg = get_region_by_id(layout, int(props.active_region_id))
     if reg is None:
         return
@@ -101,24 +124,36 @@ def _field_update(field):
     return update
 
 
+def _show_popup_error(context, title, message):
+    wm = getattr(context, "window_manager", None) if context else None
+    if wm is not None and not bpy.app.background:
+        wm.popup_menu(lambda menu, _ctx: menu.layout.label(text=message), title=title, icon="ERROR")
+
+
 def _on_edit_prop_update(self, context, field):
     """Live-apply side-panel edits straight to the active region and redraw UV canvas immediately."""
-    if _SYNCING_EDIT_PROPS or context is None or context.scene is None:
+    if _SYNCING_EDIT_PROPS or context is None or getattr(context, "scene", None) is None:
         return
     scene = context.scene
     rid = int(self.active_region_id)
     if rid <= 0:
         return
-    layout = get_layout(scene=scene)
+    try:
+        layout = get_layout(scene=scene)
+    except ValueError as exc:
+        _show_popup_error(context, "无法修改布局", str(exc))
+        return
     reg = get_region_by_id(layout, rid)
     if reg is None:
         return
 
     res_w, res_h = layout["resolution"]
-    u0 = max(0.0, min(1.0, self.edit_x_px / float(res_w)))
-    v0 = max(0.0, min(1.0, self.edit_y_px / float(res_h)))
-    u1 = max(u0 + 0.004, min(1.0, (self.edit_x_px + self.edit_w_px) / float(res_w)))
-    v1 = max(v0 + 0.004, min(1.0, (self.edit_y_px + self.edit_h_px) / float(res_h)))
+    min_u = max(0.004, 8.0 / float(res_w))
+    min_v = max(0.004, 8.0 / float(res_h))
+    u0 = max(0.0, min(1.0 - min_u, self.edit_x_px / float(res_w)))
+    v0 = max(0.0, min(1.0 - min_v, self.edit_y_px / float(res_h)))
+    u1 = max(u0 + min_u, min(1.0, (self.edit_x_px + self.edit_w_px) / float(res_w)))
+    v1 = max(v0 + min_v, min(1.0, (self.edit_y_px + self.edit_h_px) / float(res_h)))
 
     fields = {
         "name": self.edit_name,
@@ -129,68 +164,114 @@ def _on_edit_prop_update(self, context, field):
     }
     if field == "tile_mode" and self.active_image:
         from .core.policy import apply_rules
+
         try:
-            apply_rules(self.active_image, rid, {"role":self.edit_tile_mode}, manual=True)
+            apply_rules(self.active_image, rid, {"role": self.edit_tile_mode}, manual=True)
+            auto_refresh_blockout_if_needed(scene=scene)
         except ValueError as exc:
             sync_edit_props_from_active(scene)
-            message = str(exc)
-            context.window_manager.popup_menu(lambda menu, ctx: menu.layout.label(text=message),
-                                              title="请在区块规则中核对锁定项",icon="ERROR")
+            _show_popup_error(context, "请在区块规则中核对锁定项", str(exc))
         return
-    update_region(layout,rid,{field:fields[field]},scene=scene)
-    if field in {"color","rect_uv"}:
-        from .core.layout_service import auto_refresh_blockout_if_needed
+
+    try:
+        update_region(layout, rid, {field: fields[field]}, scene=scene)
+    except ValueError as exc:
+        sync_edit_props_from_active(scene)
+        _show_popup_error(context, "请在区块规则中核对锁定项", str(exc))
+        return
+
+    if field == "rect_uv":
+        # Reflect clamped pixel bounds cleanly if user dragged x/y/w/h past texture edge
+        if (
+            self.edit_x_px + self.edit_w_px > res_w
+            or self.edit_y_px + self.edit_h_px > res_h
+            or self.edit_x_px >= res_w
+            or self.edit_y_px >= res_h
+        ):
+            sync_edit_props_from_active(scene)
+
+    if field in {"color", "rect_uv", "tile_mode"}:
         auto_refresh_blockout_if_needed(scene=scene)
     from .viewport.batch_cache import mark_dirty
+
     mark_dirty()
     tag_redraw_all(context)
 
 
 def _on_active_region_id_update(self, context):
-    if context and context.scene:
+    if context and getattr(context, "scene", None):
         sync_edit_props_from_active(context.scene)
     from .viewport.batch_cache import mark_dirty
+
     mark_dirty()
     tag_redraw_all(context)
 
 
 def _on_td_preset_update(self, context):
+    if _SYNCING_TD:
+        return
     if self.td_preset != "CUSTOM":
         self.texel_density = float(self.td_preset)
 
 
 def _on_td_update(self, context):
-    layout = get_layout(scene=context.scene)
+    if _SYNCING_TD:
+        return
+    scene = getattr(context, "scene", None) if context else getattr(bpy.context, "scene", None)
+    if scene is None:
+        return
+    try:
+        layout = get_layout(scene=scene)
+    except ValueError:
+        return
     layout["texel_density_px_per_m"] = float(self.texel_density)
-    save_layout(layout, scene=context.scene)
+    save_layout(layout, scene=scene)
+    auto_refresh_blockout_if_needed(scene=scene)
     from .viewport.batch_cache import mark_dirty
+
     mark_dirty()
     tag_redraw_all(context)
 
 
 def _on_overlay_update(self, context):
     from .viewport.batch_cache import mark_dirty
+
     mark_dirty()
     tag_redraw_all(context)
 
 
 def _on_active_image_update(self, context):
     global _SYNCING_SHEET_ENUM
-    get_layout(image=self.active_image, scene=context.scene)
-    if self.active_image is not None and not _SYNCING_SHEET_ENUM:
+    scene = getattr(context, "scene", None) if context else getattr(bpy.context, "scene", None)
+    layout = None
+    try:
+        layout = get_layout(image=self.active_image, scene=scene)
+    except ValueError:
+        layout = None
+
+    if not _SYNCING_SHEET_ENUM:
         _SYNCING_SHEET_ENUM = True
         try:
-            # Refresh enum cache before assigning
             _get_sheet_enum_items(self, context)
-            if self.active_image.name in {it[0] for it in _SHEET_ENUM_ITEMS_CACHE}:
+            valid_ids = {it[0] for it in _SHEET_ENUM_ITEMS_CACHE}
+            if self.active_image is not None and self.active_image.name in valid_ids:
                 self.active_sheet_enum = self.active_image.name
-        except Exception:
+            elif self.active_image is None and "__NONE__" in valid_ids:
+                self.active_sheet_enum = "__NONE__"
+        except (TypeError, ValueError, AttributeError):
             pass
         finally:
             _SYNCING_SHEET_ENUM = False
-    if context and context.scene:
-        sync_edit_props_from_active(context.scene)
+
+    if scene is not None:
+        if layout is not None:
+            sync_td_props_from_layout(scene, layout)
+        sync_edit_props_from_active(scene)
+    if self.active_image is not None:
+        sync_uv_editors_image(context, self.active_image)
+
     from .viewport.batch_cache import mark_dirty
+
     mark_dirty(immediate=True)
     tag_redraw_all(context)
 
@@ -237,11 +318,7 @@ class TSS_Settings(bpy.types.PropertyGroup):
     preset_choice: EnumProperty(
         name="布局模板",
         description="快速套用一套成熟的贴图分区方案",
-        items=[
-            ("MIXED_TEST_BLOCKS", "标准混合测试模板（含0.5m/1m/0.25m区块）", "含局部切线块、双向格栅、独立门板与通栏石檐"),
-            ("ULTIMATE_TRIM", "经典全能条带模板（Insomniac 风格）", "底部通栏条带 + 顶部第 9 格四方连续，其余单块"),
-            ("SIMPLE_ARCH", "精简建筑 4 分区", "墙体主块 + 踢脚线 + 腰线 + 通栏屋檐"),
-        ],
+        items=PRESET_ITEMS,
         default="MIXED_TEST_BLOCKS",
     )
 
@@ -282,12 +359,6 @@ class TSS_Settings(bpy.types.PropertyGroup):
         description="在 UV 编辑器中叠加显示每个分区的颜色框、安全边距和尺寸名称",
         default=True,
         update=_on_overlay_update,
-    )
-
-    show_text_region_list: BoolProperty(
-        name="展开文字列表",
-        description="默认收起长文字列表，优先使用最下方固定的可视化分区图点选",
-        default=False,
     )
 
     show_docked_map: BoolProperty(
@@ -347,11 +418,7 @@ class TSS_Settings(bpy.types.PropertyGroup):
     anchor_mode: EnumProperty(
         name="裁切对齐基准",
         description="选择保持原尺寸时，花纹从哪一头开始对齐",
-        items=[
-            ("START", "从起点对齐", "起点花纹完整，零头留在末端"),
-            ("CENTER", "居中对齐", "中间完整周期居中，零头均分在两头"),
-            ("END", "从终点对齐", "终点花纹完整，零头留在起点"),
-        ],
+        items=ANCHOR_ITEMS,
         default="START",
         update=_on_overlay_update,
     )
@@ -398,7 +465,7 @@ class TSS_Settings(bpy.types.PropertyGroup):
         default="",
     )
 
-    # Active region & live side-panel editing properties (no blocking popups!)
+    # Active region & live side-panel editing properties
     active_region_id: IntProperty(
         name="当前编辑分区 ID",
         default=1,
@@ -426,12 +493,7 @@ class TSS_Settings(bpy.types.PropertyGroup):
 
     edit_tile_mode: EnumProperty(
         name="平铺方式",
-        items=[
-            ("TILE_U", "二方横向平铺", "沿横向拉长时按区块宽度自动切线重叠"),
-            ("TILE_V", "二方纵向平铺", "沿纵向拉高时按区块高度自动切线重叠"),
-            ("TILE_UV", "四方连续平铺", "横向纵向都会按周期自动切网格重叠"),
-            ("FIT_LOCKED", "单块平铺", "按区块的物理尺寸缩放独立面，图案只出现一次"),
-        ],
+        items=TILE_MODE_ITEMS,
         default="TILE_U",
         update=_field_update("tile_mode"),
     )

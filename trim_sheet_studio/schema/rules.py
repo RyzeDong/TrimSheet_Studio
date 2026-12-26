@@ -34,6 +34,17 @@ REPEAT_ITEMS = [
     ("REPEAT", "同向重复", "每块图案朝向相同，例如右、右、右"),
     ("MIRROR", "交替镜像", "沿平铺方向每隔一块翻转，例如右、左、右"),
 ]
+TILE_MODE_ITEMS = [
+    ("TILE_U", ROLES["TILE_U"], "沿横向拉长时按区块宽度自动切线重叠"),
+    ("TILE_V", ROLES["TILE_V"], "沿纵向拉高时按区块高度自动切线重叠"),
+    ("TILE_UV", ROLES["TILE_UV"], "横向纵向都会按周期自动切网格重叠"),
+    ("FIT_LOCKED", ROLES["FIT_LOCKED"], "按区块的物理尺寸缩放独立面，图案只出现一次"),
+]
+ANCHOR_ITEMS = [
+    ("START", "从起点对齐", "起点花纹完整，零头留在末端"),
+    ("CENTER", "居中对齐", "中间完整周期居中，零头均分在两头"),
+    ("END", "从终点对齐", "终点花纹完整，零头留在起点"),
+]
 FIELDS = {"role", "fixed_height", "height_m", "repeat", "crop", "stretch"}
 
 
@@ -97,13 +108,16 @@ def merge(region, changes, *, manual=False, unlock=(), settings=None):
     if unlock and not manual:
         raise ValueError("仅允许人工解除参数锁")
     old = effective_rules(region, settings)
-    locks = set(region.get("locks", ())) - set(unlock)
+    unlock_set = set(unlock)
+    locks = set(region.get("locks", ())) - unlock_set
     requested = changes.copy()
     source = requested.get("role")
     if source in ALIASES:
         requested["role"] = ALIASES[source]
         if source in OLD_FIXED:
             requested.setdefault("fixed_height", True)
+        elif source == "WALL":
+            requested.setdefault("stretch", True)
     blocked = {k for k in requested if not manual and k in locks and requested[k] != old[k]}
     patch = {k: v for k, v in requested.items() if k not in blocked}
     if not region.get("rules") and not patch:
@@ -117,14 +131,12 @@ def merge(region, changes, *, manual=False, unlock=(), settings=None):
         if k not in base and k not in patch:
             raise ValueError("请先解除与铺设方式冲突的参数锁")
         base[k] = old[k]
-    if source == "WALL" and "role" in patch and "stretch" not in locks and "stretch" not in patch:
-        base["stretch"] = True
     if patch.get("fixed_height") is False and "height_m" not in locks:
         base["height_m"] = 0.0
     base.update(patch)
     data = normalize_rules(base)
     if manual:
-        locks.update(k for k in patch if old.get(k) != data.get(k))
+        locks.update(k for k in patch if k not in unlock_set and old.get(k) != data.get(k))
     region["rules"] = data
     region["locks"] = sorted(locks & data.keys())
     if role in TILES:

@@ -90,34 +90,45 @@ def normalize_region(raw, resolution, texel_density, fallback_id=1, default_padd
             c.append(0.40)
         color = c
 
-    rect = raw.get("rect_uv", [0.0, 0.0, 0.5, 0.25])
+    rect = raw.get("rect_uv") or [0.0, 0.0, 0.5, 0.25]
+    if len(rect) < 4:
+        rect = [0.0, 0.0, 0.5, 0.25]
     u0, v0, u1, v1 = [_clamp01(x) for x in rect[:4]]
     if u1 < u0:
         u0, u1 = u1, u0
     if v1 < v0:
         v0, v1 = v1, v0
     if abs(u1 - u0) < 1e-4:
-        u1 = min(1.0, u0 + 0.0625)
+        if u0 + 0.0625 <= 1.0:
+            u1 = u0 + 0.0625
+        else:
+            u1 = 1.0
+            u0 = max(0.0, 1.0 - 0.0625)
     if abs(v1 - v0) < 1e-4:
-        v1 = min(1.0, v0 + 0.0625)
+        if v0 + 0.0625 <= 1.0:
+            v1 = v0 + 0.0625
+        else:
+            v1 = 1.0
+            v0 = max(0.0, 1.0 - 0.0625)
     rect_uv = [round(u0, 6), round(v0, 6), round(u1, 6), round(v1, 6)]
 
     full_span_u = u0 <= 1e-4 and u1 >= 1.0 - 1e-4
     full_span_v = v0 <= 1e-4 and v1 >= 1.0 - 1e-4
 
-    tile_mode = raw.get("tile_mode", "TILE_U")
+    tile_mode = raw.get("tile_mode") or "TILE_U"
     if tile_mode not in VALID_TILE_MODES:
         tile_mode = "TILE_U"
 
-    def_rem = raw.get("default_remainder", "FIT_NEAREST")
+    def_rem = raw.get("default_remainder") or "FIT_NEAREST"
     if def_rem not in VALID_REMAINDER_MODES:
         def_rem = "FIT_NEAREST"
 
-    def_rep = raw.get("default_repeat", "REPEAT")
+    def_rep = raw.get("default_repeat") or "REPEAT"
     if def_rep not in VALID_REPEAT_MODES:
         def_rep = "REPEAT"
 
-    pad_px = max(0, int(raw.get("padding_px", default_padding_px)))
+    raw_pad = raw.get("padding_px")
+    pad_px = max(0, int(default_padding_px if raw_pad is None else raw_pad))
     phys = compute_physical_size_m(rect_uv, resolution, texel_density)
 
     ai_meta_in = raw.get("ai_meta") or {}
@@ -125,13 +136,15 @@ def normalize_region(raw, resolution, texel_density, fallback_id=1, default_padd
         "semantic_role": str(ai_meta_in.get("semantic_role", "generic_trim")),
         "material_tag": str(ai_meta_in.get("material_tag", "generic")),
         "preferred_normal": str(ai_meta_in.get("preferred_normal", "ANY")),
-        "height_range_m": list(ai_meta_in.get("height_range_m", [0.05, 4.0])),
+        "height_range_m": list(ai_meta_in.get("height_range_m") or [0.05, 4.0]),
         "notes": str(ai_meta_in.get("notes", "")),
     }
 
-    rules = normalize_rules(raw.get("rules", {}))
-    locks = set(raw.get("locks", []))
-    if (raw.get("rules") or {}).get("role") in ("SKIRT", "PANEL", "FIXED_U") and "role" in locks:
+    raw_rules = raw.get("rules")
+    rules = normalize_rules({} if raw_rules is None else raw_rules)
+    raw_locks = raw.get("locks")
+    locks = set(() if raw_locks is None else raw_locks)
+    if (raw_rules or {}).get("role") in ("SKIRT", "PANEL", "FIXED_U") and "role" in locks:
         locks.add("fixed_height")
     tile_mode = TILES.get(rules.get("role"), tile_mode)
     return {
@@ -158,16 +171,19 @@ def normalize_layout(raw):
     if not isinstance(raw, dict):
         raw = {}
 
-    if str(raw.get("schema_version", "1.0")) not in ("1.0", "1.1", "1.2", SCHEMA_VERSION):
+    if str(raw.get("schema_version") or "1.0") not in ("1.0", "1.1", "1.2", SCHEMA_VERSION):
         raise ValueError("布局版本不受支持，已保留原数据")
-    res = raw.get("resolution", [2048, 2048])
+    res = raw.get("resolution") or [2048, 2048]
     res_w = max(64, int(res[0])) if len(res) >= 1 else 2048
     res_h = max(64, int(res[1])) if len(res) >= 2 else 2048
     resolution = [res_w, res_h]
 
-    td = max(16.0, float(raw.get("texel_density_px_per_m", 512.0)))
-    def_pad = max(0, int(raw.get("default_padding_px", 2)))
-    grid_snap = max(1, int(raw.get("grid_snap_px", 32)))
+    raw_td = raw.get("texel_density_px_per_m")
+    td = max(16.0, float(512.0 if raw_td is None else raw_td))
+    raw_pad = raw.get("default_padding_px")
+    def_pad = max(0, int(2 if raw_pad is None else raw_pad))
+    raw_snap = raw.get("grid_snap_px")
+    grid_snap = max(1, int(32 if raw_snap is None else raw_snap))
 
     regions_in = raw.get("regions") or []
     regions = []
@@ -176,7 +192,8 @@ def normalize_layout(raw):
     for item in regions_in:
         if not isinstance(item, dict):
             continue
-        req_id = int(item.get("id", next_id))
+        raw_id = item.get("id")
+        req_id = int(next_id if raw_id is None else raw_id)
         while req_id <= 0 or req_id in used_ids:
             req_id = next_id
             next_id += 1
@@ -188,21 +205,22 @@ def normalize_layout(raw):
             normalize_region(item_copy, resolution, td, fallback_id=req_id, default_padding_px=def_pad)
         )
 
+    raw_next = raw.get("next_region_id")
     return {
         "schema_version": SCHEMA_VERSION,
-        "image_name": str(raw.get("image_name", "")),
+        "image_name": str(raw.get("image_name") or ""),
         "resolution": resolution,
         "texel_density_px_per_m": td,
         "default_padding_px": def_pad,
         "grid_snap_px": grid_snap,
-        "next_region_id": max(next_id, int(raw.get("next_region_id", 1))),
+        "next_region_id": max(next_id, int(1 if raw_next is None else raw_next)),
         "regions": regions,
     }
 
 
-def layout_to_json(layout_dict):
+def layout_to_json(layout_dict, *, normalized=False):
     """Serialize normalized layout dictionary to compact readable JSON."""
-    clean = normalize_layout(layout_dict)
+    clean = layout_dict if normalized else normalize_layout(layout_dict)
     return json.dumps(clean, ensure_ascii=False, indent=2)
 
 
@@ -212,16 +230,26 @@ def layout_from_json(json_str):
         return None
     try:
         data = json.loads(json_str)
-    except Exception:
+    except (ValueError, TypeError):
         return None
     return normalize_layout(data)
 
 
+def index_regions_by_id(layout_dict):
+    """Build an O(1) dict[int, region_dict] lookup table for inner loops."""
+    if not layout_dict:
+        return {}
+    return {int(r["id"]): r for r in layout_dict.get("regions", [])}
+
+
 def get_region_by_id(layout_dict, region_id):
     """Find region dict by integer ID, or None."""
-    if not layout_dict or region_id <= 0:
+    if not layout_dict or region_id is None:
+        return None
+    rid = int(region_id)
+    if rid <= 0:
         return None
     for r in layout_dict.get("regions", []):
-        if int(r["id"]) == int(region_id):
+        if int(r["id"]) == rid:
             return r
     return None

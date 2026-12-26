@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Main confirmation operator ('确认切线并贴齐 UV') with live F9 Redo controls & autocut cleanup."""
+"""Main confirmation operator ('更新模型与UV') with live F9 Redo controls & autocut cleanup."""
 
 import bpy
-from ..schema.rules import CROP_ITEMS, REPEAT_ITEMS
 from bpy.props import BoolProperty, EnumProperty
 
+from ..schema.rules import CROP_ITEMS, REPEAT_ITEMS, ANCHOR_ITEMS
 from ..core.layout_service import get_layout, build_sheet_layout_map
 from ..core.slice_engine import apply_trim_sync_to_object, clear_autocuts_on_object
 from ..viewport.batch_cache import mark_dirty
@@ -34,11 +34,7 @@ class TSS_OT_apply_trim_sync(bpy.types.Operator):
     anchor_mode: EnumProperty(
         name="裁切对齐基准",
         description="选择保持原尺寸时，花纹从哪一头开始对齐",
-        items=[
-            ("START", "从起点对齐", "起点花纹完整，零头留在末端"),
-            ("CENTER", "居中对齐", "中间完整周期居中，零头均分在两头"),
-            ("END", "从终点对齐", "终点花纹完整，零头留在起点"),
-        ],
+        items=ANCHOR_ITEMS,
         default="START",
     )
 
@@ -70,21 +66,30 @@ class TSS_OT_apply_trim_sync(bpy.types.Operator):
             return {"CANCELLED"}
 
         props = context.scene.tss_settings
-        # Persist user's latest choice back to scene defaults for consistent preview
-        props.remainder_mode = self.remainder_mode
-        props.repeat_mode = self.repeat_mode
-        props.anchor_mode = self.anchor_mode
+        # Persist only explicitly chosen options without clobbering scene defaults on direct script calls
+        if self.properties.is_property_set("remainder_mode"):
+            props.remainder_mode = self.remainder_mode
+        if self.properties.is_property_set("repeat_mode"):
+            props.repeat_mode = self.repeat_mode
+        if self.properties.is_property_set("anchor_mode") and props.anchor_mode != self.anchor_mode:
+            props.anchor_mode = self.anchor_mode
 
-        layout = get_layout(scene=context.scene)
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
         sheet_layouts = build_sheet_layout_map(scene=context.scene)
+
         face_indices = None
         if not self.selected_only:
-            face_indices = list(range(len(obj.data.polygons))) if obj.mode != "EDIT" else None
             if obj.mode == "EDIT":
                 import bmesh
+
                 bm = bmesh.from_edit_mesh(obj.data)
-                bm.faces.ensure_lookup_table()
-                face_indices = [f.index for f in bm.faces]
+                face_indices = list(range(len(bm.faces)))
+            else:
+                face_indices = list(range(len(obj.data.polygons)))
 
         res = apply_trim_sync_to_object(
             obj,
@@ -108,11 +113,7 @@ class TSS_OT_apply_trim_sync(bpy.types.Operator):
             return {"CANCELLED"}
 
         msg = f"完成：新切 {res['new_cut_edges']} 条线，已贴齐 {res['mapped_faces']} 个面"
-        if res.get("non_quad_skipped", 0) > 0:
-            msg += f"（跳过 {res['non_quad_skipped']} 个非四边面切线）"
-        if res.get("no_cut_hint"):
-            self.report({"INFO"}, f"{msg} | {res['no_cut_hint']}")
-        elif res.get("warnings"):
+        if res.get("warnings"):
             self.report({"WARNING"}, f"{msg} | 提示：{res['warnings'][0]}")
         else:
             self.report({"INFO"}, msg)

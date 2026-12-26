@@ -4,6 +4,7 @@ from pathlib import Path
 from collections import defaultdict
 import json
 import math
+import os
 import sys
 from time import perf_counter
 
@@ -23,8 +24,8 @@ if not bpy.app.background or bpy.data.filepath:
     raise SystemExit("Use background --factory-startup in a fresh process.")
 bpy.ops.wm.read_factory_settings(use_empty=True)
 tss.register()
-OUT = ROOT / "samples"
-OUT.mkdir(exist_ok=True)
+OUT = Path(os.environ.get("TSS_SAMPLES_DIR", str(ROOT / "samples")))
+OUT.mkdir(parents=True, exist_ok=True)
 sc = bpy.context.scene
 sc.render.engine = "CYCLES"
 sc.cycles.samples = 8

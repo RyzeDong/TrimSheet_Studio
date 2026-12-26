@@ -26,12 +26,13 @@ print("[PASS] 0. Addon registered cleanly")
 # 0.5 Verify every icon used in panel_3d.py & panel_uv.py exists in this Blender version!
 valid_icons = set(bpy.types.UILayout.bl_rna.functions["prop"].parameters["icon"].enum_items.keys())
 used_icons = [
-    "TEXTURE", "UV", "FACESEL", "X", "PRESET", "SHADING_SOLID", "RESTRICT_SELECT_OFF",
-    "HIDE_OFF", "LOOP_BACK", "LOOP_FORWARDS", "MOD_EDGESPLIT", "OUTLINER_OB_LIGHTPROBE",
-    "CHECKMARK", "TRASH", "ERROR", "FILE_REFRESH", "INFO", "OVERLAY", "IMAGE_DATA",
-    "IMPORT", "MESH_GRID", "ADD", "PREFERENCES", "FILE_FOLDER", "FILE_TICK", "GRID",
-    "HAND", "CANCEL", "ARROW_LEFTRIGHT", "MOD_MIRROR", "MOD_ARRAY", "DUPLICATE",
-    "TRIA_DOWN", "TRIA_RIGHT", "TRIA_LEFT", "MATERIAL", "EYEDROPPER", "FILE_IMAGE", "TOOL_SETTINGS",
+    "ADD", "ARROW_LEFTRIGHT", "CANCEL", "CHECKMARK", "DUPLICATE", "ERROR", "EYEDROPPER",
+    "FACESEL", "FILE_FOLDER", "FILE_IMAGE", "FILE_REFRESH", "FILE_TICK", "FULLSCREEN_ENTER",
+    "GRID", "HAND", "HIDE_OFF", "IMAGE_DATA", "IMPORT", "INFO", "LINKED", "LOCKED",
+    "LOOP_BACK", "LOOP_FORWARDS", "MESH_GRID", "MOD_ARRAY", "MOD_MIRROR",
+    "OUTLINER_OB_LIGHTPROBE", "OVERLAY", "PREFERENCES", "RESTRICT_SELECT_OFF",
+    "SHADING_SOLID", "TEXTURE", "TOOL_SETTINGS", "TRASH", "TRIA_LEFT", "TRIA_RIGHT",
+    "UNLOCKED", "UV", "X",
 ]
 bad_icons = [ic for ic in used_icons if ic not in valid_icons]
 assert not bad_icons, f"Invalid icons in Blender {ver}: {bad_icons}"
@@ -47,9 +48,14 @@ class _FakeLayout:
     def box(self): return self
     def row(self, align=False): return self
     def column(self, align=False): return self
+    def separator(self, factor=1.0): return None
     def label(self, text="", icon="NONE"):
         assert icon == "NONE" or icon in valid_icons, f"Bad label icon: {icon}"
         self.calls.append(("label", text))
+    def menu(self, menu_id, text="", icon="NONE"):
+        assert icon == "NONE" or icon in valid_icons, f"Bad menu icon: {icon}"
+        assert hasattr(bpy.types, menu_id), f"Missing menu: {menu_id}"
+        self.calls.append(("menu", menu_id))
     def prop(self, data, prop_name, text=None, icon="NONE", toggle=False, slider=False, emboss=True):
         assert hasattr(data, prop_name), f"Missing prop {prop_name} on {data}"
         assert icon == "NONE" or icon in valid_icons, f"Bad prop icon: {icon}"
@@ -57,10 +63,13 @@ class _FakeLayout:
     def operator(self, op_id, text="", icon="NONE", depress=False, emboss=True):
         assert icon == "NONE" or icon in valid_icons, f"Bad op icon: {icon}"
         mod, fn = op_id.split(".")
-        assert hasattr(getattr(bpy.ops, mod), fn), f"Missing operator: {op_id}"
+        op_call = getattr(getattr(bpy.ops, mod), fn, None)
+        assert op_call is not None, f"Missing operator: {op_id}"
+        valid_props = set(op_call.get_rna_type().properties.keys())
         self.calls.append(("operator", op_id))
         class _OpProps:
-            def __setattr__(self, k, v): pass
+            def __setattr__(self, k, v):
+                assert k in valid_props, f"Unknown operator kwarg {k!r} on {op_id} (valid: {sorted(valid_props)})"
         return _OpProps()
 
 from trim_sheet_studio.ui.panel_3d import TSS_PT_main_3d

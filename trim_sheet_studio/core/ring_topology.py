@@ -5,15 +5,23 @@ Welded quad rings and per-region texture cycles.
 Key invariants:
 - Prioritizes 0 N-gon / pure-quad output by propagating cuts across welded quad rings.
 - Stops naturally at disconnected mesh boundaries (boundary edges) and non-quad boundaries.
+- Rejects self-intersecting rings and orientation-reversing (Mobius) closed rings safely.
 - When welded faces on the same ring have different trim periods (e.g. 1.0m wall + 0.5m base),
   combines the necessary cycle boundaries so topology remains 100% pure quads while each strip keeps its
   own UV period phase.
 """
 
-import math
 from mathutils import Vector
 
 from ..schema.mesh_attrs import decode_orient
+from .transaction import normal_matrix
+from .period_math import (  # re-exported for backward compatibility
+    get_face_cut_period,
+    cycle,
+    phase,
+    breakpoints,
+    sampling_spans,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -37,14 +45,16 @@ def get_quad_frame(face, matrix_world, orient_mask=0):
     # Remove translation before subtracting: large world coordinates otherwise
     # make equal periods on adjacent strips generate micrometre sliver faces.
     linear = matrix_world.to_3x3()
-    w_pts = [linear @ (l.vert.co-loops[0].vert.co) for l in loops]
+    w_pts = [linear @ (l.vert.co - loops[0].vert.co) for l in loops]
 
-    # World face normal (handling non-uniform scale via cross product)
+    # World face normal (handling non-uniform and negative/mirrored scales accurately)
     e_a = w_pts[1] - w_pts[0]
     e_b = w_pts[3] - w_pts[0]
     n_w = e_a.cross(e_b)
+    if linear.determinant() < 0.0:
+        n_w = -n_w
     if n_w.length < 1e-8:
-        n_w = (matrix_world.to_3x3() @ face.normal)
+        n_w = normal_matrix(matrix_world) @ face.normal
     if n_w.length < 1e-8:
         n_w = Vector((0.0, 0.0, 1.0))
     else:
@@ -122,7 +132,6 @@ def _find_opposite_edge_oriented(quad_face, edge, v_start, v_end):
     opp_idx = (e_idx + 2) % 4
     opp_edge = loops[opp_idx].edge
 
-    # Side edge attached to v_start connects to opp_start
     side_a = loops[(e_idx + 1) % 4].edge
     side_b = loops[(e_idx + 3) % 4].edge
 
@@ -147,6 +156,7 @@ def trace_quad_ring(start_face, axis, matrix_world, orient_layer=None):
         edges: ordered list of (BMEdge, v_start, v_end) [e_0, ..., e_m] (or m items if closed)
         is_closed: bool
         hit_non_quad: list of non-quad BMFaces encountered at ring boundaries
+        invalid_topology: str error message if ring is self-intersecting or orientation-reversing
     """
     orient_mask = start_face[orient_layer] if orient_layer is not None else 0
     frame = get_quad_frame(start_face, matrix_world, orient_mask)
@@ -157,17 +167,16 @@ def trace_quad_ring(start_face, axis, matrix_world, orient_layer=None):
     e_bottom, e_right, e_top, e_left = frame["edges"]
 
     if axis == "U":
-        # Cut edges along U: bottom (v_bl -> v_br) and top (v_tl -> v_tr)
         e_neg = (e_bottom, v_bl, v_br)
         e_pos = (e_top, v_tl, v_tr)
     else:
-        # Cut edges along V: left (v_bl -> v_tl) and right (v_br -> v_tr)
         e_neg = (e_left, v_bl, v_tl)
         e_pos = (e_right, v_br, v_tr)
 
     visited = {start_face}
     hit_non_quad = []
     is_closed = False
+    invalid_topology = ""
 
     # Propagate forward (pos direction)
     pos_faces = []
@@ -177,13 +186,14 @@ def trace_quad_ring(start_face, axis, matrix_world, orient_layer=None):
 
     while True:
         if len(cur_edge.link_faces) != 2:
-            # Disconnected boundary or non-manifold -> stop cleanly
             break
         nf = cur_edge.link_faces[0] if cur_edge.link_faces[1] == cur_face else cur_edge.link_faces[1]
         if nf == start_face:
-            is_closed = True
+            # Reaching start_face here means cur_edge != e_neg[0] (perpendicular re-entry)
+            invalid_topology = "环带从垂直边回环自交，无法安全切线"
             break
         if nf in visited:
+            invalid_topology = "环带存在自交拓扑，无法安全切线"
             break
         if len(nf.verts) != 4:
             hit_non_quad.append(nf)
@@ -195,16 +205,19 @@ def trace_quad_ring(start_face, axis, matrix_world, orient_layer=None):
         pos_faces.append(nf)
         opp_edge, opp_s, opp_e = opp
         if opp_edge == e_neg[0]:
-            is_closed = True
+            if opp_s != e_neg[1] or opp_e != e_neg[2]:
+                invalid_topology = "闭合环带方向翻转，无法安全切线"
+            else:
+                is_closed = True
             break
         pos_edges.append(opp)
         cur_face = nf
         cur_edge, cur_s, cur_e = opp
 
-    # Propagate backward (neg direction) unless closed
+    # Propagate backward (neg direction) unless closed or already invalid
     neg_faces = []
     neg_edges = [e_neg]
-    if not is_closed:
+    if not is_closed and not invalid_topology:
         cur_face = start_face
         cur_edge, cur_s, cur_e = e_neg
         while True:
@@ -212,6 +225,7 @@ def trace_quad_ring(start_face, axis, matrix_world, orient_layer=None):
                 break
             nf = cur_edge.link_faces[0] if cur_edge.link_faces[1] == cur_face else cur_edge.link_faces[1]
             if nf in visited:
+                invalid_topology = "环带存在自交拓扑，无法安全切线"
                 break
             if len(nf.verts) != 4:
                 hit_non_quad.append(nf)
@@ -240,118 +254,5 @@ def trace_quad_ring(start_face, axis, matrix_world, orient_layer=None):
         "edges": ordered_edges,
         "is_closed": is_closed,
         "hit_non_quad": hit_non_quad,
+        "invalid_topology": invalid_topology,
     }
-
-
-# ---------------------------------------------------------------------------
-# Cross-Period GCD & Cut Parameter Math
-# ---------------------------------------------------------------------------
-
-def get_face_cut_period(
-    region,
-    axis,
-    keep_uv_in_01=True,
-    strip_scale_mode="KEEP_ASPECT",
-    face_len_u=None,
-    face_len_v=None,
-):
-    """
-    Return the physical tiling period (in meters) along `axis` ('U' or 'V') if this region
-    requires auto-slicing along that axis; otherwise return None (no slicing needed).
-    When `keep_uv_in_01=True` (default), even full-width strips slice & fold cleanly inside [0, 1]!
-    """
-    if region is None:
-        return None
-    tile_mode = region.get("tile_mode", "TILE_U")
-    phys_w, phys_h = region.get("physical_size_m", [1.0, 1.0])
-    pw = max(0.01, float(phys_w))
-    ph = max(0.01, float(phys_h))
-
-    if axis == "U":
-        if tile_mode in ("TILE_U", "TILE_UV"):
-            if keep_uv_in_01 or not region.get("full_span_u", False):
-                if (
-                    strip_scale_mode == "KEEP_ASPECT"
-                    and tile_mode == "TILE_U"
-                    and face_len_v is not None
-                    and face_len_v > 1e-4
-                ):
-                    return max(0.01, pw * (float(face_len_v) / ph))
-                return pw
-    elif axis == "V":
-        if tile_mode in ("TILE_V", "TILE_UV"):
-            if keep_uv_in_01 or not region.get("full_span_v", False):
-                if (
-                    strip_scale_mode == "KEEP_ASPECT"
-                    and tile_mode == "TILE_V"
-                    and face_len_u is not None
-                    and face_len_u > 1e-4
-                ):
-                    return max(0.01, ph * (float(face_len_u) / pw))
-                return ph
-    return None
-
-
-def cycle(length, period, mode, anchor, offset=None):
-    """Return starting phase and number of cycles, in texture-period units."""
-    if not period:
-        return 0., 1.
-    n = length / period
-    if not math.isfinite(n) or n > 8192:
-        raise ValueError("切线数超出安全范围，请检查模型单位和区块尺寸")
-    if offset is not None:
-        return offset / period, n
-    if mode != "STRICT_CROP":
-        count = {"FIT_CEIL": math.ceil(n-1e-6), "FIT_FLOOR": math.floor(n+1e-6),
-                 "FIT_NEAREST": round(n)}[mode]
-        return 0., max(1, count)
-    rem = n - math.floor(n)
-    if rem < 1e-6 or 1-rem < 1e-6:
-        return 0., n
-    if anchor == "CENTER":
-        return ((1-n)/2 if n < 1 else -rem/2), n
-    return (1-rem if anchor == "END" else 0.), n
-
-
-def phase(span, a, b):
-    start, count = span
-    p, q = start + count*a, start + count*b
-    idx = math.floor((p+q)/2)
-    if min(p, q) < idx-1e-4 or max(p, q) > idx+1.0001:
-        raise ValueError("区块折回位置与切线不一致")
-    return max(0., min(1., p-idx)), max(0., min(1., q-idx)), idx
-
-
-def breakpoints(span):
-    start, count = span
-    lo, hi = sorted((start, start + count))
-    return [(k-start)/count for k in range(math.floor(lo)+1, math.ceil(hi))
-            if lo+1e-6 < k < hi-1e-6]
-
-
-def sampling_spans(reg, fr, mode, anchor, keep, scale, run_offset=None):
-    """Share the physical sampling interval between assignment, preview and final mapping."""
-    rules = reg.get("rules", {}) if reg else {}
-    spans = []
-    # A shortened rigid trim uses the bottom of its artwork at native density.
-    # A taller request cannot fit without distortion and must remain diagnosable.
-    crop_height = (
-        rules.get("fixed_height")
-        and mode == "STRICT_CROP"
-        and fr["len_v"] < reg["physical_size_m"][1] - 1e-5
-    )
-    if crop_height:
-        scale = "STRICT_TD"
-    for axis in "UV":
-        if crop_height and axis == "V":
-            spans.append((0.0, fr["len_v"] / reg["physical_size_m"][1]))
-            continue
-        offset = run_offset if axis == "U" else None
-        period = get_face_cut_period(
-            reg, axis, keep or offset is not None, scale, fr["len_u"], fr["len_v"]
-        )
-        if offset is not None and not period:
-            raise ValueError("连续铺设要求区块允许横向平铺")
-        length = fr["len_" + axis.lower()]
-        spans.append(cycle(length, period, mode, anchor, offset))
-    return spans

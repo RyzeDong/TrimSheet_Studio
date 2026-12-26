@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-UV Mapper: maps quad faces into Trim Sheet regions with:
+UV Mapper: maps quad and fallback non-quad faces into Trim Sheet regions with:
 - Pixel padding inset on non-full-span borders
-- Sub-region folding (cross-period GCD phase support)
+- Sub-region folding (cross-period combined phase support)
 - Repeat vs Ping-Pong Mirror support
-- Orientation memory (rot 0/90/180/270 + flip U/V) & Signed Area guard
+- Orientation memory (rot 0/90/180/270 + flip U/V)
 - Synced physical length snapshot recording for drift/stretch detection
 """
 
@@ -19,6 +19,7 @@ from ..schema.mesh_attrs import (
     FIT_MODE_TO_INT,
     decode_orient,
 )
+from .transaction import normal_matrix
 from .ring_topology import get_quad_frame
 
 
@@ -74,10 +75,10 @@ def map_quad_face_uv(
 
     # Texture wrap alone repeats the same direction, so mirror each cycle explicitly.
     keep_uv_in_01 = keep_uv_in_01 or repeat_mode == "MIRROR"
+
     # Compute U bounds for this quad
-    # When keep_uv_in_01=True (default), NEVER escape [0, 1] — always fold inside the region bounds!
     if (not keep_uv_in_01) and tile_mode in ("TILE_U", "TILE_UV") and full_u:
-        if strip_scale_mode == "KEEP_ASPECT" and not full_v and frame["len_v"] > 1e-5:
+        if strip_scale_mode == "KEEP_ASPECT" and tile_mode == "TILE_U" and not full_v and frame["len_v"] > 1e-5:
             u_span_cycles = (frame["len_u"] / frame["len_v"]) * (ph / pw)
         else:
             u_span_cycles = frame["len_u"] / pw
@@ -93,7 +94,7 @@ def map_quad_face_uv(
 
     # Compute V bounds for this quad
     if (not keep_uv_in_01) and tile_mode in ("TILE_V", "TILE_UV") and full_v:
-        if strip_scale_mode == "KEEP_ASPECT" and not full_u and frame["len_u"] > 1e-5:
+        if strip_scale_mode == "KEEP_ASPECT" and tile_mode == "TILE_V" and not full_u and frame["len_u"] > 1e-5:
             v_span_cycles = (frame["len_v"] / frame["len_u"]) * (pw / ph)
         else:
             v_span_cycles = frame["len_v"] / ph
@@ -135,9 +136,15 @@ def map_non_quad_face_uv(face, region, layout, matrix_world, uv_layer, layers):
     if len(face.loops) < 3 or region is None:
         return False
 
+    orient_layer = layers.get(ATTR_FACE_ORIENT)
+    orient_mask = int(face[orient_layer]) if orient_layer is not None else 0
+    rot, flip_u, flip_v = decode_orient(orient_mask)
+
     u_min, v_min, u_max, v_max = compute_padded_rect_uv(region, layout["resolution"])
     w_pts = [matrix_world @ l.vert.co for l in face.loops]
-    n_w = (matrix_world.to_3x3() @ face.normal)
+    n_w = normal_matrix(matrix_world) @ face.normal
+    if matrix_world.to_3x3().determinant() < 0.0:
+        n_w = -n_w
     if n_w.length < 1e-8:
         n_w = Vector((0.0, 0.0, 1.0))
     else:
@@ -157,12 +164,18 @@ def map_non_quad_face_uv(face, region, layout, matrix_world, uv_layer, layers):
     for loop, u_val, v_val in zip(face.loops, us, vs):
         nu = (u_val - u0) / du
         nv = (v_val - v0) / dv
+        for _ in range(rot):
+            nu, nv = 1.0 - nv, nu
+        if flip_u:
+            nu = 1.0 - nu
+        if flip_v:
+            nv = 1.0 - nv
         loop[uv_layer].uv = Vector((u_min + nu * (u_max - u_min), v_min + nv * (v_max - v_min)))
 
     if layers.get(ATTR_FACE_SYNCED_U) is not None:
         face[layers[ATTR_FACE_SYNCED_U]] = float(du)
     if layers.get(ATTR_FACE_SYNCED_V) is not None:
         face[layers[ATTR_FACE_SYNCED_V]] = float(dv)
+    if layers.get(ATTR_FACE_FIT_MODE) is not None:
+        face[layers[ATTR_FACE_FIT_MODE]] = int(FIT_MODE_TO_INT.get("FIT_NEAREST", 1))
     return True
-
-

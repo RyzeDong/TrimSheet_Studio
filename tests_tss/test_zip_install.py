@@ -29,12 +29,21 @@ print(
 
 from importlib import import_module
 from pathlib import Path
+import re
 
 package = bpy.types.TSS_PT_main_3d.__module__.split(".ui.")[0]
 addon = sys.modules[package]
 installed = Path(addon.__file__).resolve()
 manifest = installed.parent / "blender_manifest.toml"
-assert 'version = "0.6.2"' in manifest.read_text(encoding="utf-8"), installed
+manifest_text = manifest.read_text(encoding="utf-8")
+expected_version = os.environ.get("TSS_EXPECTED_VERSION")
+if not expected_version:
+    src_manifest = (Path(__file__).resolve().parents[1] / "trim_sheet_studio" / "blender_manifest.toml").read_text(encoding="utf-8")
+    expected_version = re.search(r'^version\s*=\s*"([^"]+)"', src_manifest, re.MULTILINE).group(1)
+assert f'version = "{expected_version}"' in manifest_text, (expected_version, installed)
+expected_tuple = tuple(int(p) for p in expected_version.split("."))
+if hasattr(addon, "bl_info"):
+    assert addon.bl_info["version"] == expected_tuple, (addon.bl_info["version"], expected_tuple)
 assert not installed.is_relative_to(Path(__file__).resolve().parents[1]), installed
 assert hasattr(bpy.ops.tss, "region_rules")
 assert hasattr(bpy.ops.tss, "assembly")
@@ -59,14 +68,22 @@ assert len(obj.data.polygons) == 2
 assert api.check_trim_health(obj.name)["healthy"]
 print("[ZIP REAL USE]", bpy.app.version_string, package, addon.__file__)
 
-# The shipped JSON tool descriptors must remain usable by a local adapter.
+# The shipped JSON tool descriptors must match api.py bidirectionally.
 import inspect
 import json
 
 schema = json.loads((installed.parent / "ai_bridge" / "mcp_tools.json").read_text(encoding="utf-8"))
+schema_names = {entry["name"] for entry in schema["tools"]}
+api_names = {
+    name
+    for name, fn in inspect.getmembers(api, inspect.isfunction)
+    if not name.startswith("_") and fn.__module__ == api.__name__
+}
+assert schema_names == api_names, (schema_names - api_names, api_names - schema_names)
 for entry in schema["tools"]:
-    params = inspect.signature(getattr(api, entry["name"])).parameters
-    assert set(entry["input_schema"]["properties"]) <= set(params), entry["name"]
+    params = set(inspect.signature(getattr(api, entry["name"])).parameters)
+    props = set(entry["input_schema"]["properties"])
+    assert props == params, (entry["name"], props ^ params)
 report = api.set_region_rules(1, {"repeat": "MIRROR"}, demo.name, preview=True)
 assert report["ok"] and report["updated"] == [obj.name] and not report["skipped"], report
 json.dumps(report)

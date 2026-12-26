@@ -140,8 +140,7 @@ def run():
     except Exception:
         sys.setprofile(None)
         log(traceback.format_exc())
-        bpy.ops.wm.quit_blender()
-        return None
+        os._exit(1)
 
 
 bpy.app.timers.register(run, first_interval=1.3)

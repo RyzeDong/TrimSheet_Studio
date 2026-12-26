@@ -1,19 +1,25 @@
-"""Compact region editor and explicit assembly tools."""
+"""Compact region rule editor and explicit assembly operators."""
 
-import json
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 
 from ..schema.layout_schema import get_region_by_id
 from ..schema.rules import ROLES, HINTS, CROP_ITEMS, REPEAT_ITEMS, preset, effective_rules
-from ..schema.mesh_attrs import ensure_bmesh_layers
 from ..core.layout_service import get_layout, find_image_by_sheet_id
 from ..core.placement import cancel
-from ..core.assembly import link_regions, unlink_regions, links, store_links
-from ..core.transaction import draft, metric_matrix, commit_group
+from ..core.assembly import (
+    link_regions,
+    unlink_regions,
+    links,
+    store_links,
+    objects_for_links,
+    selected_entries,
+    apply_edge_lock_or_ratio,
+)
 from ..core.policy import apply_rules, publish
 from ..viewport.overlay_picker_3d import hit_test_dock_map, is_dock_visible_in_region
 from ..viewport.batch_cache import mark_dirty
+from ..utils.uv_compat import tag_redraw_all
 
 
 def _preset(self, context):
@@ -54,25 +60,35 @@ class TSS_OT_rule_editor(bpy.types.Operator):
     unlock_repeat: BoolProperty(name="解除图案方向锁")
 
     def invoke(self, context, event):
-        sc = context.scene
-        props = sc.tss_settings
+        area = getattr(context, "area", None)
+        sc = getattr(context, "scene", None)
+        props = getattr(sc, "tss_settings", None) if sc else None
         if (
-            context.area.type != "VIEW_3D"
+            area is None
+            or area.type != "VIEW_3D"
+            or props is None
             or not props.active_image
             or not is_dock_visible_in_region(context.region, sc)
         ):
             return {"PASS_THROUGH"}
-        layout = get_layout(scene=sc)
+        try:
+            layout = get_layout(scene=sc)
+        except ValueError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
         part, rid = hit_test_dock_map(
             event.mouse_region_x,
             event.mouse_region_y,
             context.region,
             layout,
             show_ruler=props.show_dock_ruler,
+            scene=sc,
         )
         if part != "MAP" or rid <= 0:
             return {"PASS_THROUGH"}
         reg = get_region_by_id(layout, rid)
+        if reg is None:
+            return {"PASS_THROUGH"}
         self.initialized = False
         self.rid, self.image_name = rid, props.active_image.name
         self.locks = ",".join(reg["locks"])
@@ -97,7 +113,12 @@ class TSS_OT_rule_editor(bpy.types.Operator):
 
     def draw(self, context):
         img = bpy.data.images.get(self.image_name)
-        region = get_region_by_id(get_layout(img), self.rid) if img else None
+        region = None
+        if img is not None:
+            try:
+                region = get_region_by_id(get_layout(img), self.rid)
+            except ValueError:
+                region = None
         if region:
             w, h = region["physical_size_m"]
             self.layout.label(text=f"#{self.rid}   {region['name']}    ·    {w:g} × {h:g} m")
@@ -158,7 +179,6 @@ class TSS_OT_rule_editor(bpy.types.Operator):
             if self.role != original:
                 changes["role"] = self.role
             if self.role == original == "TILE_U" and not reg.get("rules"):
-                # Explicitly opting out also disables the old automatic thin-strip proposal.
                 changes["fixed_height"] = self.fixed_height
             defaults = old if self.role == original else preset(self.role)
             for k in self.fields()[1:]:
@@ -182,7 +202,7 @@ class TSS_OT_rule_editor(bpy.types.Operator):
             else:
                 self.report({"INFO"}, f"已保存，更新 {len(r['updated'])} 件")
             return {"FINISHED"}
-        except Exception as exc:
+        except (ValueError, RuntimeError) as exc:
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
 
@@ -190,38 +210,16 @@ class TSS_OT_rule_editor(bpy.types.Operator):
 class TSS_OT_cancel_assignment(bpy.types.Operator):
     bl_idname = "tss.cancel_assignment"
     bl_label = "取消条带预览"
+    bl_options = {"REGISTER"}
 
     def execute(self, context):
-        cancel(context.active_object)
+        obj = getattr(context, "active_object", None)
+        if obj is None or not cancel(obj):
+            self.report({"INFO"}, "当前物体没有待确认的条带预览")
+            return {"CANCELLED"}
         mark_dirty(immediate=True)
+        tag_redraw_all(context)
         return {"FINISHED"}
-
-
-def selected_entries(context, kind):
-    entries = []
-    targets = context.objects_in_mode if context.mode == "EDIT_MESH" else context.selected_objects
-    for obj in targets:
-        if obj.type != "MESH":
-            continue
-        with draft(obj) as bm:
-            layers = ensure_bmesh_layers(bm)
-            zones = {}
-            for f in bm.faces:
-                if obj.mode == "EDIT" and not f.select:
-                    continue
-                if not f[layers["tss_region_id"]]:
-                    continue
-                zone = f[layers["tss_zone"]]
-                if not zone:
-                    raise ValueError("旧区域请重新分配后再建立关联")
-                sid, rid = f[layers["tss_sheet_id"]], f[layers["tss_region_id"]]
-                p = metric_matrix(obj) @ f.calc_center_median()
-                key = (p.z, p.x, p.y) if kind == "HEIGHT" else (p.x, p.y, p.z)
-                zones[zone] = (key, obj, zone, sid, rid)
-            entries.extend(zones.values())
-    if not entries:
-        raise ValueError("请选择已分配的面或物体")
-    return sorted(entries, key=lambda x: x[0])
 
 
 class TSS_OT_assembly(bpy.types.Operator):
@@ -240,71 +238,60 @@ class TSS_OT_assembly(bpy.types.Operator):
     def execute(self, context):
         try:
             if self.action in {"LOCK", "UNLOCK", "RATIO"}:
-                obj = context.active_object
-                if not obj or obj.mode != "EDIT":
-                    raise ValueError("请进入编辑模式选边或面")
-                with draft(obj) as bm:
-                    layers = ensure_bmesh_layers(bm)
-                    count = 0
-                    if self.action == "RATIO":
-                        zones = {f[layers["tss_zone"]] for f in bm.faces if f.select}
-                        by_zone = {}
-                        for f in bm.faces:
-                            z = f[layers["tss_zone"]]
-                            if z and z in zones:
-                                by_zone.setdefault(z, []).append(f)
-                        for group in by_zone.values():
-                            points = [(metric_matrix(obj) @ v.co).z for f in group for v in f.verts]
-                            for f in group:
-                                f[layers["tss_design_height"]] = max(points) - min(points)
-                            count += 1
-                    else:
-                        for e in bm.edges:
-                            if e.select:
-                                e[layers["tss_lock"]] = int(self.action == "LOCK")
-                                count += 1
-                    if not count:
-                        raise ValueError("没有有效选择")
-                    commit_group([(obj, bm, ())])
+                apply_edge_lock_or_ratio(context.active_object, self.action)
             else:
                 kind = self.action.removeprefix("UN")
-                entries = selected_entries(context, kind)
+                targets = (
+                    context.objects_in_mode
+                    if context.mode == "EDIT_MESH"
+                    else context.selected_objects
+                )
+                entries = selected_entries(
+                    targets, kind, is_edit_mode=(context.mode == "EDIT_MESH")
+                )
                 pairs = [(obj, z) for _, obj, z, _, _ in entries]
                 original = links()
+                affected_objs = {o for o, _ in pairs}
                 if self.action.startswith("UN"):
-                    removed = unlink_regions(kind, pairs)
-                    if not removed:
+                    # Resolve all linked partner objects BEFORE unlink_regions cleans up member IDs
+                    existing = links()
+                    ids_req = [[o.get("tss_member_id", ""), z] for o, z in pairs if o.get("tss_member_id")]
+                    to_remove = [
+                        r for r in existing if r["kind"] == kind and any(x in r["members"] for x in ids_req)
+                    ]
+                    if not to_remove:
                         raise ValueError("所选区域没有此类关联")
-                    ids = {uid for row in removed for uid, zone in row["members"]}
-                    pairs.extend((o, 0) for o in bpy.data.objects if o.get("tss_member_id") in ids)
+                    affected_objs.update(objects_for_links(to_remove))
+                    unlink_regions(kind, pairs)
                 elif kind != "RETRY":
                     link_regions(kind, pairs, self.reverse)
+
                 try:
-                    _, obj, z, sid, rid = entries[0]
-                    img = find_image_by_sheet_id(sid)
-                    if not img:
+                    by_sheet = {}
+                    for _key, _obj, _z, sid, rid in entries:
+                        by_sheet.setdefault(sid, set()).add(rid)
+                    skipped = []
+                    published_any = False
+                    for sid, rids in by_sheet.items():
+                        image = find_image_by_sheet_id(sid)
+                        if image is None:
+                            if kind != "RETRY":
+                                raise ValueError("图组不存在")
+                            continue
+                        r = publish(image, get_layout(image), rids, restrict=affected_objs)
+                        skipped.extend(r["skipped"])
+                        published_any = True
+                    if not published_any:
                         raise ValueError("图组不存在")
-                    if kind == "RETRY":
-                        results = []
-                        for sheet in {entry[3] for entry in entries}:
-                            image = find_image_by_sheet_id(sheet)
-                            if image:
-                                affected = {entry[4] for entry in entries if entry[3] == sheet}
-                                r = publish(
-                                    image, get_layout(image), affected, restrict={o for o, _ in pairs}
-                                )
-                                results.extend(r["skipped"])
-                        result = {"skipped": results}
-                    else:
-                        result = publish(img, get_layout(img), {rid}, restrict={o for o, _ in pairs})
-                    if result["skipped"]:
-                        self.report({"WARNING"}, result["skipped"][0]["reason"])
-                except Exception:
+                    if skipped:
+                        self.report({"WARNING"}, skipped[0]["reason"])
+                except (ValueError, RuntimeError):
                     store_links(original)
                     raise
             mark_dirty(immediate=True)
+            tag_redraw_all(context)
             return {"FINISHED"}
-        except Exception as exc:
+        except (ValueError, RuntimeError) as exc:
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
 
@@ -312,43 +299,20 @@ class TSS_OT_assembly(bpy.types.Operator):
 class TSS_OT_locate(bpy.types.Operator):
     bl_idname = "tss.locate_conflict"
     bl_label = "定位冲突物体"
+    bl_options = {"REGISTER", "UNDO"}
+
     name: StringProperty()
 
     def execute(self, context):
         o = context.view_layer.objects.get(self.name)
-        if not o or o.hide_get() or context.mode != "OBJECT":
+        if not o or not o.visible_get() or context.mode != "OBJECT":
             self.report({"WARNING"}, "请在物体模式中显示该对象后定位")
             return {"CANCELLED"}
         bpy.ops.object.select_all(action="DESELECT")
         o.select_set(True)
         context.view_layer.objects.active = o
+        tag_redraw_all(context)
         return {"FINISHED"}
 
 
-class TSS_MT_assembly(bpy.types.Menu):
-    bl_label = "选择区域后操作"
-    bl_idname = "TSS_MT_assembly"
-
-    def draw(self, context):
-        ui = self.layout
-        for key, label in (
-            ("HEIGHT", "关联上下区域"),
-            ("UNHEIGHT", "解除几何关联"),
-            ("RUN", "连续铺设（按 X、Y 顺序）"),
-            ("RUN", "连续铺设（反向）"),
-            ("UNRUN", "解除连续铺设"),
-            ("LOCK", "锁定选中边"),
-            ("UNLOCK", "解除锁边"),
-            ("RATIO", "记住选区设计比例"),
-            ("RETRY", "重新同步选区所在组"),
-        ):
-            op = ui.operator("tss.assembly", text=label)
-            op.action = key
-            op.reverse = "反向" in label
-        for row in json.loads(context.scene.get("tss_conflicts", "[]")):
-            ui.label(text=row["reason"], icon="ERROR")
-            for name in row["objects"]:
-                ui.operator("tss.locate_conflict", text=name).name = name
-
-
-CLASSES = (TSS_OT_rule_editor, TSS_OT_cancel_assignment, TSS_OT_assembly, TSS_OT_locate, TSS_MT_assembly)
+CLASSES = (TSS_OT_rule_editor, TSS_OT_cancel_assignment, TSS_OT_assembly, TSS_OT_locate)

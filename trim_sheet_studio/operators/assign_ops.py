@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """Face region assignment, automatic Trim material binding, orientation controls, and fixed bottom map click."""
 
-import time
 import bpy
 from bpy.props import BoolProperty, IntProperty
 
@@ -14,6 +13,8 @@ from ..core.region_assign import (
 from ..viewport.batch_cache import mark_dirty
 from ..viewport.overlay_picker_3d import (
     DOCK_STATE,
+    clear_dock_hover,
+    get_dock_map_rects,
     is_dock_visible_in_region,
     hit_test_dock_map,
 )
@@ -41,7 +42,11 @@ class TSS_OT_assign_region(bpy.types.Operator):
             return {"CANCELLED"}
 
         props = context.scene.tss_settings
-        layout = get_layout(scene=context.scene)
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
         res = assign_region_to_faces(
             obj,
             region_id=self.region_id,
@@ -57,7 +62,7 @@ class TSS_OT_assign_region(bpy.types.Operator):
             self.report({"WARNING"}, res.get("error", "分配失败"))
             return {"CANCELLED"}
 
-        if self.region_id > 0:
+        if self.region_id > 0 and props.active_region_id != int(self.region_id):
             props.active_region_id = int(self.region_id)
         mark_dirty(immediate=True)
         tag_redraw_all(context)
@@ -85,7 +90,10 @@ class TSS_OT_clear_region_tag(bpy.types.Operator):
             return {"CANCELLED"}
 
         props = context.scene.tss_settings
-        layout = get_layout(scene=context.scene)
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError:
+            layout = None
         res = assign_region_to_faces(
             obj,
             region_id=0,
@@ -122,6 +130,7 @@ class TSS_OT_select_by_region(bpy.types.Operator):
         if not res.get("ok"):
             self.report({"WARNING"}, res.get("error", "选中失败"))
             return {"CANCELLED"}
+        tag_redraw_all(context)
         self.report({"INFO"}, f"已选中分区 #{self.region_id} 的 {res['selected_faces']} 个面")
         return {"FINISHED"}
 
@@ -155,7 +164,11 @@ class TSS_OT_transform_orient(bpy.types.Operator):
             return {"CANCELLED"}
 
         props = context.scene.tss_settings
-        layout = get_layout(scene=context.scene)
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
         sheet_layouts = build_sheet_layout_map(scene=context.scene)
         res = transform_face_orientation(
             obj,
@@ -198,11 +211,14 @@ class TSS_OT_dock_map_click(bpy.types.Operator):
         region = context.region
         props = getattr(context.scene, "tss_settings", None)
         show_ruler = bool(getattr(props, "show_dock_ruler", True)) if props else True
-        layout = get_layout(scene=context.scene)
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError:
+            return {"PASS_THROUGH"}
         mx = float(event.mouse_region_x)
         my = float(event.mouse_region_y)
 
-        part, rid = hit_test_dock_map(mx, my, region, layout, show_ruler=show_ruler)
+        part, rid = hit_test_dock_map(mx, my, region, layout, show_ruler=show_ruler, scene=context.scene)
         if part == "NONE":
             return {"PASS_THROUGH"}
 
@@ -219,16 +235,14 @@ class TSS_OT_dock_map_click(bpy.types.Operator):
             return {"FINISHED"}
 
         if part == "MAP" and rid > 0:
-            DOCK_STATE["last_clicked_rid"] = rid
-            DOCK_STATE["last_click_time"] = time.monotonic()
+            # Pass undo=True so clicking a docked map block creates a proper Ctrl+Z undo step!
             if self.select_mode or event.ctrl:
-                bpy.ops.tss.select_by_region(region_id=rid)
+                bpy.ops.tss.select_by_region("EXEC_DEFAULT", True, region_id=rid)
             else:
-                bpy.ops.tss.assign_region(region_id=rid)
+                bpy.ops.tss.assign_region("EXEC_DEFAULT", True, region_id=rid)
             tag_redraw_all(context)
             return {"FINISHED"}
 
-        # Clicked inside card margin/header/ruler -> consume cleanly
         return {"FINISHED"}
 
 
@@ -239,37 +253,56 @@ class TSS_OT_dock_map_hover(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
+        # Strictly pure read-only poll (never mutate state or call tag_redraw inside poll!)
         area = getattr(context, "area", None)
         region = getattr(context, "region", None)
         if area is None or area.type != "VIEW_3D":
             return False
         if region is None or region.type != "UI":
-            # Mouse left N-panel back to 3D viewport -> clear any leftover highlight once
-            if DOCK_STATE.get("hover_rid", 0) != 0 or DOCK_STATE.get("hover_part", "NONE") != "NONE":
-                DOCK_STATE["hover_rid"] = 0
-                DOCK_STATE["hover_part"] = "NONE"
-                for r in area.regions:
-                    if r.type == "UI":
-                        r.tag_redraw()
-            return False
+            return DOCK_STATE.get("hover_rid", 0) != 0 or DOCK_STATE.get("hover_part", "NONE") != "NONE"
         return is_dock_visible_in_region(region, getattr(context, "scene", None))
 
     def invoke(self, context, event):
         region = context.region
+        area = context.area
+        if region is None or region.type != "UI":
+            if clear_dock_hover():
+                for r in area.regions:
+                    if r.type == "UI":
+                        r.tag_redraw()
+            return {"PASS_THROUGH"}
+
         props = getattr(context.scene, "tss_settings", None)
         show_ruler = bool(getattr(props, "show_dock_ruler", True)) if props else True
-        layout = get_layout(scene=context.scene)
-        part, rid = hit_test_dock_map(
-            float(event.mouse_region_x),
-            float(event.mouse_region_y),
-            region,
-            layout,
-            show_ruler=show_ruler,
-        )
-        new_hover = rid if part == "MAP" else 0
-        if new_hover != DOCK_STATE.get("hover_rid", 0) or part != DOCK_STATE.get("hover_part", "NONE"):
-            DOCK_STATE["hover_rid"] = new_hover
-            DOCK_STATE["hover_part"] = part
+        mx = float(event.mouse_region_x)
+        my = float(event.mouse_region_y)
+
+        # Fast bounds check before fetching/sorting layout
+        rects = get_dock_map_rects(region, show_ruler=show_ruler)
+        px0, py0, px1, py1 = rects["panel"]
+        if not (px0 <= mx <= px1 and py0 <= my <= py1):
+            if clear_dock_hover():
+                region.tag_redraw()
+            return {"PASS_THROUGH"}
+
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError:
+            return {"PASS_THROUGH"}
+
+        part, rid = hit_test_dock_map(mx, my, region, layout, show_ruler=show_ruler, scene=context.scene)
+        new_rid = rid if part == "MAP" else 0
+        new_part = part
+        ptr = region.as_pointer()
+
+        if (
+            DOCK_STATE.get("hover_region_ptr", 0) != ptr
+            or DOCK_STATE.get("hover_rid", 0) != new_rid
+            or DOCK_STATE.get("hover_part", "NONE") != new_part
+        ):
+            DOCK_STATE["hover_region_ptr"] = ptr
+            DOCK_STATE["hover_rid"] = new_rid
+            DOCK_STATE["hover_part"] = new_part
             region.tag_redraw()
         return {"PASS_THROUGH"}
 

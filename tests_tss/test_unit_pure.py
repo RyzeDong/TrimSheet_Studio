@@ -1,0 +1,314 @@
+# -*- coding: utf-8 -*-
+"""
+Pure-Python unit & contract test suite for Trim Sheet Studio (zero Blender dependency).
+
+Run directly with:
+    python3 -m unittest tests_tss/test_unit_pure.py -v
+"""
+
+import ast
+import importlib.util
+import json
+import math
+from pathlib import Path
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+PKG_ROOT = ROOT / "trim_sheet_studio"
+
+
+def _load_module_direct(mod_name, file_path):
+    """Load a pure-Python submodule without triggering trim_sheet_studio/__init__.py or bpy."""
+    spec = importlib.util.spec_from_file_location(mod_name, str(file_path))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# Bootstrap pure packages cleanly in sys.modules without importing bpy
+def _bootstrap_pure_packages():
+    import types
+
+    for pkg_name, pkg_path in (
+        ("trim_sheet_studio", PKG_ROOT),
+        ("trim_sheet_studio.schema", PKG_ROOT / "schema"),
+        ("trim_sheet_studio.core", PKG_ROOT / "core"),
+    ):
+        if pkg_name not in sys.modules:
+            pkg = types.ModuleType(pkg_name)
+            pkg.__path__ = [str(pkg_path)]
+            sys.modules[pkg_name] = pkg
+
+
+_bootstrap_pure_packages()
+rules_mod = _load_module_direct("trim_sheet_studio.schema.rules", PKG_ROOT / "schema" / "rules.py")
+schema_mod = _load_module_direct("trim_sheet_studio.schema.layout_schema", PKG_ROOT / "schema" / "layout_schema.py")
+attrs_mod = _load_module_direct("trim_sheet_studio.schema.mesh_attrs", PKG_ROOT / "schema" / "mesh_attrs.py")
+presets_mod = _load_module_direct("trim_sheet_studio.schema.presets", PKG_ROOT / "schema" / "presets.py")
+gap_mod = _load_module_direct("trim_sheet_studio.core.gap_solver", PKG_ROOT / "core" / "gap_solver.py")
+period_mod = _load_module_direct("trim_sheet_studio.core.period_math", PKG_ROOT / "core" / "period_math.py")
+
+
+class TestSchemaRules(unittest.TestCase):
+    def test_legacy_aliases_and_defaults(self):
+        for alias, expected_role, exp_fixed, exp_stretch in (
+            ("SKIRT", "TILE_U", True, False),
+            ("PANEL", "TILE_U", True, False),
+            ("FIXED_U", "TILE_U", True, False),
+            ("WALL", "TILE_UV", False, True),
+            ("JAMB", "TILE_V", False, False),
+            ("LOCKED", "FIT_LOCKED", False, False),
+        ):
+            r = rules_mod.normalize_rules({"role": alias})
+            self.assertEqual(r["role"], expected_role)
+            self.assertEqual(r["fixed_height"], exp_fixed)
+            self.assertEqual(r["stretch"], exp_stretch)
+
+    def test_invalid_rules_rejected(self):
+        with self.assertRaises(ValueError):
+            rules_mod.normalize_rules({"unknown_field": 1})
+        with self.assertRaises(ValueError):
+            rules_mod.normalize_rules({"role": "TILE_U", "stretch": True})
+        with self.assertRaises(ValueError):
+            rules_mod.normalize_rules({"role": "TILE_V", "fixed_height": True})
+        with self.assertRaises(ValueError):
+            rules_mod.normalize_rules({"role": "TILE_U", "fixed_height": False, "height_m": 0.5})
+        for bad_h in (-0.1, float("nan"), float("inf"), True, "0.5"):
+            with self.assertRaises(ValueError):
+                rules_mod.normalize_rules({"role": "TILE_U", "fixed_height": True, "height_m": bad_h})
+
+    def test_wall_alias_reports_locked_stretch_in_blocked(self):
+        reg = {
+            "tile_mode": "TILE_UV",
+            "rules": rules_mod.normalize_rules({"role": "TILE_UV", "stretch": False}),
+            "locks": ["stretch"],
+            "physical_size_m": [1.0, 1.0],
+        }
+        blocked = rules_mod.merge(reg, {"role": "WALL"})
+        self.assertEqual(blocked, ["stretch"])
+        self.assertFalse(reg["rules"]["stretch"])
+
+    def test_manual_lock_and_unlock(self):
+        reg = {"tile_mode": "TILE_U", "rules": {}, "locks": [], "physical_size_m": [1.0, 0.5]}
+        rules_mod.merge(reg, {"role": "TILE_U", "fixed_height": True, "height_m": 0.3}, manual=True)
+        self.assertIn("fixed_height", reg["locks"])
+        self.assertIn("height_m", reg["locks"])
+        self.assertAlmostEqual(rules_mod.height(reg), 0.3)
+        blocked = rules_mod.merge(reg, {"height_m": 0.4})
+        self.assertEqual(blocked, ["height_m"])
+        self.assertAlmostEqual(reg["rules"]["height_m"], 0.3)
+        with self.assertRaises(ValueError):
+            rules_mod.merge(reg, {}, manual=False, unlock=["height_m"])
+        rules_mod.merge(reg, {"height_m": 0.0}, manual=True, unlock=["height_m"])
+        self.assertNotIn("height_m", reg["locks"])
+        self.assertAlmostEqual(rules_mod.height(reg), 0.5)
+
+
+class TestLayoutSchemaAndPresets(unittest.TestCase):
+    def test_zero_width_clamp_at_uv_one(self):
+        reg = schema_mod.normalize_region({"id": 1, "rect_uv": [1.0, 1.0, 1.0, 1.0]}, [2048, 2048], 512.0)
+        u0, v0, u1, v1 = reg["rect_uv"]
+        self.assertGreater(u1 - u0, 0.05)
+        self.assertGreater(v1 - v0, 0.05)
+        self.assertLessEqual(u1, 1.0)
+        self.assertLessEqual(v1, 1.0)
+        self.assertGreater(reg["physical_size_m"][0], 0.0)
+        self.assertGreater(reg["physical_size_m"][1], 0.0)
+
+    def test_explicit_json_nulls_handled(self):
+        raw = {
+            "schema_version": None,
+            "resolution": None,
+            "texel_density_px_per_m": None,
+            "default_padding_px": None,
+            "grid_snap_px": None,
+            "next_region_id": None,
+            "regions": [
+                {
+                    "id": None,
+                    "rect_uv": None,
+                    "tile_mode": None,
+                    "padding_px": None,
+                    "rules": None,
+                    "locks": None,
+                    "ai_meta": None,
+                }
+            ],
+        }
+        lay = schema_mod.normalize_layout(raw)
+        self.assertEqual(lay["schema_version"], schema_mod.SCHEMA_VERSION)
+        self.assertEqual(lay["resolution"], [2048, 2048])
+        self.assertEqual(len(lay["regions"]), 1)
+        self.assertEqual(lay["regions"][0]["id"], 1)
+
+    def test_get_region_by_id_guards_none_and_index(self):
+        lay = presets_mod.get_preset_layout("ULTIMATE_TRIM")
+        self.assertIsNone(schema_mod.get_region_by_id(lay, None))
+        self.assertIsNone(schema_mod.get_region_by_id(lay, 0))
+        idx = schema_mod.index_regions_by_id(lay)
+        self.assertEqual(len(idx), 10)
+        self.assertEqual(idx[9]["tile_mode"], "TILE_UV")
+        self.assertEqual(idx[8]["tile_mode"], "FIT_LOCKED")
+
+    def test_layout_to_json_fast_path_and_future_version_rejection(self):
+        lay = presets_mod.get_preset_layout("SIMPLE_ARCH")
+        j1 = schema_mod.layout_to_json(lay)
+        j2 = schema_mod.layout_to_json(lay, normalized=True)
+        self.assertEqual(j1, j2)
+        with self.assertRaises(ValueError):
+            schema_mod.layout_from_json('{"schema_version": "99.0", "regions": []}')
+
+    def test_presets_reject_unknown_key(self):
+        for key in presets_mod.VALID_PRESETS:
+            lay = presets_mod.get_preset_layout(key)
+            self.assertGreaterEqual(len(lay["regions"]), 4)
+        with self.assertRaises(ValueError):
+            presets_mod.get_preset_layout("NON_EXISTENT_PRESET")
+
+    def test_orient_codec_roundtrip(self):
+        for rot in range(4):
+            for fu in (False, True):
+                for fv in (False, True):
+                    mask = attrs_mod.encode_orient(rot, fu, fv)
+                    self.assertEqual(attrs_mod.decode_orient(mask), (rot, fu, fv))
+
+
+class TestGapSolverAndPeriodMath(unittest.TestCase):
+    def test_gap_solver_ultimate_trim(self):
+        lay = presets_mod.get_preset_layout("ULTIMATE_TRIM")
+        gap = gap_mod.find_empty_gap_rect(lay, 0.5, 0.70)
+        self.assertEqual(gap, (0.0, 0.65625, 1.0, 0.75))
+        self.assertIsNone(gap_mod.find_empty_gap_rect(lay, 0.5, 0.1))
+        largest = gap_mod.find_largest_empty_gap(lay)
+        self.assertEqual(largest, (0.0, 0.65625, 1.0, 0.75))
+        self.assertEqual(gap_mod.find_largest_empty_gap({"regions": []}), (0.0, 0.0, 1.0, 1.0))
+
+    def test_snap_value_with_guides(self):
+        v, g = gap_mod.snap_value_with_guides(0.746, [0.0, 0.75, 1.0], 0.01, 2048, 32, False)
+        self.assertEqual((v, g), (0.75, 0.75))
+        v2, g2 = gap_mod.snap_value_with_guides(0.30, [0.0, 1.0], 0.01, 2048, 32, False)
+        self.assertIsNone(g2)
+        self.assertAlmostEqual((v2 * 2048) % 32, 0.0, places=3)
+        v3, g3 = gap_mod.snap_value_with_guides(0.746, [0.0, 0.75, 1.0], 0.01, 2048, 32, True)
+        self.assertEqual((v3, g3), (0.746, None))
+
+    def test_cycle_all_modes_and_anchors(self):
+        self.assertEqual(period_mod.cycle(2.3, 1.0, "FIT_NEAREST", "START"), (0.0, 2))
+        self.assertEqual(period_mod.cycle(2.3, 1.0, "FIT_CEIL", "START"), (0.0, 3))
+        self.assertEqual(period_mod.cycle(2.3, 1.0, "FIT_FLOOR", "START"), (0.0, 2))
+        self.assertEqual(period_mod.cycle(0.3, 1.0, "FIT_FLOOR", "START"), (0.0, 1))
+        self.assertEqual(period_mod.breakpoints(period_mod.cycle(5.0, 4.0, "STRICT_CROP", "CENTER")), [0.1, 0.9])
+        p0, p1, _ = period_mod.phase(period_mod.cycle(1.0, 4.0, "STRICT_CROP", "END"), 0.0, 1.0)
+        self.assertAlmostEqual(p0, 0.75, places=6)
+        self.assertAlmostEqual(p1, 1.0, places=6)
+        with self.assertRaises(ValueError):
+            period_mod.cycle(2.0, 1.0, "NONE", "START")
+        with self.assertRaises(ValueError):
+            period_mod.cycle(100000.0, 0.01, "STRICT_CROP", "START")
+
+    def test_tile_v_and_keep_aspect_period(self):
+        reg_v = {
+            "tile_mode": "TILE_V",
+            "physical_size_m": [0.5, 1.0],
+            "full_span_u": False,
+            "full_span_v": False,
+        }
+        self.assertIsNone(period_mod.get_face_cut_period(reg_v, "U", True, "KEEP_ASPECT", 1.0, 2.0))
+        self.assertAlmostEqual(period_mod.get_face_cut_period(reg_v, "V", True, "KEEP_ASPECT", 1.0, 2.0), 2.0)
+        self.assertAlmostEqual(period_mod.get_face_cut_period(reg_v, "V", True, "STRICT_TD", 1.0, 2.0), 1.0)
+
+    def test_calibration_paint_region_clamped(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed in host python")
+        cal_mod = _load_module_direct("trim_sheet_studio.core.calibration", PKG_ROOT / "core" / "calibration.py")
+        for role, fixed in (("TILE_U", True), ("TILE_UV", False), ("FIT_LOCKED", False)):
+            buf = np.zeros((128, 256, 4), dtype=np.float32)
+            reg = {"color": [1.0, 1.0, 1.0, 1.0], "rules": {"role": role, "fixed_height": fixed}}
+            cal_mod.paint_region(buf, reg, 256.0)
+            self.assertGreaterEqual(float(buf.min()), 0.0)
+            self.assertLessEqual(float(buf.max()), 1.0)
+            self.assertTrue(bool(np.all(buf[:, :, 3] == 1.0)))
+
+
+class TestContractsAndArchitecture(unittest.TestCase):
+    def test_mcp_tools_json_bidirectional_contract_with_api_py(self):
+        api_path = PKG_ROOT / "ai_bridge" / "api.py"
+        mcp_path = PKG_ROOT / "ai_bridge" / "mcp_tools.json"
+
+        tree = ast.parse(api_path.read_text(encoding="utf-8"), filename=str(api_path))
+        api_funcs = {}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
+                args = node.args
+                all_args = [a.arg for a in args.args]
+                n_defaults = len(args.defaults)
+                n_required = len(all_args) - n_defaults
+                required = set(all_args[:n_required])
+                defaults = {}
+                for arg_name, def_node in zip(all_args[n_required:], args.defaults):
+                    defaults[arg_name] = ast.literal_eval(def_node)
+                api_funcs[node.name] = (set(all_args), required, defaults)
+
+        mcp = json.loads(mcp_path.read_text(encoding="utf-8"))
+        self.assertEqual(mcp["schema_version"], schema_mod.SCHEMA_VERSION)
+        schema_tools = {t["name"]: t for t in mcp["tools"]}
+
+        # 1. Exact bidirectional tool set match
+        self.assertEqual(set(schema_tools.keys()), set(api_funcs.keys()))
+
+        # 2. Exact parameter, required, additionalProperties, and default match for every tool
+        for name, tool in schema_tools.items():
+            inp = tool["input_schema"]
+            self.assertIs(inp.get("additionalProperties"), False, f"{name} missing additionalProperties: false")
+            schema_props = inp.get("properties", {})
+            schema_req = set(inp.get("required", []))
+            py_params, py_req, py_defaults = api_funcs[name]
+
+            self.assertEqual(set(schema_props.keys()), py_params, f"{name} parameter mismatch")
+            self.assertEqual(schema_req, py_req, f"{name} required parameter mismatch")
+            for pname, pspec in schema_props.items():
+                if "default" in pspec:
+                    self.assertIn(pname, py_defaults, f"{name}.{pname} has JSON default but no Python default")
+                    self.assertEqual(pspec["default"], py_defaults[pname], f"{name}.{pname} default mismatch")
+
+    def test_pure_modules_have_zero_blender_imports(self):
+        pure_files = [
+            PKG_ROOT / "schema" / "rules.py",
+            PKG_ROOT / "schema" / "layout_schema.py",
+            PKG_ROOT / "schema" / "mesh_attrs.py",
+            PKG_ROOT / "schema" / "presets.py",
+            PKG_ROOT / "core" / "gap_solver.py",
+            PKG_ROOT / "core" / "period_math.py",
+            PKG_ROOT / "core" / "calibration.py",
+        ]
+        forbidden = {"bpy", "bmesh", "gpu", "blf", "mathutils"}
+        for path in pure_files:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertNotIn(alias.name.split(".")[0], forbidden, f"{path.name} imports {alias.name}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    self.assertNotIn(node.module.split(".")[0], forbidden, f"{path.name} imports {node.module}")
+
+    def test_core_policy_is_headless_no_ui_viewport_imports(self):
+        policy_path = PKG_ROOT / "core" / "policy.py"
+        tree = ast.parse(policy_path.read_text(encoding="utf-8"), filename=str(policy_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotIn("properties", node.module)
+                self.assertNotIn("viewport", node.module)
+                self.assertNotIn("ui", node.module)
+
+    def test_build_script_import_has_no_side_effects(self):
+        build_mod = _load_module_direct("build_trim_zip_test_import", ROOT / "build_trim_zip.py")
+        self.assertTrue(callable(build_mod.build_zip))
+        self.assertTrue(callable(build_mod.main))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

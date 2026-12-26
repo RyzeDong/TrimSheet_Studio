@@ -2,12 +2,12 @@
 """Health check operators: select stretched/out-of-bounds faces & one-click repair."""
 
 import bpy
-import bmesh
 
 from ..core.layout_service import get_layout, build_sheet_layout_map
 from ..core.health_checker import check_object_trim_health
+from ..core.region_assign import select_faces_by_indices
 from ..core.slice_engine import apply_trim_sync_to_object
-from ..viewport.batch_cache import mark_dirty
+from ..viewport.batch_cache import mark_dirty, get_cached_health_report
 from ..utils.uv_compat import tag_redraw_all
 
 
@@ -24,10 +24,17 @@ class TSS_OT_select_issues(bpy.types.Operator):
             return {"CANCELLED"}
 
         if obj.mode != "EDIT":
+            if not obj.visible_get() or obj.data.library:
+                self.report({"WARNING"}, "目标模型不可见或为只读链接对象，无法进入编辑模式")
+                return {"CANCELLED"}
             bpy.ops.object.mode_set(mode="EDIT")
 
         props = context.scene.tss_settings
-        layout = get_layout(scene=context.scene)
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
         sheet_layouts = build_sheet_layout_map(scene=context.scene)
         report = check_object_trim_health(
             obj,
@@ -40,14 +47,14 @@ class TSS_OT_select_issues(bpy.types.Operator):
         if not report["ok"]:
             self.report({"WARNING"}, report["error"])
             return {"CANCELLED"}
-        issues = set(report.get("issue_face_indices", []))
+        issues = report.get("issue_face_indices", [])
 
-        bm = bmesh.from_edit_mesh(obj.data)
-        for f_idx, f in enumerate(bm.faces):
-            f.select = (f_idx in issues)
-        bm.select_flush_mode()
-        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
-        mark_dirty()
+        sel_res = select_faces_by_indices(obj, issues)
+        if not sel_res.get("ok"):
+            self.report({"WARNING"}, sel_res.get("error", "选中异常面失败"))
+            return {"CANCELLED"}
+
+        mark_dirty(immediate=True)
         tag_redraw_all(context)
 
         if not issues:
@@ -70,7 +77,11 @@ class TSS_OT_fix_issues(bpy.types.Operator):
             return {"CANCELLED"}
 
         props = context.scene.tss_settings
-        layout = get_layout(scene=context.scene)
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
         sheet_layouts = build_sheet_layout_map(scene=context.scene)
         report = check_object_trim_health(
             obj,
@@ -100,16 +111,22 @@ class TSS_OT_fix_issues(bpy.types.Operator):
             keep_uv_in_01=props.keep_uv_in_01,
             sheet_layouts=sheet_layouts,
         )
-        mark_dirty()
+        mark_dirty(immediate=True)
         tag_redraw_all(context)
         if not res.get("ok"):
             self.report({"WARNING"}, res.get("error", "修复失败"))
             return {"CANCELLED"}
-        after = check_object_trim_health(
-            obj, layout, float(props.drift_tolerance) / 100.0, props.target_uv_layer,
-            props.keep_uv_in_01, sheet_layouts)
+        # Reuse the freshly rebuilt health report from mark_dirty(immediate=True) when available
+        after = get_cached_health_report(obj) or check_object_trim_health(
+            obj,
+            layout,
+            float(props.drift_tolerance) / 100.0,
+            props.target_uv_layer,
+            props.keep_uv_in_01,
+            sheet_layouts,
+        )
         if not after.get("healthy"):
-            self.report({"WARNING"}, f"复检仍有 {len(after['issue_face_indices'])} 个异常面，请检查尺寸和密度")
+            self.report({"WARNING"}, f"复检仍有 {len(after.get('issue_face_indices', []))} 个异常面，请检查尺寸和密度")
             return {"FINISHED"}
         self.report({"INFO"}, f"已自动修复 {res['mapped_faces']} 个面（重切 {res['new_cut_edges']} 条线）")
         return {"FINISHED"}

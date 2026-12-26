@@ -1,37 +1,44 @@
 """Vertical courses and explicitly linked trim runs. Distances in metres."""
 
-import json
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import ExitStack
 
 import bpy
-from ..schema.mesh_attrs import ensure_bmesh_layers
-from ..schema.layout_schema import get_region_by_id
+import numpy as np
+
+from ..schema.mesh_attrs import (
+    ATTR_FACE_SHEET_ID,
+    ATTR_FACE_REGION_ID,
+    ATTR_FACE_ORIENT,
+    ATTR_FACE_ZONE,
+    ATTR_FACE_WEIGHT,
+    ATTR_EDGE_LOCK,
+    ensure_bmesh_layers,
+)
+from ..schema.layout_schema import index_regions_by_id
 from ..schema.rules import height
 from .ring_topology import get_quad_frame
-from .transaction import draft, commit_group, metric_matrix
-from .slice_engine import stage_sync, dissolve_autocut_edges_in_bm, check_quads, recover_fit_zones
+from .transaction import (
+    LINK_KEY,
+    MEMBER_ID_KEY,
+    identity,
+    links,
+    all_links,
+    store_links,
+    has_active_links,
+    draft,
+    commit_group,
+    metric_matrix,
+)
+from .quad_slicer import stage_sync, dissolve_autocut_edges_in_bm, check_quads, recover_fit_zones
 from .layout_service import build_sheet_layout_map
 
-LINK_KEY = "tss_assembly_links"
 EPS = 0.0001
 
 
-def links():
-    return json.loads(bpy.context.scene.get(LINK_KEY, "[]"))
-
-
-def store_links(rows):
-    bpy.context.scene[LINK_KEY] = json.dumps(rows)
-
-
-def identity(obj):
-    return obj.get("tss_member_id", "")
-
-
 def zone_faces(bm, zone):
-    layer = bm.faces.layers.int.get("tss_zone")
+    layer = bm.faces.layers.int.get(ATTR_FACE_ZONE)
     if not zone or not layer:
         return []
     return [f for f in bm.faces if f[layer] == zone]
@@ -39,8 +46,27 @@ def zone_faces(bm, zone):
 
 def member(obj, zone):
     if not identity(obj):
-        obj["tss_member_id"] = uuid.uuid4().hex
+        obj[MEMBER_ID_KEY] = uuid.uuid4().hex
     return [identity(obj), zone]
+
+
+def _cleanup_orphaned_member_ids(objects):
+    """Remove `tss_member_id` from objects no longer referenced by any active link."""
+    active_ids = {uid for row in all_links() for uid, _ in row.get("members", ())}
+    for obj in objects:
+        if obj is not None and identity(obj) and identity(obj) not in active_ids:
+            try:
+                del obj[MEMBER_ID_KEY]
+            except KeyError:
+                pass
+
+
+def objects_for_links(link_rows):
+    """Return all mesh objects currently referenced by the given link records."""
+    ids = {uid for row in link_rows for uid, _ in row.get("members", ())}
+    if not ids:
+        return []
+    return [o for o in bpy.data.objects if identity(o) in ids]
 
 
 def link_regions(kind, entries, reverse=False):
@@ -50,26 +76,37 @@ def link_regions(kind, entries, reverse=False):
     if reverse:
         entries = list(reversed(entries))
     rows = links()
-    endpoints, bounds, trims = [], [], set()
+    bounds, trims = [], set()
+    # Validate all entries BEFORE mutating obj["tss_member_id"]
+    provisional_keys = []
     for obj, zone in entries:
         with draft(obj) as bm:
             faces = zone_faces(bm, zone)
             if not faces:
                 raise ValueError(f"{obj.name} 缺少有效设计区")
             layers = ensure_bmesh_layers(bm)
-            z = [(metric_matrix(obj) @ v.co).z for f in faces for v in f.verts]
-            trims.update((f[layers["tss_sheet_id"]], f[layers["tss_region_id"]]) for f in faces)
+            m = metric_matrix(obj)
+            z = [(m @ v.co).z for f in faces for v in f.verts]
+            trims.update((f[layers[ATTR_FACE_SHEET_ID]], f[layers[ATTR_FACE_REGION_ID]]) for f in faces)
             bounds.append((min(z), max(z)))
-            endpoints.append(member(obj, zone))
-    if len(set(map(tuple, endpoints))) != len(endpoints):
+            provisional_keys.append((obj.as_pointer(), zone))
+    if len(set(provisional_keys)) != len(provisional_keys):
         raise ValueError("关联成员重复")
-    if kind == "RUN" and len(trims) != 1:
-        raise ValueError("连续铺设需要同一图组的同一区块")
-    if any(r["kind"] == kind and any(k in r["members"] for k in endpoints) for r in rows):
-        raise ValueError("区域已有同类关联，请先解除")
+    if kind == "RUN":
+        if len(trims) != 1 or next(iter(trims))[1] <= 0:
+            raise ValueError("连续铺设需要同一图组的同一已分配区块")
     gaps = [b[0] - a[1] for a, b in zip(bounds, bounds[1:])]
     if kind == "HEIGHT" and any(b[0] <= a[0] or b[1] <= a[1] for a, b in zip(bounds, bounds[1:])):
         raise ValueError("请按从下到上的顺序指定几何关联")
+
+    existing_endpoints = [
+        [identity(obj), zone] for obj, zone in entries if identity(obj)
+    ]
+    if any(r["kind"] == kind and any(k in r["members"] for k in existing_endpoints) for r in rows):
+        raise ValueError("区域已有同类关联，请先解除")
+
+    # All validations passed — now safely assign stable member IDs and store link
+    endpoints = [member(obj, zone) for obj, zone in entries]
     record = dict(kind=kind, members=endpoints, gaps=gaps)
     rows.append(record)
     store_links(rows)
@@ -77,11 +114,80 @@ def link_regions(kind, entries, reverse=False):
 
 
 def unlink_regions(kind, entries):
-    ids = [[identity(o), zone] for o, zone in entries]
+    ids = [[identity(o), zone] for o, zone in entries if identity(o)]
     rows = links()
     removed = [r for r in rows if r["kind"] == kind and any(x in r["members"] for x in ids)]
+    if not removed:
+        return []
+    affected_objs = objects_for_links(removed)
     store_links([r for r in rows if r not in removed])
+    _cleanup_orphaned_member_ids(affected_objs)
     return removed
+
+
+def selected_entries(objects, kind, *, is_edit_mode=False):
+    """Collect sorted (sort_key, obj, zone, sheet_id, region_id) from selected mesh objects/faces."""
+    entries = []
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        with draft(obj) as bm:
+            layers = ensure_bmesh_layers(bm)
+            m = metric_matrix(obj)
+            zones = {}
+            for f in bm.faces:
+                if (is_edit_mode or obj.mode == "EDIT") and not f.select:
+                    continue
+                rid = f[layers[ATTR_FACE_REGION_ID]]
+                if not rid:
+                    continue
+                zone = f[layers[ATTR_FACE_ZONE]]
+                if not zone:
+                    raise ValueError("旧区域请重新分配后再建立关联")
+                sid = f[layers[ATTR_FACE_SHEET_ID]]
+                p = m @ f.calc_center_median()
+                key = (p.z, p.x, p.y) if kind == "HEIGHT" else (p.x, p.y, p.z)
+                zones[zone] = (key, obj, zone, sid, rid)
+            entries.extend(zones.values())
+    if not entries:
+        raise ValueError("请选择已分配的面或物体")
+    return sorted(entries, key=lambda x: x[0])
+
+
+def apply_edge_lock_or_ratio(obj, action):
+    """Lock/unlock selected edges or record current height ratio for selected design zones in Edit Mode."""
+    if not obj or obj.type != "MESH" or obj.mode != "EDIT":
+        raise ValueError("请进入编辑模式选边或面")
+    with draft(obj) as bm:
+        layers = ensure_bmesh_layers(bm)
+        m = metric_matrix(obj)
+        count = 0
+        if action == "RATIO":
+            zone_layer = layers[ATTR_FACE_ZONE]
+            weight_layer = layers[ATTR_FACE_WEIGHT]
+            zones = {f[zone_layer] for f in bm.faces if f.select and f[zone_layer]}
+            by_zone = defaultdict(list)
+            for f in bm.faces:
+                z = f[zone_layer]
+                if z and z in zones:
+                    by_zone[z].append(f)
+            for grp in by_zone.values():
+                points = [(m @ v.co).z for f in grp for v in f.verts]
+                span_z = max(points) - min(points)
+                for f in grp:
+                    f[weight_layer] = span_z
+                count += 1
+        else:
+            lock_layer = layers[ATTR_EDGE_LOCK]
+            val = int(action == "LOCK")
+            for e in bm.edges:
+                if e.select:
+                    e[lock_layer] = val
+                    count += 1
+        if not count:
+            raise ValueError("没有有效选择")
+        commit_group([(obj, bm, ())])
+        return count
 
 
 def _members(group, row):
@@ -98,8 +204,9 @@ def _members(group, row):
     return result
 
 
-def _vertical(obj, f):
-    m = metric_matrix(obj)
+def _vertical(obj, f, m=None):
+    if m is None:
+        m = metric_matrix(obj)
     fr = get_quad_frame(f, m)
     if not fr:
         return None
@@ -115,31 +222,44 @@ def solve_heights(group, selected, sheets, relations):
     """Walk columns between protected boundaries. Share one displacement per vertex."""
     bounds, regions, bottoms, following, prior = {}, {}, {}, {}, {}
     locked = set()
+    region_maps = {sid: index_regions_by_id(lay) for sid, lay in sheets.items()}
+    matrices = {obj: metric_matrix(obj) for obj in group}
+
     for obj, bm in group.items():
         layers = ensure_bmesh_layers(bm)
+        m = matrices[obj]
+        lock_layer = layers[ATTR_EDGE_LOCK]
+        sheet_layer = layers[ATTR_FACE_SHEET_ID]
+        region_layer = layers[ATTR_FACE_REGION_ID]
         for e in bm.edges:
-            if e[layers["tss_lock"]]:
+            if e[lock_layer]:
                 locked.update(e.verts)
         for f in bm.faces:
             key = obj, f
-            sid, rid = f[layers["tss_sheet_id"]], f[layers["tss_region_id"]]
-            reg = get_region_by_id(sheets.get(sid), rid)
-            if not reg or not reg.get("rules") or (reg["rules"]["role"] in ("FIT_LOCKED", "TILE_V", "TILE_U") and not height(reg)):
+            sid, rid = f[sheet_layer], f[region_layer]
+            reg = region_maps.get(sid, {}).get(rid)
+            if not reg or not reg.get("rules") or (
+                reg["rules"]["role"] in ("FIT_LOCKED", "TILE_V", "TILE_U") and not height(reg)
+            ):
                 locked.update(f.verts)
                 continue
-            fr = _vertical(obj, f)
+            fr = _vertical(obj, f, m)
             if not fr:
                 if f in selected[obj] and height(reg):
                     raise ValueError(f"{obj.name} 需要直立且上下水平的墙面")
                 locked.update(f.verts)
                 continue
+            if fr[0] in bottoms:
+                raise ValueError(f"{obj.name} 存在非流形共享水平边，无法自动调整高度")
             bounds[key], regions[key] = fr, reg
             bottoms[fr[0]] = key
+
     for key, (_, top, _, _) in bounds.items():
         if top in bottoms:
             nxt = bottoms[top]
             following[key] = (nxt, 0.0)
             prior[nxt] = key
+
     for row in relations:
         if row["kind"] != "HEIGHT":
             continue
@@ -155,15 +275,22 @@ def solve_heights(group, selected, sheets, relations):
             locked.update(top.verts)
         if key not in prior:
             locked.update(bottom.verts)
-    # A horizontal edge must remain level, including at a window return.
-    changed = True
-    while changed:
-        changed = False
-        for bottom, top, _, _ in bounds.values():
-            for edge in (bottom, top):
-                if any(v in locked for v in edge.verts) and not all(v in locked for v in edge.verts):
-                    locked.update(edge.verts)
-                    changed = True
+
+    # A horizontal edge must remain level, including at a window return — O(K) BFS propagation.
+    horiz_adj = defaultdict(set)
+    for bottom, top, _, _ in bounds.values():
+        for edge in (bottom, top):
+            v0, v1 = edge.verts
+            horiz_adj[v0].add(v1)
+            horiz_adj[v1].add(v0)
+    queue = deque(v for v in locked if v in horiz_adj)
+    while queue:
+        v = queue.popleft()
+        for nb in horiz_adj[v]:
+            if nb not in locked:
+                locked.add(nb)
+                queue.append(nb)
+
     positions = {}
     visited = set()
     for start in bounds:
@@ -176,7 +303,7 @@ def solve_heights(group, selected, sheets, relations):
                 raise ValueError("几何关联形成循环")
             visited.add(cur)
             part.append(cur)
-            nxt, gap = following.get(cur, (None, 0.0))
+            nxt, _gap = following.get(cur, (None, 0.0))
             if (
                 nxt is None
                 or any(v in locked for v in bounds[cur][1].verts)
@@ -188,15 +315,23 @@ def solve_heights(group, selected, sheets, relations):
             cur = nxt
     if len(visited) != len(bounds):
         raise ValueError("关联不是单向的墙体层次")
+
+    inv_matrices = {}
     for v, (obj, z) in positions.items():
-        m = metric_matrix(obj)
+        m = matrices[obj]
         p = m @ v.co
         if abs(z - p.z) < 1e-6:
             continue
         if v in locked:
             raise ValueError(f"{obj.name} 的边界受保护")
+        m_inv = inv_matrices.get(obj)
+        if m_inv is None:
+            if abs(m.determinant()) < 1e-12:
+                raise ValueError(f"{obj.name} 存在零缩放变换，无法写回顶点")
+            m_inv = m.inverted()
+            inv_matrices[obj] = m_inv
         p.z = z
-        v.co = m.inverted() @ p
+        v.co = m_inv @ p
 
 
 def _solve_part(part, bounds, regions, following, group, positions, selected):
@@ -210,7 +345,7 @@ def _solve_part(part, bounds, regions, following, group, positions, selected):
         current = bounds[k][3] - bounds[k][2]
         selected[obj].add(f)
         if reg["rules"]["stretch"]:
-            layer = group[obj].faces.layers.float["tss_design_height"]
+            layer = group[obj].faces.layers.float[ATTR_FACE_WEIGHT]
             if f[layer] <= 0:
                 f[layer] = current
             weights[k] = f[layer]
@@ -233,6 +368,7 @@ def _solve_part(part, bounds, regions, following, group, positions, selected):
 
 def run_offsets(group, rows, selected):
     offsets = defaultdict(dict)
+    matrices = {obj: metric_matrix(obj) for obj in group}
     for row in rows:
         if row["kind"] != "RUN":
             continue
@@ -240,13 +376,16 @@ def run_offsets(group, rows, selected):
         region = None
         for obj, f in _members(group, row):
             layers = ensure_bmesh_layers(group[obj])
-            key = (f[layers["tss_sheet_id"]], f[layers["tss_region_id"]])
+            key = (f[layers[ATTR_FACE_SHEET_ID]], f[layers[ATTR_FACE_REGION_ID]])
             if not key[1] or (region and key != region):
                 raise ValueError("连续铺设的成员已更换区块，请解除或重建关联")
             region = key
-            offsets[obj][f[layers["tss_zone"]]] = cursor
+            offsets[obj][f[layers[ATTR_FACE_ZONE]]] = cursor
             selected[obj].add(f)
-            cursor += get_quad_frame(f, metric_matrix(obj), f[layers["tss_orient"]])["len_u"]
+            fr = get_quad_frame(f, matrices[obj], f[layers[ATTR_FACE_ORIENT]])
+            if fr is None:
+                raise ValueError(f"{obj.name} 连续铺设需要有效的四边面")
+            cursor += fr["len_u"]
     return offsets
 
 
@@ -254,8 +393,9 @@ def _components(objects, rows):
     """Group linked objects by mesh or explicit relation, also catching duplicate member IDs."""
     by_id, by_mesh, by_link = defaultdict(set), defaultdict(set), defaultdict(set)
     for obj in objects:
-        if identity(obj):
-            by_id[identity(obj)].add(obj)
+        uid = identity(obj)
+        if uid:
+            by_id[uid].add(obj)
         by_mesh[obj.data].add(obj)
     for i, row in enumerate(rows):
         for uid, _ in row["members"]:
@@ -278,6 +418,36 @@ def _components(objects, rows):
         yield component, [rows[i] for i in sorted(indices)]
 
 
+def _component_may_match_object_mode(component, sid, changed):
+    """Fast Object-Mode numpy pre-filter to skip constructing BMesh copies for unaffected objects."""
+    changed_arr = np.fromiter(changed, dtype=np.int32)
+    for obj in component:
+        if obj.mode == "EDIT":
+            return True
+        mesh = obj.data
+        n_polys = len(mesh.polygons)
+        if n_polys == 0:
+            continue
+        r_attr = mesh.attributes.get(ATTR_FACE_REGION_ID)
+        if r_attr is None:
+            continue
+        r_vals = np.empty(n_polys, dtype=np.int32)
+        r_attr.data.foreach_get("value", r_vals)
+        hit = np.isin(r_vals, changed_arr)
+        if not np.any(hit):
+            continue
+        s_attr = mesh.attributes.get(ATTR_FACE_SHEET_ID)
+        if s_attr is None:
+            if sid == 0:
+                return True
+            continue
+        s_vals = np.empty(n_polys, dtype=np.int32)
+        s_attr.data.foreach_get("value", s_vals)
+        if np.any(s_vals[hit] == sid):
+            return True
+    return False
+
+
 def sync_groups(sid, layout, changed, preview=False, restrict=None, *, local=None, settings=None):
     """Preflight and publish independent groups separately."""
     settings = settings or {}
@@ -286,8 +456,7 @@ def sync_groups(sid, layout, changed, preview=False, restrict=None, *, local=Non
         raise ValueError("图组标识重复，请先修正复制的图组")
     sheets[sid] = layout
     props = bpy.context.scene.tss_settings
-    report = {"updated": [], "skipped": [], "preview": preview, "cuts": {}}
-    report["plans"] = {}
+    report = {"updated": [], "skipped": [], "preview": preview, "cuts": {}, "plans": {}}
     if not changed:
         return report
     objects = [
@@ -295,15 +464,18 @@ def sync_groups(sid, layout, changed, preview=False, restrict=None, *, local=Non
         for o in bpy.data.objects
         if o.type == "MESH"
         and o.users_scene
-        and (o.data.attributes.get("tss_sheet_id") or o.mode == "EDIT" or identity(o))
+        and (
+            o.data.attributes.get(ATTR_FACE_SHEET_ID)
+            or o.data.attributes.get(ATTR_FACE_REGION_ID)
+            or o.mode == "EDIT"
+            or identity(o)
+        )
     ]
-    all_links = []
-    for scene in bpy.data.scenes:
-        for row in json.loads(scene.get(LINK_KEY, "[]")):
-            if row not in all_links:
-                all_links.append(row)
-    for component, rows in _components(objects, all_links):
+    rows_all = all_links()
+    for component, rows in _components(objects, rows_all):
         if restrict is not None and not component.intersection(restrict):
+            continue
+        if local is None and not _component_may_match_object_mode(component, sid, changed):
             continue
         names = sorted(o.name for o in component)
         try:
@@ -316,7 +488,8 @@ def sync_groups(sid, layout, changed, preview=False, restrict=None, *, local=Non
                     selected[obj] = {
                         f
                         for f in bm.faces
-                        if f[layers["tss_sheet_id"]] == sid and f[layers["tss_region_id"]] in changed
+                        if f[layers[ATTR_FACE_SHEET_ID]] == sid
+                        and f[layers[ATTR_FACE_REGION_ID]] in changed
                     }
                     if local:
                         origin, indices = local
@@ -340,24 +513,26 @@ def sync_groups(sid, layout, changed, preview=False, restrict=None, *, local=Non
                     bm = group[obj]
                     before = {f: set(f.verts) for f in bm.faces if len(f.verts) != 4}
                     layers = ensure_bmesh_layers(bm)
+                    m_obj = metric_matrix(obj)
                     for r in rows:
                         for uid, zone in r["members"]:
                             if uid == identity(obj):
                                 selected[obj].update(zone_faces(bm, zone))
                     # Include the connected vertical neighbors before calculating heights.
                     queue = list(selected[obj])
+                    region_layer = layers[ATTR_FACE_REGION_ID]
                     while queue:
                         f = queue.pop()
-                        fr = _vertical(obj, f)
+                        fr = _vertical(obj, f, m_obj)
                         if fr:
                             for e in fr[:2]:
                                 for adj in e.link_faces:
-                                    if adj not in selected[obj] and adj[layers["tss_region_id"]]:
+                                    if adj not in selected[obj] and adj[region_layer]:
                                         selected[obj].add(adj)
                                         queue.append(adj)
-                    recover_fit_zones(obj,bm,layers,selected[obj],sheets)
+                    recover_fit_zones(obj, bm, layers, selected[obj], sheets)
                     _, scope = dissolve_autocut_edges_in_bm(bm, layers, selected[obj])
-                    selected[obj] = {f for f in scope if f[layers["tss_region_id"]]}
+                    selected[obj] = {f for f in scope if f[region_layer]}
                     check_quads(bm, before)
                 # A UV-only link never requests that the neighbor follow a size edit.
                 solve_heights(group, selected, sheets, rows)
@@ -392,6 +567,6 @@ def sync_groups(sid, layout, changed, preview=False, restrict=None, *, local=Non
                 report["plans"].update(plans)
                 report["cuts"].update(counts)
                 report["updated"].extend(names)
-        except Exception as exc:
+        except (ValueError, RuntimeError) as exc:
             report["skipped"].append({"objects": names, "reason": str(exc)})
     return report

@@ -1,115 +1,137 @@
 # -*- coding: utf-8 -*-
 """
-Crash-proof, zero-draw-BMesh cache for 3D GPU Overlays & health diagnostics.
+Thread-safe, debounced 3D GPU Batch Cache for Trim Sheet Studio.
 
-Key stability invariants:
-1. `_draw_3d_overlay()` NEVER accesses `bmesh.from_edit_mesh()` and NEVER creates new GPUBatches.
-   It ONLY draws pre-built cached GPUBatches -> zero segfaults during UV/Mesh Transform modals!
-2. Cache rebuilds happen strictly on the main thread via a debounced `bpy.app.timers` callback
-   (`DEBOUNCE_SEC = 0.12s`), using read-only `enumerate(bm.faces)` with ZERO `index_update()`
-   or `ensure_lookup_table()` mutations on live EditBMesh!
+ARCHITECTURE GUARANTEE:
+- The 3D POST_VIEW draw callback NEVER accesses BMesh, NEVER compiles batches synchronously on rebuild
+  starvation, and keys caches by `(scene_ptr, obj_ptr, data_ptr, mode)` so cross-file loads never
+  display stale geometry or health banners.
+- Handles non-uniform scale normals via inverse-transpose normal matrix and concave polygons via
+  `mathutils.geometry.tessellate_polygon`.
 """
 
+import logging
 import time
 import bpy
-import bmesh
-from mathutils import Vector
+from mathutils import Vector, geometry as geom_utils
 
 from ..schema.mesh_attrs import ATTR_FACE_SHEET_ID, ATTR_FACE_REGION_ID
-from ..schema.layout_schema import get_region_by_id
+from ..schema.layout_schema import index_regions_by_id
 from ..core.layout_service import get_layout, build_sheet_layout_map, resolve_layout_for_face
 from ..core.slice_engine import preview_trim_cuts_for_object
 from ..core.health_checker import check_object_trim_health
-from ..utils.uv_compat import get_builtin_gpu_shader, tag_redraw_all
+from ..core.transaction import bmesh_view, normal_matrix
+from ..utils.uv_compat import get_builtin_gpu_shader, get_line_shader, tag_redraw_all
 
+_LOG = logging.getLogger(__name__)
 DEBOUNCE_SEC = 0.12
 
 _CACHE = {
     "dirty": True,
     "dirty_since": 0.0,
     "timer_scheduled": False,
+    "gpu_dirty": False,
+    "cache_key": None,
     "obj_name": "",
     "mode": "",
-    # Raw geometry data (also used by headless unit tests)
-    "region_tris": {},      # region_id -> {"color": (r,g,b,a), "coords": [Vector, ...]}
-    "cut_dashes": [],       # list[Vector]
-    "non_quad_lines": [],   # list[Vector]
-    "issue_tris": [],       # list[Vector]
-    "issue_lines": [],      # list[Vector]
-    # Pre-compiled GPU batches (drawn directly in POST_VIEW with 0 allocation)
-    "batches_region": [],   # list[(r, g, b, GPUBatch)]
-    "batch_issue_tris": None,
-    "batch_issue_lines": None,
+    "region_tris": {},
+    "cut_dashes": [],
+    "non_quad_lines": [],
+    "issue_tris": [],
+    "issue_lines": [],
+    "health_report": None,
+    "health_obj_ptr": 0,
+    "batches_region": [],
     "batch_cut_dashes": None,
     "batch_non_quad": None,
-    "health_report": None,
+    "batch_issue_tris": None,
+    "batch_issue_lines": None,
 }
 
 
 def get_draw_cache():
-    """Read-only accessor for POST_VIEW draw handler (NEVER touches BMesh or allocates GPU buffers)."""
+    """Called from POST_VIEW GPU draw handler: 100% pure dict read, ZERO BMesh access."""
     return _CACHE
 
 
-def get_cached_health_report():
-    """Return latest health report dict (or None if never built)."""
-    return _CACHE.get("health_report")
+def get_cached_health_report(obj=None):
+    """Read-only health report for UI panels, verified against `obj` when provided."""
+    if obj is not None and _CACHE["health_obj_ptr"] != obj.as_pointer():
+        return None
+    return _CACHE["health_report"]
 
 
 def _clear_gpu_batches():
     _CACHE["batches_region"] = []
-    _CACHE["batch_issue_tris"] = None
-    _CACHE["batch_issue_lines"] = None
     _CACHE["batch_cut_dashes"] = None
     _CACHE["batch_non_quad"] = None
+    _CACHE["batch_issue_tris"] = None
+    _CACHE["batch_issue_lines"] = None
+    _CACHE["gpu_dirty"] = False
 
 
-def _compile_gpu_batches():
-    """Pre-compile GPUBatches on the main thread when a GPU context is active (skip in background mode)."""
-    _clear_gpu_batches()
-    if bpy.app.background:
+def _clear_geometry_data():
+    _CACHE["region_tris"] = {}
+    _CACHE["cut_dashes"] = []
+    _CACHE["non_quad_lines"] = []
+    _CACHE["issue_tris"] = []
+    _CACHE["issue_lines"] = []
+
+
+def ensure_gpu_batches_compiled():
+    """Compile GPU batches lazily inside an active GPU draw context (safe no-op in background mode)."""
+    if not _CACHE["gpu_dirty"] or bpy.app.background:
         return
     try:
         from gpu_extras.batch import batch_for_shader
-        shader = get_builtin_gpu_shader("UNIFORM_COLOR")
+
+        fill_shader = get_builtin_gpu_shader("UNIFORM_COLOR")
+        line_shader, _is_poly = get_line_shader(prefer_polyline=True)
+
+        batches_region = []
+        for entry in _CACHE["region_tris"].values():
+            coords = entry["coords"]
+            if coords:
+                col = entry["color"]
+                batches_region.append(
+                    (col[0], col[1], col[2], batch_for_shader(fill_shader, "TRIS", {"pos": coords}))
+                )
+        _CACHE["batches_region"] = batches_region
+
+        _CACHE["batch_cut_dashes"] = (
+            batch_for_shader(line_shader, "LINES", {"pos": _CACHE["cut_dashes"]})
+            if _CACHE["cut_dashes"]
+            else None
+        )
+        _CACHE["batch_non_quad"] = (
+            batch_for_shader(line_shader, "LINES", {"pos": _CACHE["non_quad_lines"]})
+            if _CACHE["non_quad_lines"]
+            else None
+        )
+        _CACHE["batch_issue_tris"] = (
+            batch_for_shader(fill_shader, "TRIS", {"pos": _CACHE["issue_tris"]})
+            if _CACHE["issue_tris"]
+            else None
+        )
+        _CACHE["batch_issue_lines"] = (
+            batch_for_shader(line_shader, "LINES", {"pos": _CACHE["issue_lines"]})
+            if _CACHE["issue_lines"]
+            else None
+        )
+        _CACHE["gpu_dirty"] = False
     except Exception:
-        return
-
-    batches_region = []
-    for _rid, item in _CACHE["region_tris"].items():
-        coords = item["coords"]
-        if coords:
-            r, g, b = item["color"][:3]
-            batches_region.append((r, g, b, batch_for_shader(shader, "TRIS", {"pos": coords})))
-    _CACHE["batches_region"] = batches_region
-
-    if _CACHE["issue_tris"]:
-        _CACHE["batch_issue_tris"] = batch_for_shader(shader, "TRIS", {"pos": _CACHE["issue_tris"]})
-    if _CACHE["issue_lines"]:
-        _CACHE["batch_issue_lines"] = batch_for_shader(shader, "LINES", {"pos": _CACHE["issue_lines"]})
-    if _CACHE["cut_dashes"]:
-        _CACHE["batch_cut_dashes"] = batch_for_shader(shader, "LINES", {"pos": _CACHE["cut_dashes"]})
-    if _CACHE["non_quad_lines"]:
-        _CACHE["batch_non_quad"] = batch_for_shader(shader, "LINES", {"pos": _CACHE["non_quad_lines"]})
+        _clear_gpu_batches()
+        _CACHE["gpu_dirty"] = True
 
 
-def _subdivide_to_dashes(p0, p1, dash_len=0.045, gap_len=0.025):
+def _subdivide_to_dashes(p0, p1, dash_len=0.06, gap_len=0.04):
+    """Split a 3D line segment into crisp dashed sub-segments."""
     vec = p1 - p0
     total = vec.length
-    if total < 1e-5:
+    if total < 1e-6:
         return []
     direction = vec / total
     step = dash_len + gap_len
-    if total < step * 2.0:
-        dash_len = total * 0.14
-        gap_len = total * 0.08
-        step = dash_len + gap_len
-    elif total > step * 40.0:
-        scale = total / (step * 28.0)
-        dash_len *= scale
-        gap_len *= scale
-        step = dash_len + gap_len
-
     out = []
     pos = 0.0
     while pos < total:
@@ -120,46 +142,55 @@ def _subdivide_to_dashes(p0, p1, dash_len=0.045, gap_len=0.025):
     return out
 
 
+def _triangulate_face_pts(off_pts):
+    """Triangulate 3D polygon points safely (supports concave N-gons via tessellate_polygon)."""
+    n = len(off_pts)
+    if n < 3:
+        return []
+    if n == 3:
+        return [off_pts[0], off_pts[1], off_pts[2]]
+    if n == 4:
+        return [off_pts[0], off_pts[1], off_pts[2], off_pts[0], off_pts[2], off_pts[3]]
+    tris = geom_utils.tessellate_polygon([off_pts])
+    out = []
+    for i0, i1, i2 in tris:
+        out.append(off_pts[i0])
+        out.append(off_pts[i1])
+        out.append(off_pts[i2])
+    return out
+
+
 def rebuild_cache_safe(context=None):
     """
-    Safely rebuild overlay geometry & pre-compiled GPUBatches on the main thread.
-    Strictly read-only on EditBMesh (NO index_update, NO ensure_lookup_table).
+    Rebuild all overlay geometry & health diagnostics safely from main-thread timer or operator.
+    NEVER mutates live mesh or EditBMesh.
     """
     ctx = context or bpy.context
-    obj = getattr(ctx, "active_object", None)
     scene = getattr(ctx, "scene", None)
     props = getattr(scene, "tss_settings", None) if scene else None
+    obj = getattr(ctx, "active_object", None)
 
     _CACHE["dirty"] = False
 
-    if obj is None or obj.type != "MESH" or props is None:
-        _CACHE["region_tris"] = {}
-        _CACHE["cut_dashes"] = []
-        _CACHE["non_quad_lines"] = []
-        _CACHE["issue_tris"] = []
-        _CACHE["issue_lines"] = []
+    if props is None or obj is None or obj.type != "MESH" or not obj.visible_get():
+        _clear_geometry_data()
         _CACHE["health_report"] = None
+        _CACHE["health_obj_ptr"] = 0
+        _CACHE["cache_key"] = None
         _CACHE["obj_name"] = ""
         _CACHE["mode"] = ""
         _clear_gpu_batches()
         return _CACHE
 
     if not (props.show_id_overlay or props.show_cut_preview or props.show_health_overlay):
-        _CACHE["region_tris"] = {}
-        _CACHE["cut_dashes"] = []
-        _CACHE["non_quad_lines"] = []
-        _CACHE["issue_tris"] = []
-        _CACHE["issue_lines"] = []
+        _clear_geometry_data()
+        _CACHE["health_report"] = None
+        _CACHE["health_obj_ptr"] = 0
+        _CACHE["cache_key"] = (scene.as_pointer(), obj.as_pointer(), obj.data.as_pointer(), obj.mode)
+        _CACHE["obj_name"] = obj.name
+        _CACHE["mode"] = obj.mode
         _clear_gpu_batches()
         return _CACHE
-
-    _CACHE["obj_name"] = obj.name
-    _CACHE["mode"] = obj.mode
-
-    layout = get_layout(scene=scene)
-    sheet_layouts = build_sheet_layout_map(scene=scene)
-    mw = obj.matrix_world
-    n_mat = mw.to_3x3()
 
     region_tris = {}
     issue_tris = []
@@ -168,7 +199,13 @@ def rebuild_cache_safe(context=None):
     non_quad_lines = []
 
     try:
-        # 1. Health check (pure read-only enumerate, multi-sheet aware!)
+        layout = get_layout(scene=scene)
+        sheet_layouts = build_sheet_layout_map(scene=scene)
+        mw = obj.matrix_world
+        n_mat = normal_matrix(mw)
+        flip_sign = mw.to_3x3().determinant() < 0.0
+
+        # 1. Health check (pure read-only enumerate, multi-sheet aware)
         health = check_object_trim_health(
             obj,
             layout,
@@ -177,10 +214,9 @@ def rebuild_cache_safe(context=None):
             keep_uv_in_01=props.keep_uv_in_01,
             sheet_layouts=sheet_layouts,
         )
-        _CACHE["health_report"] = health
         issue_set = set(health.get("issue_face_indices", [])) if (health and health.get("ok")) else set()
 
-        # 2. Cut preview segments (pure read-only, multi-sheet aware!)
+        # 2. Cut preview segments (pure read-only, multi-sheet aware)
         if props.show_cut_preview:
             prev = preview_trim_cuts_for_object(
                 obj,
@@ -192,36 +228,30 @@ def rebuild_cache_safe(context=None):
                 sheet_layouts=sheet_layouts,
             )
             if prev.get("ok"):
-                for (a, b) in prev.get("segments", []):
+                for a, b in prev.get("segments", []):
                     cut_dashes.extend(_subdivide_to_dashes(a, b))
-                for (a, b) in prev.get("non_quad_edges", []):
-                    non_quad_lines.append(a)
-                    non_quad_lines.append(b)
 
-        # 3. Colored ID triangles & issue warning geometry (pure read-only enumerate)
-        is_edit = (obj.mode == "EDIT")
-        if is_edit:
-            bm = bmesh.from_edit_mesh(obj.data)
-        else:
-            bm = bmesh.new()
-            bm.from_mesh(obj.data)
-
-        try:
+        # 3. Colored ID triangles & issue warning geometry
+        with bmesh_view(obj) as (bm, _is_edit):
             sheet_layer = bm.faces.layers.int.get(ATTR_FACE_SHEET_ID)
             region_layer = bm.faces.layers.int.get(ATTR_FACE_REGION_ID)
             offset_id = 0.0018
             offset_warn = 0.0030
+            region_maps = {}
+
             if region_layer is not None and (props.show_id_overlay or (props.show_health_overlay and issue_set)):
                 for f_idx, f in enumerate(bm.faces):
                     if f.hide:
                         continue
                     rid = int(f[region_layer])
-                    is_issue = (props.show_health_overlay and f_idx in issue_set)
-                    want_id = (props.show_id_overlay and rid > 0)
+                    is_issue = props.show_health_overlay and f_idx in issue_set
+                    want_id = props.show_id_overlay and rid > 0
                     if not want_id and not is_issue:
                         continue
 
-                    fn_w = (n_mat @ f.normal)
+                    fn_w = n_mat @ f.normal
+                    if flip_sign:
+                        fn_w = -fn_w
                     fn_w = fn_w.normalized() if fn_w.length > 1e-8 else Vector((0.0, 0.0, 1.0))
                     pts = [mw @ v.co for v in f.verts]
                     if len(pts) < 3:
@@ -230,7 +260,11 @@ def rebuild_cache_safe(context=None):
                     if want_id:
                         sid = int(f[sheet_layer]) if sheet_layer is not None else 0
                         f_lay = resolve_layout_for_face(sid, layout, sheet_layouts)
-                        reg = get_region_by_id(f_lay, rid)
+                        rmap = region_maps.get(id(f_lay))
+                        if rmap is None:
+                            rmap = index_regions_by_id(f_lay)
+                            region_maps[id(f_lay)] = rmap
+                        reg = rmap.get(rid)
                         if reg is not None:
                             key = (sid, rid)
                             entry = region_tris.get(key)
@@ -238,35 +272,36 @@ def rebuild_cache_safe(context=None):
                                 entry = {"color": reg["color"], "coords": []}
                                 region_tris[key] = entry
                             off_pts = [p + fn_w * offset_id for p in pts]
-                            p0 = off_pts[0]
-                            for k in range(1, len(off_pts) - 1):
-                                entry["coords"].append(p0)
-                                entry["coords"].append(off_pts[k])
-                                entry["coords"].append(off_pts[k + 1])
+                            entry["coords"].extend(_triangulate_face_pts(off_pts))
 
                     if is_issue:
                         off_pts = [p + fn_w * offset_warn for p in pts]
-                        p0 = off_pts[0]
-                        for k in range(1, len(off_pts) - 1):
-                            issue_tris.append(p0)
-                            issue_tris.append(off_pts[k])
-                            issue_tris.append(off_pts[k + 1])
+                        issue_tris.extend(_triangulate_face_pts(off_pts))
                         for k in range(len(off_pts)):
                             issue_lines.append(off_pts[k])
                             issue_lines.append(off_pts[(k + 1) % len(off_pts)])
-        finally:
-            if not is_edit:
-                bm.free()
-    except Exception:
-        # Never allow overlay cache errors to crash Blender during modal operations
+    except Exception as exc:
+        _LOG.debug("Trim Sheet Studio overlay cache rebuild skipped: %s", exc)
+        _clear_geometry_data()
+        _clear_gpu_batches()
+        _CACHE["health_report"] = {"ok": False, "healthy": False, "error": str(exc)} if isinstance(exc, ValueError) else None
+        _CACHE["health_obj_ptr"] = obj.as_pointer() if isinstance(exc, ValueError) else 0
+        _CACHE["cache_key"] = None
+        _CACHE["obj_name"] = ""
+        _CACHE["mode"] = ""
         return _CACHE
 
+    _CACHE["cache_key"] = (scene.as_pointer(), obj.as_pointer(), obj.data.as_pointer(), obj.mode)
+    _CACHE["obj_name"] = obj.name
+    _CACHE["mode"] = obj.mode
+    _CACHE["health_report"] = health
+    _CACHE["health_obj_ptr"] = obj.as_pointer()
     _CACHE["region_tris"] = region_tris
     _CACHE["cut_dashes"] = cut_dashes
     _CACHE["non_quad_lines"] = non_quad_lines
     _CACHE["issue_tris"] = issue_tris
     _CACHE["issue_lines"] = issue_lines
-    _compile_gpu_batches()
+    _CACHE["gpu_dirty"] = True
     return _CACHE
 
 
@@ -284,15 +319,27 @@ def _debounced_timer_cb():
     return None
 
 
-def mark_dirty(immediate=False):
+def _unregister_timer():
+    _CACHE["timer_scheduled"] = False
+    try:
+        if bpy.app.timers.is_registered(_debounced_timer_cb):
+            bpy.app.timers.unregister(_debounced_timer_cb)
+    except (RuntimeError, ValueError):
+        pass
+
+
+def mark_dirty(immediate=False, reset_debounce=True):
     """
     Mark 3D overlay cache dirty and schedule a safe debounced main-thread rebuild.
-    During rapid UV/Vertex dragging, this debounces cleanly so BMesh is NEVER touched mid-drag!
+    Pass `reset_debounce=False` from draw handlers so continuous orbiting never starves rebuilds.
     """
+    was_dirty = _CACHE["dirty"]
     _CACHE["dirty"] = True
-    _CACHE["dirty_since"] = time.monotonic()
+    if reset_debounce or not was_dirty:
+        _CACHE["dirty_since"] = time.monotonic()
 
     if immediate:
+        _unregister_timer()
         rebuild_cache_safe()
         return
 
@@ -300,20 +347,26 @@ def mark_dirty(immediate=False):
         _CACHE["timer_scheduled"] = True
         try:
             bpy.app.timers.register(_debounced_timer_cb, first_interval=DEBOUNCE_SEC)
-        except Exception:
+        except (RuntimeError, ValueError):
             _CACHE["timer_scheduled"] = False
 
 
-def cancel_pending_timer():
-    """Cancel any pending debounce timer on addon unregister."""
-    _CACHE["timer_scheduled"] = False
+def reset_cache():
+    """Cancel timers and wipe all cached geometry, GPU batches, and health reports (call on load_pre / unregister)."""
+    _unregister_timer()
     _CACHE["dirty"] = False
+    _CACHE["cache_key"] = None
+    _CACHE["obj_name"] = ""
+    _CACHE["mode"] = ""
+    _CACHE["health_report"] = None
+    _CACHE["health_obj_ptr"] = 0
+    _clear_geometry_data()
     _clear_gpu_batches()
-    try:
-        if bpy.app.timers.is_registered(_debounced_timer_cb):
-            bpy.app.timers.unregister(_debounced_timer_cb)
-    except Exception:
-        pass
+
+
+def cancel_pending_timer():
+    """Cancel any pending debounce timer and reset GPU cache on addon unregister."""
+    reset_cache()
 
 
 # Backwards-compatible alias for unit tests

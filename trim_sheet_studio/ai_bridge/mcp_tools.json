@@ -1,13 +1,15 @@
 {
   "schema_version": "1.3",
   "python_module": "trim_sheet_studio.ai_bridge.api",
+  "module_resolution_note": "In Blender 4.2+ extensions, resolve dynamically via bpy.types.TSS_PT_main_3d.__module__.split('.ui.')[0] + '.ai_bridge.api'.",
   "tools": [
     {
       "name": "list_trim_sheets",
-      "description": "List all Trim Sheet texture groups registered in the current Blender scene along with their sheet_id, resolution, texel density, and region count.",
+      "description": "List all Trim Sheet texture groups registered in the current Blender file along with their sheet_id, resolution, texel density, and region count.",
       "input_schema": {
         "type": "object",
-        "properties": {}
+        "properties": {},
+        "additionalProperties": false
       }
     },
     {
@@ -18,20 +20,21 @@
         "properties": {
           "image_name": {
             "type": "string",
-            "description": "Optional Blender Image name. Omit to read active Trim image."
+            "description": "Optional Blender Image name. Omit or pass empty string to read active Trim image."
           }
-        }
+        },
+        "additionalProperties": false
       }
     },
     {
       "name": "set_trim_layout",
-      "description": "Replace a complete layout and synchronize affected models. Check blocked and skipped. Use set_region_rules for a single region.",
+      "description": "Replace a complete layout (or initialize a brand-new image) and synchronize affected models. Check blocked and skipped. Use set_region_rules for a single region.",
       "input_schema": {
         "type": "object",
         "properties": {
           "layout_dict": {
             "type": "object",
-            "description": "Full v1.3 layout. Preserve IDs, UUIDs, and locked fields. ai_meta is descriptive and does not set mapping behaviour."
+            "description": "Full v1.3 layout. Preserve IDs, UUIDs, and locked fields on existing sheets. ai_meta is descriptive and does not set mapping behaviour."
           },
           "image_name": {
             "type": "string"
@@ -39,12 +42,117 @@
         },
         "required": [
           "layout_dict"
-        ]
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "load_trim_preset",
+      "description": "Load a built-in layout preset onto the active or named Trim Sheet image (blocked if existing regions have manual locks).",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "preset_key": {
+            "type": "string",
+            "enum": [
+              "MIXED_TEST_BLOCKS",
+              "ULTIMATE_TRIM",
+              "SIMPLE_ARCH"
+            ],
+            "default": "MIXED_TEST_BLOCKS"
+          },
+          "image_name": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "create_blockout_texture",
+      "description": "Generate a procedural metric calibration blockout texture from the active layout and optionally append its material slot to specified mesh objects.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "image_name": {
+            "type": "string",
+            "default": "TSS_Blockout_Trim"
+          },
+          "assign_object_names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "create_new_trim_sheet_group",
+      "description": "Create a new independent procedural Trim Sheet group with its own image, layout, and material without overwriting existing sheets.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "preset_key": {
+            "type": "string",
+            "enum": [
+              "MIXED_TEST_BLOCKS",
+              "ULTIMATE_TRIM",
+              "SIMPLE_ARCH"
+            ],
+            "default": "ULTIMATE_TRIM"
+          },
+          "resolution": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "texel_density": {
+            "type": "number",
+            "default": 512.0
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "import_trim_sheet_image_group",
+      "description": "Import an external Trim Sheet image from disk as a new group, automatically loading a sidecar .trim.json if present.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "filepath": {
+            "type": "string"
+          },
+          "preset_key": {
+            "type": "string",
+            "enum": [
+              "MIXED_TEST_BLOCKS",
+              "ULTIMATE_TRIM",
+              "SIMPLE_ARCH"
+            ],
+            "default": "ULTIMATE_TRIM"
+          }
+        },
+        "required": [
+          "filepath"
+        ],
+        "additionalProperties": false
       }
     },
     {
       "name": "analyze_mesh_groups",
-      "description": "Cluster a Blender mesh object into compact face groups with normal class (TOP/BOTTOM/VERTICAL), height band (BOTTOM/MIDDLE/TOP), approximate physical width/height, quad ratio, and face_indices.",
+      "description": "Cluster a Blender mesh object into compact face groups with normal class (TOP/BOTTOM/VERTICAL), height band (BOTTOM/MIDDLE/TOP), approximate physical width/height, quad ratio, current_sheet_id, current_region_id, and face_indices.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -58,12 +166,13 @@
         },
         "required": [
           "obj_name"
-        ]
+        ],
+        "additionalProperties": false
       }
     },
     {
       "name": "assign_faces_region",
-      "description": "Assign faces. FIT_LOCKED immediately sizes independent rectangles to physical_size_m. A mismatched fixed strip returns pending=true. Preview before confirming with apply_trim_sync or cancelling with cancel_assignment.",
+      "description": "Assign faces to a Trim region. FIT_LOCKED immediately sizes independent rectangles to physical_size_m. A mismatched fixed strip returns pending=true; preview before confirming with apply_trim_sync or cancelling with cancel_assignment.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -83,24 +192,95 @@
             "type": "integer",
             "description": "Bitmask: bits 0-1 = 90deg rotation (0..3), bit 2 = flip_u, bit 3 = flip_v"
           },
+          "image_name": {
+            "type": "string"
+          },
           "uv_layer": {
             "type": "string",
             "default": ""
           },
-          "image_name": {
-            "type": "string"
+          "auto_assign_material": {
+            "type": "boolean",
+            "default": true
+          },
+          "keep_uv_in_01": {
+            "type": "boolean",
+            "default": true
+          },
+          "strip_scale_mode": {
+            "type": "string",
+            "enum": [
+              "KEEP_ASPECT",
+              "STRICT_TD"
+            ],
+            "default": "KEEP_ASPECT"
           }
         },
         "required": [
           "obj_name",
           "face_indices",
           "region_id"
-        ]
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "rotate_or_flip_faces",
+      "description": "Rotate (in 90 deg steps) or flip stored UV orientation memory on specified faces and refresh their UVs (multi-sheet aware).",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "obj_name": {
+            "type": "string"
+          },
+          "face_indices": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "delta_rot": {
+            "type": "integer",
+            "default": 0
+          },
+          "flip_u": {
+            "type": "boolean",
+            "default": false
+          },
+          "flip_v": {
+            "type": "boolean",
+            "default": false
+          },
+          "image_name": {
+            "type": "string"
+          },
+          "uv_layer": {
+            "type": "string",
+            "default": ""
+          },
+          "keep_uv_in_01": {
+            "type": "boolean",
+            "default": true
+          },
+          "strip_scale_mode": {
+            "type": "string",
+            "enum": [
+              "KEEP_ASPECT",
+              "STRICT_TD"
+            ],
+            "default": "KEEP_ASPECT"
+          }
+        },
+        "required": [
+          "obj_name",
+          "face_indices"
+        ],
+        "additionalProperties": false
       }
     },
     {
       "name": "preview_trim_cuts",
-      "description": "Read planned quad-ring cuts, resized panel dimensions and warnings. Omit face_indices to inspect a pending structural assignment.",
+      "description": "Read planned quad-ring cuts (normalized cuts_t fractions), resized panel dimensions, and pending structural info without mutating the mesh. Omit face_indices to inspect a pending structural assignment. Non-quad boundaries return ok=false with an error.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -134,16 +314,29 @@
           },
           "image_name": {
             "type": "string"
+          },
+          "keep_uv_in_01": {
+            "type": "boolean",
+            "default": true
+          },
+          "strip_scale_mode": {
+            "type": "string",
+            "enum": [
+              "KEEP_ASPECT",
+              "STRICT_TD"
+            ],
+            "default": "KEEP_ASPECT"
           }
         },
         "required": [
           "obj_name"
-        ]
+        ],
+        "additionalProperties": false
       }
     },
     {
       "name": "apply_trim_sync",
-      "description": "Dissolve previous auto-cuts, execute 0-Ngon connected quad-ring slicing, and fold/align UVs cleanly into assigned Trim regions.",
+      "description": "Dissolve previous auto-cuts, execute 0-Ngon connected quad-ring slicing, and fold/align UVs cleanly into assigned Trim regions. Omit face_indices (or pass confirm_pending=true) to confirm a pending structural assignment.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -183,22 +376,61 @@
             ],
             "default": "START"
           },
+          "image_name": {
+            "type": "string"
+          },
           "uv_layer": {
             "type": "string",
             "default": ""
           },
-          "image_name": {
-            "type": "string"
+          "keep_uv_in_01": {
+            "type": "boolean",
+            "default": true
+          },
+          "strip_scale_mode": {
+            "type": "string",
+            "enum": [
+              "KEEP_ASPECT",
+              "STRICT_TD"
+            ],
+            "default": "KEEP_ASPECT"
+          },
+          "confirm_pending": {
+            "type": "boolean",
+            "default": false
           }
         },
         "required": [
           "obj_name"
-        ]
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "clear_autocuts",
+      "description": "Safely dissolve plugin-generated auto-cut edges (tss_autocut == 1) without removing manual geometry or structural edges.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "obj_name": {
+            "type": "string"
+          },
+          "face_indices": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
+        },
+        "required": [
+          "obj_name"
+        ],
+        "additionalProperties": false
       }
     },
     {
       "name": "check_trim_health",
-      "description": "Check ok, healthy, issue_face_indices, density_errors, incomplete_fit and aspect_stretch. A single motif at low density may require resizing. Inspect preview_trim_cuts before repair.",
+      "description": "Check ok, healthy, issue_face_indices, out_of_bounds, degenerate_uv, stretch_drift, density_errors, incomplete_fit, and aspect_stretch. Pass keep_uv_in_01=false when validating unwrapped full-span strips. Inspect preview_trim_cuts before repair.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -207,19 +439,24 @@
           },
           "tolerance": {
             "type": "number",
-            "default": 0.05
+            "default": 0.1
+          },
+          "image_name": {
+            "type": "string"
           },
           "uv_layer": {
             "type": "string",
             "default": ""
           },
-          "image_name": {
-            "type": "string"
+          "keep_uv_in_01": {
+            "type": "boolean",
+            "default": true
           }
         },
         "required": [
           "obj_name"
-        ]
+        ],
+        "additionalProperties": false
       }
     },
     {
@@ -315,7 +552,7 @@
     },
     {
       "name": "cancel_assignment",
-      "description": "Discard the pending structural assignment for one object.",
+      "description": "Discard the pending structural assignment for one object and refresh overlays.",
       "input_schema": {
         "type": "object",
         "properties": {

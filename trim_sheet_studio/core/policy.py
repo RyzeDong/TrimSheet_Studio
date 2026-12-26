@@ -1,12 +1,33 @@
-"""Shared UI and headless policy writes."""
+"""Shared UI and headless policy writes (100% headless via post-publish hooks)."""
 
 from copy import deepcopy
 import json
 import bpy
-from ..schema.layout_schema import get_region_by_id, normalize_layout
+
+from ..schema.layout_schema import IMAGE_PROP_KEY, get_region_by_id, normalize_layout
 from ..schema.rules import merge
+from ..utils.uv_compat import get_scene_conflicts
 from .assembly import sync_groups
 from .layout_service import get_active_trim_image, get_image_sheet_id, get_layout, save_layout
+
+_POST_PUBLISH_HOOKS = []
+
+
+def register_post_publish_hook(fn):
+    """Register a callback `fn(scene, img, changed, result)` invoked after non-preview publish."""
+    if fn not in _POST_PUBLISH_HOOKS:
+        _POST_PUBLISH_HOOKS.append(fn)
+
+
+def unregister_post_publish_hook(fn):
+    """Unregister a previously registered post-publish callback."""
+    if fn in _POST_PUBLISH_HOOKS:
+        _POST_PUBLISH_HOOKS.remove(fn)
+
+
+def clear_post_publish_hooks():
+    """Remove all registered post-publish hooks."""
+    _POST_PUBLISH_HOOKS.clear()
 
 
 def apply_rules(img, rid, changes, *, manual=False, unlock=(), preview=False):
@@ -17,8 +38,10 @@ def apply_rules(img, rid, changes, *, manual=False, unlock=(), preview=False):
     region = get_region_by_id(layout, rid)
     if not region:
         raise ValueError("区块已删除")
+    scene = getattr(bpy.context, "scene", None)
+    settings = getattr(scene, "tss_settings", None) if scene else None
     blocked = merge(
-        region, changes, manual=manual, unlock=unlock, settings=bpy.context.scene.tss_settings
+        region, changes, manual=manual, unlock=unlock, settings=settings
     )
     report = publish(img, layout, {rid}, preview)
     return dict(ok=True, region=region, blocked=blocked, **report)
@@ -29,20 +52,14 @@ def publish(img, layout, changed, preview=False, restrict=None):
     result = sync_groups(sid, layout, changed, preview, restrict)
     if not preview:
         save_layout(layout, image=img)
-        scene = bpy.context.scene
-        if scene.tss_settings.active_image == img and scene.tss_settings.active_region_id in changed:
-            from ..properties import sync_edit_props_from_active
-
-            sync_edit_props_from_active(scene)
-        existing = json.loads(scene.get("tss_conflicts", "[]"))
-        touched = set(result["updated"]) | {n for row in result["skipped"] for n in row["objects"]}
-        saved = [row for row in existing if not touched.intersection(row["objects"])]
-        scene["tss_conflicts"] = json.dumps(saved + result["skipped"], ensure_ascii=False)
-        from ..viewport.batch_cache import mark_dirty
-        from ..utils.uv_compat import tag_redraw_all
-
-        mark_dirty()
-        tag_redraw_all()
+        scene = getattr(bpy.context, "scene", None)
+        if scene is not None:
+            existing = get_scene_conflicts(scene)
+            touched = set(result["updated"]) | {n for row in result["skipped"] for n in row["objects"]}
+            saved = [row for row in existing if not touched.intersection(row["objects"])]
+            scene["tss_conflicts"] = json.dumps(saved + result["skipped"], ensure_ascii=False)
+        for hook in list(_POST_PUBLISH_HOOKS):
+            hook(scene, img, changed, result)
     return result
 
 
@@ -52,19 +69,41 @@ def replace_layout(img, data):
         raise ValueError("没有可写图组")
     if not isinstance(data, dict) or not isinstance(data.get("regions"), list):
         raise ValueError("需要完整图组布局")
-    old = get_layout(img)
     if any(not isinstance(r, dict) for r in data["regions"]):
         raise ValueError("区块列表格式错误")
-    new = normalize_layout({**data, "resolution": list(img.size)})
-    new["next_region_id"] = max(new["next_region_id"], old["next_region_id"])
-    blocked, changed = {}, set()
+
+    has_existing = bool(img.get(IMAGE_PROP_KEY))
+    old = get_layout(img) if has_existing else {"regions": [], "next_region_id": 1}
     previous = {r["id"]: r for r in old["regions"]}
-    ids = set()
+
+    scene = getattr(bpy.context, "scene", None)
+    settings = getattr(scene, "tss_settings", None) if scene else None
+
+    # Defer validating partial rule patches on existing regions until merged against locked rules
+    staged_regions = []
+    for raw in data["regions"]:
+        raw_id = raw.get("id")
+        if raw_id is not None and int(raw_id) in previous and "rules" in raw:
+            copy_r = dict(raw)
+            copy_r["rules"] = {}
+            staged_regions.append(copy_r)
+        else:
+            staged_regions.append(raw)
+
+    staged = dict(data)
+    staged["regions"] = staged_regions
+    if img.size[0] > 0 and img.size[1] > 0:
+        staged["resolution"] = [int(img.size[0]), int(img.size[1])]
+    new = normalize_layout(staged)
+    new["next_region_id"] = max(new["next_region_id"], old["next_region_id"])
+
+    blocked, changed = {}, set()
+    uuids = set()
     for raw, r in zip(data["regions"], new["regions"]):
         rid = r["id"]
-        if r["uuid"] in ids or int(raw.get("id", rid)) != rid:
+        if r["uuid"] in uuids or int(raw.get("id", rid)) != rid:
             raise ValueError("区块标识重复")
-        ids.add(r["uuid"])
+        uuids.add(r["uuid"])
         before = previous.pop(rid, None)
         if not before:
             if rid < old["next_region_id"]:
@@ -76,7 +115,14 @@ def replace_layout(img, data):
         r["uuid"] = before["uuid"]
         r["rules"] = deepcopy(before["rules"])
         r["locks"] = list(before["locks"])
-        denied = merge(r, raw.get("rules", {}))
+        raw_rules = raw.get("rules")
+        if raw_rules:
+            rule_patch = raw_rules
+        elif before["rules"] and "tile_mode" in raw and raw["tile_mode"] != before["tile_mode"]:
+            rule_patch = {"role": raw["tile_mode"]}
+        else:
+            rule_patch = {}
+        denied = merge(r, rule_patch, settings=settings)
         if denied:
             blocked[str(rid)] = denied
         if any(

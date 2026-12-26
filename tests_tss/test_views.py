@@ -3,11 +3,13 @@
 from pathlib import Path
 from mathutils import Vector
 import json
+import os
 import sys
 import bpy
 import numpy as np
 
 root = Path(__file__).resolve().parents[1]
+samples = Path(os.environ.get("TSS_SAMPLES_DIR", str(root / "samples")))
 sys.path.insert(0, str(root))
 import trim_sheet_studio
 
@@ -16,9 +18,13 @@ from trim_sheet_studio.ai_bridge import api
 
 if not bpy.app.background or bpy.data.filepath:
     raise RuntimeError("Use a clean Blender background process")
-out = root / "samples" / "views"
-out.mkdir(exist_ok=True)
-bpy.ops.wm.open_mainfile(filepath=str(root / "samples" / "Kit_08.blend"), load_ui=False)
+out = (
+    Path(os.environ["TSS_TEST_OUTPUT"]) / "views"
+    if os.environ.get("TSS_TEST_OUTPUT")
+    else samples / "views"
+)
+out.mkdir(parents=True, exist_ok=True)
+bpy.ops.wm.open_mainfile(filepath=str(samples / "Kit_08.blend"), load_ui=False)
 scene = bpy.context.scene
 cam = scene.camera
 cam.data.type = "PERSP"
