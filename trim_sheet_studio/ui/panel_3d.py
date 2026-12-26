@@ -94,9 +94,12 @@ class TSS_PT_main_3d(bpy.types.Panel):
             box_bad.label(text="请切换到其他图组，或新建/导入新图组", icon="INFO")
             return
 
-        # --- Row 3: Primary Action Hub (Hero CTA Button: '更新模型与UV') ---
+        # --- Row 3: Primary Action Hub (Left options slot + Right Hero CTA Button) ---
         box_act = ui.box()
-        hero = box_act.row()
+        hero_split = box_act.split(factor=0.38, align=False)
+        col_opts = hero_split.column(align=True)
+        col_opts.prop(props, "auto_resize_fit_locked", text="适配尺寸")
+        hero = hero_split.row()
         hero.scale_y = 1.9
         hero.operator("tss.apply_trim_sync", text="更新模型与UV", icon="CHECKMARK")
 

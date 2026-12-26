@@ -520,6 +520,7 @@ def stage_sync(
     offsets=None,
     dissolve=True,
     prefer_bindings=False,
+    auto_resize_fit_locked=False,
 ):
     previous = {f: set(f.verts) for f in bm.faces if len(f.verts) != 4}
     if not targets or any(f in previous for f in targets):
@@ -557,17 +558,18 @@ def stage_sync(
         dissolved_old_cuts=removed,
         resized=[],
     )
-    for f in scope:
-        ref = resolve_layout_for_face(f[sheet_layer], layout, sheets)
-        rmap = region_maps.get(id(ref))
-        if rmap is None:
-            rmap = index_regions_by_id(ref)
-            region_maps[id(ref)] = rmap
-        reg = rmap.get(f[region_layer])
-        if reg and reg["tile_mode"] == "FIT_LOCKED":
-            change = size_single_panel(obj, f, reg, mw, layers)
-            if change:
-                report["resized"].append(change)
+    if auto_resize_fit_locked:
+        for f in scope:
+            ref = resolve_layout_for_face(f[sheet_layer], layout, sheets)
+            rmap = region_maps.get(id(ref))
+            if rmap is None:
+                rmap = index_regions_by_id(ref)
+                region_maps[id(ref)] = rmap
+            reg = rmap.get(f[region_layer])
+            if reg and reg["tile_mode"] == "FIT_LOCKED":
+                change = size_single_panel(obj, f, reg, mw, layers)
+                if change:
+                    report["resized"].append(change)
 
     def tile_for(f):
         return _tile(

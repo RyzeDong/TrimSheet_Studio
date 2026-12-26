@@ -556,6 +556,10 @@ def sync_groups(sid, layout, changed, preview=False, restrict=None, *, local=Non
                             remainder_mode=settings.get("remainder_mode", props.remainder_mode),
                             repeat_mode=settings.get("repeat_mode", props.repeat_mode),
                             anchor_mode=settings.get("anchor_mode", props.anchor_mode),
+                            auto_resize_fit_locked=settings.get(
+                                "auto_resize_fit_locked",
+                                getattr(props, "auto_resize_fit_locked", False),
+                            ),
                         )
                         changes.append((obj, bm, ()))
                         counts[obj.name] = r["new_cut_edges"]

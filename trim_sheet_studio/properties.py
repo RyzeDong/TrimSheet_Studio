@@ -436,6 +436,13 @@ class TSS_Settings(bpy.types.PropertyGroup):
         default=True,
     )
 
+    auto_resize_fit_locked: BoolProperty(
+        name="适配尺寸",
+        description="自动根据贴图规定尺寸调整模型大小",
+        default=False,
+        update=_on_overlay_update,
+    )
+
     strip_scale_mode: EnumProperty(
         name="通栏比例模式",
         description="当模型高度和条带高度不一致时，横向周期按等比防变形还是严格像素密度计算",

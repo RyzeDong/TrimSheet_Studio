@@ -5,13 +5,15 @@ Use this skill whenever an AI agent (via Blender MCP or Python bridge) needs to 
 ## Mapping rules (schema v1.3)
 
 Read `get_region_rules` and the intended geometry before assigning. `FIT_LOCKED`
-shows one motif and immediately resizes independent rectangular faces about their
-centres to `physical_size_m`. For a fixed footprint use `TILE_U`, `TILE_V` or
-`TILE_UV` according to the repeat axes. Set `fixed_height=true` on `TILE_U`
-for a height-constrained band. Set `stretch=true` on `TILE_UV` for vertical
-redistribution. Use `repeat` for orientation and `crop` for partial cycles.
-Asset names alone cannot distinguish a single carving from a repeated border.
-Preserve field locks, check `density_errors`, and inspect `resized` in
+shows one motif while preserving mesh size by default; pass `auto_resize_fit_locked=true`
+(or enable the scene `适配尺寸` toggle) to automatically resize independent rectangular
+faces about their centres to `physical_size_m`. Health checks still report target
+`density_errors` when a single panel's footprint does not match `physical_size_m`.
+For a fixed footprint use `TILE_U`, `TILE_V` or `TILE_UV` according to the repeat axes.
+Set `fixed_height=true` on `TILE_U` for a height-constrained band. Set `stretch=true`
+on `TILE_UV` for vertical redistribution. Use `repeat` for orientation and `crop` for
+partial cycles. Asset names alone cannot distinguish a single carving from a repeated
+border. Preserve field locks, check `density_errors`, and inspect `resized` in
 `preview_trim_cuts` before updating existing objects.
 
 ## Offline access

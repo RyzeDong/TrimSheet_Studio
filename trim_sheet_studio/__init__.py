@@ -4,7 +4,7 @@
 bl_info = {
     "name": "Trim Sheet Studio (Trim 贴图助手)",
     "author": "Trim Sheet Studio",
-    "version": (0, 6, 3),
+    "version": (0, 6, 4),
     "blender": (4, 0, 0),
     "location": "3D 视图侧边栏 (N) > Trim 贴图 | UV 编辑器侧边栏 (N) > Trim 贴图",
     "description": "可视化划分贴图区块、3D 彩色分区视图、拖拽绿色虚线预览、0 多边面环带统一切线折叠 UV、拉伸健康提醒与 AI/MCP 自动化接口",

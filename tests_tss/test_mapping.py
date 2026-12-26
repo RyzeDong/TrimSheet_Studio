@@ -60,6 +60,20 @@ def square(name, rid=8, width=2, old_grid=False):
     return obj
 
 
+# 0.6.4: Default auto_resize_fit_locked=False preserves 2x2m geometry while still reporting target density errors.
+assert bpy.context.scene.tss_settings.auto_resize_fit_locked is False
+preserved = square("PreservedOff")
+assert preserved.data.polygons[0].area == 4
+h_off = api.check_trim_health(preserved.name)
+assert (not h_off["healthy"]) and h_off["density_errors"] == [0] and h_off["density_px_per_m"][0] == (254.0, 254.0), h_off
+assert api.preview_trim_cuts(preserved.name)["resized"] == []
+bpy.context.view_layer.objects.active = preserved
+assert bpy.ops.tss.fix_issues() == {"FINISHED"}
+assert preserved.data.polygons[0].area == 4
+bpy.data.objects.remove(preserved, do_unlink=True)
+
+# Enable 适配尺寸 (auto_resize_fit_locked=True) to verify automatic single-panel physical sizing.
+bpy.context.scene.tss_settings.auto_resize_fit_locked = True
 green = square("Green")
 blue = square("Blue", 9, old_grid=True)
 h = api.check_trim_health(green.name)
@@ -68,7 +82,7 @@ assert h["density_px_per_m"][0] == (508.0, 508.0) and h["healthy"], h
 assert tuple(green.data.polygons[0].center) == (1, 1, 0)
 assert green.data.polygons[0].area == 1
 assert len(blue.data.polygons) == 4 and api.check_trim_health(blue.name)["healthy"]
-print("[PASS] physical sizing on first assignment, same density as repeated squares")
+print("[PASS] default geometry preservation + physical sizing when enabled")
 
 # Reproduce an old 2 m single panel whose synced length also says 2 m.
 for v in green.data.vertices:

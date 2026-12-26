@@ -138,7 +138,11 @@ class TSS_OT_rule_editor(bpy.types.Operator):
             if region:
                 self.layout.label(text=f"横向重复，高度为 0 时使用区块高度 {h * 100:g} cm")
         elif self.role == "FIT_LOCKED" and region:
-            self.layout.label(text=f"独立面将以中心缩放到 {w:g} × {h:g} m", icon="FULLSCREEN_ENTER")
+            props = getattr(getattr(context, "scene", None), "tss_settings", None)
+            if props and props.auto_resize_fit_locked:
+                self.layout.label(text=f"适配尺寸已开：独立面将以中心缩放到 {w:g} × {h:g} m", icon="FULLSCREEN_ENTER")
+            else:
+                self.layout.label(text=f"保留原尺寸贴整图（需缩放到 {w:g} × {h:g} m 请勾选“适配尺寸”）", icon="FULLSCREEN_ENTER")
         else:
             self.layout.label(text=HINTS[self.role])
         if self.role != "FIT_LOCKED":

@@ -226,6 +226,7 @@ def rebuild_cache_safe(context=None):
                 keep_uv_in_01=props.keep_uv_in_01,
                 strip_scale_mode=props.strip_scale_mode,
                 sheet_layouts=sheet_layouts,
+                auto_resize_fit_locked=props.auto_resize_fit_locked,
             )
             if prev.get("ok"):
                 for a, b in prev.get("segments", []):

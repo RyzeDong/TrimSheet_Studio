@@ -40,6 +40,7 @@ layout = get_preset_layout("ULTIMATE_TRIM")
 layout["regions"][8].update(name="局部砖块 (1.0m)", tile_mode="TILE_UV")
 image = generate_blockout_image(layout)["image"]
 objects = []
+assert sc.tss_settings.auto_resize_fit_locked is False
 for i, rid in enumerate((7, 8, 9, 10)):
     mesh = bpy.data.meshes.new("Panel")
     mesh.from_pydata([(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)], [], [(0, 1, 2, 3)])
@@ -50,11 +51,7 @@ for i, rid in enumerate((7, 8, 9, 10)):
     assert api.assign_faces_region(obj.name, [0], rid, image_name=image.name)["ok"]
     assert api.apply_trim_sync(obj.name)["ok"]
     if rid != 9:
-        for v in mesh.vertices:
-            v.co *= 2
-        for axis in "uv":
-            mesh.attributes["tss_synced_len_" + axis].data[0].value = 2
-        mesh.update()
+        assert abs(mesh.polygons[0].area - 4.0) < 1e-5, mesh.polygons[0].area
     objects.append(obj)
 assert [len(o.data.polygons) for o in objects] == [1, 1, 4, 1]
 bpy.context.view_layer.objects.active = objects[1]
@@ -119,6 +116,8 @@ def run():
             simulate("ESC", "PRESS")
             simulate("ESC", "RELEASE")
         elif step == 4:
+            assert sc.tss_settings.auto_resize_fit_locked is False
+            sc.tss_settings.auto_resize_fit_locked = True
             with bpy.context.temp_override(window=win, area=area, region=ui):
                 for rid in (7, 8, 10):
                     r = bpy.ops.tss.region_rules(rid=rid, image_name=image.name, role="FIT_LOCKED")

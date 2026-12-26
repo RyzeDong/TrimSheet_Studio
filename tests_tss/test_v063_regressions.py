@@ -139,7 +139,7 @@ class TestV063Regressions(unittest.TestCase):
         self.assertTrue(self.assembly.unlink_regions("HEIGHT", [(a, 1), (b, 1)]))
         self.assertFalse(self.assembly.has_active_links(a))
         self.assertEqual(self.assembly.identity(a), "")
-        r_fit = self.api.assign_faces_region(a.name, [0], 4, image_name=img.name)
+        r_fit = self.api.assign_faces_region(a.name, [0], 4, image_name=img.name, auto_resize_fit_locked=True)
         self.assertTrue(r_fit["ok"], r_fit)
         self.assertAlmostEqual(a.data.polygons[0].area, 1.0, places=5)
 
@@ -476,6 +476,82 @@ class TestV063Regressions(unittest.TestCase):
         # Non-quad FIT_LOCKED does not crash
         tri = _make_mesh_obj("TriPanel", [(0, 0, 0), (1, 0, 0), (0.5, 0, 1)], [(0, 1, 2)])
         self.assertTrue(self.api.assign_faces_region(tri.name, [0], 4, image_name=good_img.name)["ok"])
+
+    # --- 0.6.4: Split 3D CTA row + default-off 适配尺寸 (auto_resize_fit_locked) toggle ---
+    def test_v064_auto_resize_fit_locked_toggle_and_ui_layout(self):
+        props = bpy.context.scene.tss_settings
+        self.assertFalse(props.auto_resize_fit_locked)
+        rna_prop = props.bl_rna.properties["auto_resize_fit_locked"]
+        self.assertEqual(rna_prop.name, "适配尺寸")
+        self.assertEqual(rna_prop.description, "自动根据贴图规定尺寸调整模型大小")
+
+        # 1) Create rectangular FIT_LOCKED region (2.0m x 1.0m on 1024x1024 @ 256px/m)
+        img = self._make_sheet(
+            "V064ResizeSheet",
+            regions=[
+                {"id": 1, "name": "RectPanel", "rect_uv": [0.0, 0.0, 0.5, 0.25], "tile_mode": "FIT_LOCKED"},
+            ],
+            res=(1024, 1024),
+            td=256.0,
+            pad=0,
+        )
+        # 2) Toggle OFF (default): 4m x 2m independent panel keeps 4x2m geometry, maps full motif UV, still flags density
+        panel = _make_mesh_obj("PanelOff", [(0, 0, 0), (4, 0, 0), (4, 0, 2), (0, 0, 2)], [(0, 1, 2, 3)])
+        r_off = self.api.assign_faces_region(panel.name, [0], 1, image_name=img.name)
+        self.assertTrue(r_off["ok"], r_off)
+        self.assertEqual(r_off["resized"], [])
+        self.assertAlmostEqual(panel.data.polygons[0].area, 8.0, places=5)
+        h_off = self.api.check_trim_health(panel.name, image_name=img.name)
+        self.assertFalse(h_off["healthy"])
+        self.assertEqual(h_off["density_errors"], [0])
+        # Preview with OFF -> resized=[]; preview with explicit True -> resized has 1 entry without mutating mesh
+        self.assertEqual(self.api.preview_trim_cuts(panel.name, image_name=img.name)["resized"], [])
+        p_on = self.api.preview_trim_cuts(panel.name, image_name=img.name, auto_resize_fit_locked=True)
+        self.assertEqual(len(p_on["resized"]), 1)
+        self.assertAlmostEqual(panel.data.polygons[0].area, 8.0, places=5)
+        # Rotate 90 deg while OFF must NOT reshape 4x2m geometry
+        self.assertTrue(self.api.rotate_or_flip_faces(panel.name, [0], delta_rot=1, image_name=img.name)["ok"])
+        self.assertAlmostEqual(panel.data.polygons[0].area, 8.0, places=5)
+        self.assertAlmostEqual(panel.dimensions.x, 4.0, places=4)
+        self.assertAlmostEqual(panel.dimensions.z, 2.0, places=4)
+        # Reset rotation back to 0
+        self.assertTrue(self.api.rotate_or_flip_faces(panel.name, [0], delta_rot=-1, image_name=img.name)["ok"])
+
+        # 3) Toggle OFF allows FIT_LOCKED UV mapping on welded neighbors, trapezoids, and shared meshes!
+        welded = _make_mesh_obj(
+            "WeldedFit",
+            [(0, 0, 0), (3, 0, 0), (3, 0, 1.5), (0, 0, 1.5), (5, 0, 0), (5, 0, 1.5)],
+            [(0, 1, 2, 3), (1, 4, 5, 2)],
+        )
+        self.assertTrue(self.api.assign_faces_region(welded.name, [0], 1, image_name=img.name)["ok"])
+        trap = _make_mesh_obj("TrapFit", [(0, 0, 0), (3, 0, 0), (2.5, 0, 1.5), (0.5, 0, 1.5)], [(0, 1, 2, 3)])
+        self.assertTrue(self.api.assign_faces_region(trap.name, [0], 1, image_name=img.name)["ok"])
+        shared_a = _make_mesh_obj("SharedFitA", [(0, 0, 0), (3, 0, 0), (3, 0, 1.5), (0, 0, 1.5)], [(0, 1, 2, 3)])
+        shared_b = bpy.data.objects.new("SharedFitB", shared_a.data)
+        bpy.context.collection.objects.link(shared_b)
+        self.assertTrue(self.api.assign_faces_region(shared_a.name, [0], 1, image_name=img.name)["ok"])
+        bpy.data.objects.remove(shared_b, do_unlink=True)
+
+        # 4) Toggle ON via scene switch: fix_issues / sync resizes 4x2m panel -> 2x1m & becomes healthy; rotate swaps dims!
+        bpy.context.view_layer.objects.active = panel
+        props.auto_resize_fit_locked = True
+        try:
+            self.assertEqual(bpy.ops.tss.fix_issues(), {"FINISHED"})
+            self.assertAlmostEqual(panel.data.polygons[0].area, 2.0, places=5)
+            self.assertTrue(self.api.check_trim_health(panel.name, image_name=img.name)["healthy"])
+            # Rotate 90 deg while ON swaps 2m x 1m -> 1m x 2m
+            self.assertEqual(bpy.ops.tss.transform_orient(delta_rot=1), {"FINISHED"})
+            bpy.context.view_layer.update()
+            self.assertAlmostEqual(panel.dimensions.x, 1.0, places=4)
+            self.assertAlmostEqual(panel.dimensions.z, 2.0, places=4)
+            self.assertTrue(self.api.check_trim_health(panel.name, image_name=img.name)["healthy"])
+            # Explicit API override auto_resize_fit_locked=False still suppresses resize even when scene toggle is ON
+            big2 = _make_mesh_obj("PanelOverrideOff", [(0, 0, 0), (4, 0, 0), (4, 0, 2), (0, 0, 2)], [(0, 1, 2, 3)])
+            r_ovr = self.api.assign_faces_region(big2.name, [0], 1, image_name=img.name, auto_resize_fit_locked=False)
+            self.assertTrue(r_ovr["ok"], r_ovr)
+            self.assertAlmostEqual(big2.data.polygons[0].area, 8.0, places=5)
+        finally:
+            props.auto_resize_fit_locked = False
 
 
 if __name__ == "__main__":

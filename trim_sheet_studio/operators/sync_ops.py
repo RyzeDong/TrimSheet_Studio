@@ -14,7 +14,7 @@ from ..utils.uv_compat import tag_redraw_all
 class TSS_OT_apply_trim_sync(bpy.types.Operator):
     bl_idname = "tss.apply_trim_sync"
     bl_label = "更新模型与UV"
-    bl_description = "单块平铺会按区块尺寸缩放独立矩形面，连续平铺会按需切线并更新 UV"
+    bl_description = "按规则切线并对齐 UV；勾选“适配尺寸”时单块平铺会按区块尺寸缩放独立矩形面"
     bl_options = {"REGISTER", "UNDO"}
 
     remainder_mode: EnumProperty(
@@ -104,6 +104,7 @@ class TSS_OT_apply_trim_sync(bpy.types.Operator):
             strip_scale_mode=props.strip_scale_mode,
             keep_uv_in_01=props.keep_uv_in_01,
             sheet_layouts=sheet_layouts,
+            auto_resize_fit_locked=props.auto_resize_fit_locked,
         )
         mark_dirty(immediate=True)
         tag_redraw_all(context)

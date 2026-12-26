@@ -57,6 +57,7 @@ class TSS_OT_assign_region(bpy.types.Operator):
             keep_uv_in_01=props.keep_uv_in_01,
             image=props.active_image,
             auto_assign_material=props.auto_assign_material,
+            auto_resize_fit_locked=props.auto_resize_fit_locked,
         )
         if not res.get("ok"):
             self.report({"WARNING"}, res.get("error", "分配失败"))
@@ -180,6 +181,7 @@ class TSS_OT_transform_orient(bpy.types.Operator):
             strip_scale_mode=props.strip_scale_mode,
             keep_uv_in_01=props.keep_uv_in_01,
             sheet_layouts=sheet_layouts,
+            auto_resize_fit_locked=props.auto_resize_fit_locked,
         )
         if not res.get("ok"):
             self.report({"WARNING"}, res.get("error", "调整方向失败"))

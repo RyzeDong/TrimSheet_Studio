@@ -30,7 +30,7 @@ def clear_post_publish_hooks():
     _POST_PUBLISH_HOOKS.clear()
 
 
-def apply_rules(img, rid, changes, *, manual=False, unlock=(), preview=False):
+def apply_rules(img, rid, changes, *, manual=False, unlock=(), preview=False, auto_resize_fit_locked=None):
     img = img or get_active_trim_image()
     if not img or img.library:
         raise ValueError("请先选择可写图组")
@@ -43,13 +43,18 @@ def apply_rules(img, rid, changes, *, manual=False, unlock=(), preview=False):
     blocked = merge(
         region, changes, manual=manual, unlock=unlock, settings=settings
     )
-    report = publish(img, layout, {rid}, preview)
+    report = publish(img, layout, {rid}, preview, auto_resize_fit_locked=auto_resize_fit_locked)
     return dict(ok=True, region=region, blocked=blocked, **report)
 
 
-def publish(img, layout, changed, preview=False, restrict=None):
+def publish(img, layout, changed, preview=False, restrict=None, auto_resize_fit_locked=None):
     sid = get_image_sheet_id(img, persist=not preview)
-    result = sync_groups(sid, layout, changed, preview, restrict)
+    sync_settings = (
+        {"auto_resize_fit_locked": bool(auto_resize_fit_locked)}
+        if auto_resize_fit_locked is not None
+        else None
+    )
+    result = sync_groups(sid, layout, changed, preview, restrict, settings=sync_settings)
     if not preview:
         save_layout(layout, image=img)
         scene = getattr(bpy.context, "scene", None)
