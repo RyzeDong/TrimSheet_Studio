@@ -39,8 +39,8 @@ layout for a single-field change. The API runs locally and does not start a mode
 ## Assignment workflow
 
 1. **Read or Define the Trim Sheet Layout**
-   - Call `tss_api.get_trim_layout()` to inspect existing regions, physical sizes (`physical_size_m`), and `ai_meta` semantic roles (`wall_base`, `wall_body`, `trim_molding`, `bevel_edge`, `panel`, `cornice`, `frame`, `pipe`, `grate_tile`, `vent_decal`, `generic_trim`).
-   - If the user provides a brand-new Trim texture image (without an existing layout), visually identify its rectangular strips/blocks, convert pixel rects into `[u0, v0, u1, v1]` normalized coordinates (bottom-left origin), populate `ai_meta`, and call `tss_api.set_trim_layout(layout_dict, image_name=...)`.
+   - Call `tss_api.get_trim_layout()` to inspect existing regions, physical sizes (`physical_size_m`), and `ai_meta` semantic roles (`wall_base`, `wall_body`, `trim_molding`, `bevel_edge`, `panel`, `cornice`, `frame`, `pipe`, `grate_tile`, `vent_decal`, `generic_trim`) plus optional Substance Designer / AI bevel handoff fields (`bevel_edges`: subset of `["TOP", "BOTTOM", "LEFT", "RIGHT"]`, `bevel_angle_deg`: e.g. `45.0`, `bevel_width_px`: pixel width of each beveled edge on the sheet).
+   - If the user provides a brand-new Trim texture image (without an existing layout), visually identify its rectangular strips/blocks, convert pixel rects into `[u0, v0, u1, v1]` normalized coordinates (bottom-left origin), populate `ai_meta` (including `bevel_edges` / `bevel_angle_deg` / `bevel_width_px` when authoring 45° Ultimate Trim sheets), and call `tss_api.set_trim_layout(layout_dict, image_name=...)`.
 
 2. **Inspect the Target Mesh (Never Dump Raw Vertices)**
    - Call `tss_api.analyze_mesh_groups(obj_name)` to obtain clustered face groups with `normal_class` (`TOP`/`BOTTOM`/`VERTICAL`), `height_band` (`BOTTOM`/`MIDDLE`/`TOP`), `approx_strip_height_m`, `quad_ratio`, `current_sheet_id`, `current_region_id`, and `face_indices`.

@@ -132,12 +132,30 @@ def normalize_region(raw, resolution, texel_density, fallback_id=1, default_padd
     phys = compute_physical_size_m(rect_uv, resolution, texel_density)
 
     ai_meta_in = raw.get("ai_meta") or {}
+    valid_bevel_edges = ("TOP", "BOTTOM", "LEFT", "RIGHT")
+    raw_bevels = ai_meta_in.get("bevel_edges") or ()
+    bevel_edges = []
+    if isinstance(raw_bevels, (list, tuple)):
+        for edge_name in raw_bevels:
+            key = str(edge_name).strip().upper()
+            if key in valid_bevel_edges and key not in bevel_edges:
+                bevel_edges.append(key)
+    raw_angle = ai_meta_in.get("bevel_angle_deg")
+    if raw_angle is None:
+        bevel_angle_deg = 45.0 if bevel_edges else 0.0
+    else:
+        bevel_angle_deg = max(0.0, min(89.0, float(raw_angle)))
+    raw_bwidth = ai_meta_in.get("bevel_width_px")
+    bevel_width_px = max(0, int(raw_bwidth)) if raw_bwidth is not None else 0
     ai_meta = {
         "semantic_role": str(ai_meta_in.get("semantic_role", "generic_trim")),
         "material_tag": str(ai_meta_in.get("material_tag", "generic")),
         "preferred_normal": str(ai_meta_in.get("preferred_normal", "ANY")),
         "height_range_m": list(ai_meta_in.get("height_range_m") or [0.05, 4.0]),
         "notes": str(ai_meta_in.get("notes", "")),
+        "bevel_edges": bevel_edges,
+        "bevel_angle_deg": bevel_angle_deg,
+        "bevel_width_px": bevel_width_px,
     }
 
     raw_rules = raw.get("rules")

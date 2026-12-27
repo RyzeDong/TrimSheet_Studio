@@ -82,7 +82,8 @@ blue = square("Blue", 9, old_grid=True)
 h = api.check_trim_health(green.name)
 print("GREEN", h, flush=True)
 assert h["density_px_per_m"][0] == (508.0, 508.0) and h["healthy"], h
-assert tuple(green.data.polygons[0].center) == (1, 1, 0)
+assert tuple(green.data.polygons[0].center) == (0.5, 0.5, 0)
+assert min(v.co.x for v in green.data.vertices) == 0 and min(v.co.y for v in green.data.vertices) == 0
 assert green.data.polygons[0].area == 1
 assert len(blue.data.polygons) == 4 and api.check_trim_health(blue.name)["healthy"]
 print("[PASS] default geometry preservation + physical sizing on sync when enabled")
@@ -195,9 +196,9 @@ panel.rotation_euler.z = 0.33
 panel.location = (10, -20, 0)
 bpy.context.view_layer.update()
 mw = panel.matrix_world.copy()
-center = mw @ panel.data.polygons[0].center
+origin_corner = mw @ panel.data.vertices[0].co
 assert api.apply_trim_sync(panel.name)["ok"]
-assert panel.matrix_world == mw and (mw @ panel.data.polygons[0].center - center).length < 1e-5
+assert panel.matrix_world == mw and (mw @ panel.data.vertices[0].co - origin_corner).length < 1e-5
 for edge in panel.data.edges:
     a, b = (mw @ panel.data.vertices[i].co for i in edge.vertices)
     assert abs((a - b).length - 1) < 1e-5
@@ -210,7 +211,7 @@ before = [tuple(v.co) for v in panel.data.vertices]
 r_locked = api.apply_trim_sync(panel.name)
 assert r_locked["ok"] and len(r_locked["resize_skipped"]) == 1 and r_locked["warnings"], r_locked
 assert before == [tuple(v.co) for v in panel.data.vertices]
-print("[PASS] centre and object transform preserved, locked panel safely skipped resize")
+print("[PASS] pivot origin and object transform preserved, locked panel safely skipped resize")
 
 from trim_sheet_studio.schema.layout_schema import normalize_layout
 

@@ -901,6 +901,233 @@ class TestV063Regressions(unittest.TestCase):
             props.auto_resize_single = False
             props.auto_resize_continuous = False
 
+    # --- 0.6.8: Pivot-aware zero-drift resize, Core 1 (45° miter trapezoid UV & slicing), Core 2 (Follow Strip corners/cylinders/L-turns) ---
+    def test_v068_pivot_anchor_miter_trapezoid_and_follow_strip(self):
+        import math
+        from trim_sheet_studio.schema.presets import get_preset_layout
+
+        props = bpy.context.scene.tss_settings
+        ult = get_preset_layout("ULTIMATE_TRIM")
+        img_ult = self.ls.generate_blockout_image(ult, image_name="V068Ultimate")["image"]
+
+        # 2m x 0.5m strip sheet for multi-cycle cylinder test (2048px @ 512 px/m = 4m x 4m)
+        cyl_lay = {
+            "version": "1.3",
+            "resolution": [2048, 2048],
+            "texel_density_px_per_m": 512.0,
+            "regions": [
+                {"id": 1, "name": "Band2m", "rect_uv": [0.0, 0.0, 0.5, 0.125], "tile_mode": "TILE_U"},
+            ],
+        }
+        img_cyl = self.ls.generate_blockout_image(cyl_lay, image_name="V068CylSheet")["image"]
+
+        try:
+            # 1) Pivot-aware zero-drift resize:
+            #    Flat XY 2x1 plane with Object Origin (0,0,0) at BOTTOM-LEFT corner (exact user screenshot!)
+            xy_bl = _make_mesh_obj(
+                "V068PivotBL",
+                [(0, 0, 0), (2, 0, 0), (2, 1, 0), (0, 1, 0), (2, 2, 0), (0, 2, 0)],
+                [(0, 1, 2, 3), (3, 2, 4, 5)],
+            )
+            self.assertTrue(self.api.assign_faces_region(xy_bl.name, [0], 4, image_name=img_ult.name)["ok"])
+            self.assertTrue(self.api.assign_faces_region(xy_bl.name, [1], 1, image_name=img_ult.name)["ok"])
+            props.auto_resize_single = True
+            r_bl = self.api.apply_trim_sync(xy_bl.name, image_name=img_ult.name)
+            self.assertTrue(r_bl["ok"] and len(r_bl["resized"]) == 2, r_bl)
+            xs_bl = [v.co.x for v in xy_bl.data.vertices]
+            ys_bl = [v.co.y for v in xy_bl.data.vertices]
+            self.assertAlmostEqual(min(xs_bl), 0.0, places=4)
+            self.assertAlmostEqual(max(xs_bl), 4.0, places=4)
+            self.assertAlmostEqual(min(ys_bl), 0.0, places=4)
+            self.assertAlmostEqual(max(ys_bl), 1.25, places=4)
+
+            # Centered default Plane [-1, 1] x [-1, 1] stays centered at (0, 0, 0)!
+            xy_ctr = _make_mesh_obj(
+                "V068PivotCenter",
+                [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)],
+                [(0, 1, 2, 3)],
+            )
+            self.assertTrue(self.api.assign_faces_region(xy_ctr.name, [0], 4, image_name=img_ult.name)["ok"])
+            self.assertTrue(self.api.apply_trim_sync(xy_ctr.name, image_name=img_ult.name)["ok"])
+            xs_c = [v.co.x for v in xy_ctr.data.vertices]
+            ys_c = [v.co.y for v in xy_ctr.data.vertices]
+            self.assertAlmostEqual(min(xs_c), -2.0, places=4)
+            self.assertAlmostEqual(max(xs_c), 2.0, places=4)
+            self.assertAlmostEqual(min(ys_c), -0.125, places=4)
+            self.assertAlmostEqual(max(ys_c), 0.125, places=4)
+
+            # Top-right corner origin [-2, 0] x [-2, 0] stays pinned at (0, 0, 0)!
+            xy_tr = _make_mesh_obj(
+                "V068PivotTR",
+                [(-2, -2, 0), (0, -2, 0), (0, 0, 0), (-2, 0, 0)],
+                [(0, 1, 2, 3)],
+            )
+            self.assertTrue(self.api.assign_faces_region(xy_tr.name, [0], 4, image_name=img_ult.name)["ok"])
+            self.assertTrue(self.api.apply_trim_sync(xy_tr.name, image_name=img_ult.name)["ok"])
+            xs_tr = [v.co.x for v in xy_tr.data.vertices]
+            ys_tr = [v.co.y for v in xy_tr.data.vertices]
+            self.assertAlmostEqual(max(xs_tr), 0.0, places=4)
+            self.assertAlmostEqual(min(xs_tr), -4.0, places=4)
+            self.assertAlmostEqual(max(ys_tr), 0.0, places=4)
+            self.assertAlmostEqual(min(ys_tr), -0.25, places=4)
+            props.auto_resize_single = False
+
+            # 2) Core 1: 45-degree mitered doorframe (left jamb + top lintel + right jamb, strip width 0.25m)
+            #    Outer frame: x in [0, 2.0], z in [0, 2.25]; inner opening: x in [0.25, 1.75], z in [0, 2.0]
+            door_frame = _make_mesh_obj(
+                "V068MiterDoor",
+                [
+                    (0.0, 0, 0.0), (0.25, 0, 0.0), (0.25, 0, 2.0), (0.0, 0, 2.25),
+                    (1.75, 0, 2.0), (2.0, 0, 2.25), (1.75, 0, 0.0), (2.0, 0, 0.0),
+                ],
+                [
+                    (0, 1, 2, 3),  # left jamb (miter at top)
+                    (2, 4, 5, 3),  # top lintel (45° miters on both ends: inner 1.5m, outer 2.0m)
+                    (6, 7, 5, 4),  # right jamb (miter at top)
+                ],
+            )
+            self.assertTrue(self.api.assign_faces_region(door_frame.name, [1], 4, image_name=img_ult.name)["ok"])
+            # Rotate left & right jambs 90° so the horizontal molding runs vertically along the jambs
+            self.assertTrue(
+                self.api.assign_faces_region(door_frame.name, [0, 2], 4, image_name=img_ult.name, orient=1)["ok"]
+            )
+            r_df = self.api.apply_trim_sync(door_frame.name, image_name=img_ult.name, remainder_mode="STRICT_CROP")
+            self.assertTrue(r_df["ok"] and r_df["new_cut_edges"] == 0, r_df)
+            uv_d = door_frame.data.uv_layers.active.data
+            # Verify top lintel (poly 1) has TRUE TRAPEZOIDAL UV: inner span = 1.5/4.0 = 0.375, outer span = 2.0/4.0 = 0.50!
+            p_top = door_frame.data.polygons[1]
+            top_uvs = {
+                tuple(round(c, 3) for c in door_frame.data.vertices[door_frame.data.loops[li].vertex_index].co):
+                (round(uv_d[li].uv.x, 4), round(uv_d[li].uv.y, 4))
+                for li in p_top.loop_indices
+            }
+            u_tl = top_uvs[(0.0, 0.0, 2.25)][0]
+            u_tr = top_uvs[(2.0, 0.0, 2.25)][0]
+            u_bl = top_uvs[(0.25, 0.0, 2.0)][0]
+            u_br = top_uvs[(1.75, 0.0, 2.0)][0]
+            self.assertAlmostEqual(u_tr - u_tl, 0.50, places=3)  # outer 2.0m / 4.0m
+            self.assertAlmostEqual(u_br - u_bl, 0.375, places=3)  # inner 1.5m / 4.0m
+            self.assertAlmostEqual(u_bl - u_tl, 0.0625, places=3)  # exact 0.25m 45° miter inset!
+            self.assertTrue(self.api.check_trim_health(door_frame.name, image_name=img_ult.name)["healthy"])
+
+            # Long 5.0m outer / 4.5m inner 45° mitered lintel (> 4.0m period): vertical cut at exact x = 4.0m!
+            long_miter = _make_mesh_obj(
+                "V068LongMiter",
+                [(0.25, 0, 0.0), (4.75, 0, 0.0), (5.0, 0, 0.25), (0.0, 0, 0.25)],
+                [(0, 1, 2, 3)],
+            )
+            self.assertTrue(self.api.assign_faces_region(long_miter.name, [0], 4, image_name=img_ult.name)["ok"])
+            r_lm = self.api.apply_trim_sync(long_miter.name, image_name=img_ult.name, remainder_mode="STRICT_CROP")
+            self.assertTrue(r_lm["ok"] and len(long_miter.data.polygons) == 2, r_lm)
+            self.assertTrue(all(len(p.vertices) == 4 for p in long_miter.data.polygons))
+            cut_xs = [v.co.x for v in long_miter.data.vertices if 1.0 < v.co.x < 4.5]
+            self.assertEqual(len(cut_xs), 2, cut_xs)
+            for cx in cut_xs:
+                self.assertAlmostEqual(cx, 4.0, places=4)
+            self.assertTrue(self.api.check_trim_health(long_miter.name, image_name=img_ult.name)["healthy"])
+
+            # 3) Core 2: 90° wall corner continuous UV wrapping (3.2m + 2.8m around a 90° vertical edge on 4.0m period)
+            corner_wall = _make_mesh_obj(
+                "V068Corner90",
+                [(0, 0, 0), (3.2, 0, 0), (3.2, 2.8, 0), (0, 0, 1.0), (3.2, 0, 1.0), (3.2, 2.8, 1.0)],
+                [(0, 1, 4, 3), (1, 2, 5, 4)],
+            )
+            self.assertTrue(self.api.assign_faces_region(corner_wall.name, [0, 1], 1, image_name=img_ult.name)["ok"])
+            r_c90 = self.api.apply_trim_sync(corner_wall.name, image_name=img_ult.name, remainder_mode="STRICT_CROP")
+            self.assertTrue(r_c90["ok"] and len(corner_wall.data.polygons) == 3, r_c90)  # cut at 0.8m past corner!
+            uv_c90 = corner_wall.data.uv_layers.active.data
+            # Verify the 3 quads cover [0, 0.8], [0.8, 1.0], and [0, 0.5] seamlessly across the 90° corner!
+            u_ranges = sorted(
+                (
+                    round(min(uv_c90[li].uv.x for li in p.loop_indices), 3),
+                    round(max(uv_c90[li].uv.x for li in p.loop_indices), 3),
+                )
+                for p in corner_wall.data.polygons
+            )
+            self.assertEqual(u_ranges, [(0.0, 0.5), (0.0, 0.8), (0.8, 1.0)], u_ranges)
+            self.assertTrue(self.api.check_trim_health(corner_wall.name, image_name=img_ult.name)["healthy"])
+
+            # 4) Core 2: Closed 16-sided 360° stone cylinder (circumference 4.0m = 16 x 0.25m, height 0.5m)
+            #    Wraps 1 seamless 4m cycle with 0 cuts and 100% healthy texel density!
+            n_seg = 16
+            rad = 0.25 / (2.0 * math.sin(math.pi / n_seg))  # exact 0.25m chord length per facet -> 4.0m total!
+            c_verts = []
+            for z in (0.0, 0.5):
+                for i in range(n_seg):
+                    ang = 2.0 * math.pi * i / n_seg
+                    c_verts.append((rad * math.cos(ang), rad * math.sin(ang), z))
+            c_faces = [(i, (i + 1) % n_seg, n_seg + (i + 1) % n_seg, n_seg + i) for i in range(n_seg)]
+            cyl16 = _make_mesh_obj("V068Cyl16", c_verts, c_faces)
+            self.assertTrue(self.api.assign_faces_region(cyl16.name, list(range(n_seg)), 2, image_name=img_ult.name)["ok"])
+            r_cyl = self.api.apply_trim_sync(cyl16.name, image_name=img_ult.name, remainder_mode="FIT_NEAREST")
+            self.assertTrue(r_cyl["ok"] and r_cyl["new_cut_edges"] == 0, r_cyl)
+            self.assertEqual(len(cyl16.data.polygons), n_seg)
+            uv_cyl = cyl16.data.uv_layers.active.data
+            spans_cyl = sorted(
+                (
+                    round(min(uv_cyl[li].uv.x for li in p.loop_indices), 4),
+                    round(max(uv_cyl[li].uv.x for li in p.loop_indices), 4),
+                )
+                for p in cyl16.data.polygons
+            )
+            self.assertEqual(len(spans_cyl), n_seg)
+            self.assertAlmostEqual(spans_cyl[0][0], 0.0, places=3)
+            self.assertAlmostEqual(spans_cyl[-1][1], 1.0, places=3)
+            for i, (ua, ub) in enumerate(spans_cyl):
+                self.assertAlmostEqual(ub - ua, 1.0 / n_seg, places=3)
+            self.assertTrue(self.api.check_trim_health(cyl16.name, image_name=img_ult.name)["healthy"])
+
+            # 10-sided closed cylinder (5.6m perimeter on 2.0m period -> 3 seamless cycles, 7.1% closure, interior cuts!)
+            n10 = 10
+            rad10 = 0.56 / (2.0 * math.sin(math.pi / n10))
+            c10_verts = []
+            for z in (0.0, 0.5):
+                for i in range(n10):
+                    ang = 2.0 * math.pi * i / n10
+                    c10_verts.append((rad10 * math.cos(ang), rad10 * math.sin(ang), z))
+            c10_faces = [(i, (i + 1) % n10, n10 + (i + 1) % n10, n10 + i) for i in range(n10)]
+            cyl10 = _make_mesh_obj("V068Cyl10", c10_verts, c10_faces)
+            self.assertTrue(self.api.assign_faces_region(cyl10.name, list(range(n10)), 1, image_name=img_cyl.name)["ok"])
+            r_c10 = self.api.apply_trim_sync(cyl10.name, image_name=img_cyl.name, remainder_mode="FIT_NEAREST")
+            self.assertTrue(r_c10["ok"] and r_c10["new_cut_edges"] > 0, r_c10)
+            self.assertTrue(all(len(p.vertices) == 4 for p in cyl10.data.polygons))
+            h_c10 = self.api.check_trim_health(cyl10.name, image_name=img_cyl.name)
+            self.assertTrue(h_c10["healthy"], h_c10)
+
+            # 5) Core 2: 3-segment curved arch crossing |n.z| >= 0.85 auto-aligns unrotated top/diagonal faces!
+            arch = _make_mesh_obj(
+                "V068ArchBend",
+                [
+                    (0, 0, 0), (0, 0.25, 0),
+                    (0, 0, 1.0), (0, 0.25, 1.0),
+                    (0.7071, 0, 1.7071), (0.7071, 0.25, 1.7071),
+                    (1.7071, 0, 1.7071), (1.7071, 0.25, 1.7071),
+                ],
+                [
+                    (0, 2, 3, 1),  # vertical along +Z
+                    (2, 4, 5, 3),  # 45° diagonal
+                    (4, 6, 7, 5),  # horizontal along +X (normal = +Z -> default frame would jump!)
+                ],
+            )
+            self.assertTrue(self.api.assign_faces_region(arch.name, [0], 4, image_name=img_ult.name, orient=1)["ok"])
+            self.assertTrue(self.api.assign_faces_region(arch.name, [1, 2], 4, image_name=img_ult.name)["ok"])
+            r_arch = self.api.apply_trim_sync(arch.name, image_name=img_ult.name, remainder_mode="STRICT_CROP")
+            self.assertTrue(r_arch["ok"] and r_arch["new_cut_edges"] == 0, r_arch)
+            uv_a = arch.data.uv_layers.active.data
+            arch_ranges = sorted(
+                (
+                    round(min(uv_a[li].uv.x for li in p.loop_indices), 3),
+                    round(max(uv_a[li].uv.x for li in p.loop_indices), 3),
+                )
+                for p in arch.data.polygons
+            )
+            # Total length 3.0m on 4.0m period -> continuous [0.0, 0.25], [0.25, 0.50], [0.50, 0.75]!
+            self.assertEqual(arch_ranges, [(0.0, 0.25), (0.25, 0.5), (0.5, 0.75)], arch_ranges)
+            self.assertTrue(self.api.check_trim_health(arch.name, image_name=img_ult.name)["healthy"])
+        finally:
+            props.auto_resize_single = False
+            props.auto_resize_continuous = False
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestV063Regressions)

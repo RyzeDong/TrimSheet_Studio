@@ -240,8 +240,31 @@ def check_object_trim_health(
                         dv_rgt = math.hypot((uv_tr.x - uv_br.x) * res_w, (uv_tr.y - uv_br.y) * res_h)
                         uv_u_px = 0.5 * (du_bot + du_top)
                         uv_v_px = 0.5 * (dv_lft + dv_rgt)
-                        td_u = uv_u_px / frame["len_u"]
-                        td_v = uv_v_px / frame["len_v"]
+                        miter = frame.get("miter")
+                        if miter and miter.get("axis") == "U":
+                            # Perpendicular strip height in UV pixel space (invariant to 90 deg UV rot & miter angle)
+                            ub_dx, ub_dy = (uv_br.x - uv_bl.x) * res_w, (uv_br.y - uv_bl.y) * res_h
+                            ul_dx, ul_dy = (uv_tl.x - uv_bl.x) * res_w, (uv_tl.y - uv_bl.y) * res_h
+                            ur_dx, ur_dy = (uv_tr.x - uv_br.x) * res_w, (uv_tr.y - uv_br.y) * res_h
+                            ub_len = max(math.hypot(ub_dx, ub_dy), 1e-6)
+                            uv_v_perp = 0.5 * (
+                                abs(ub_dx * ul_dy - ub_dy * ul_dx) + abs(ub_dx * ur_dy - ub_dy * ur_dx)
+                            ) / ub_len
+                            td_u = uv_u_px / frame["len_u"]
+                            td_v = uv_v_perp / miter["perp_v"]
+                        elif miter and miter.get("axis") == "V":
+                            vl_dx, vl_dy = (uv_tl.x - uv_bl.x) * res_w, (uv_tl.y - uv_bl.y) * res_h
+                            vb_dx, vb_dy = (uv_br.x - uv_bl.x) * res_w, (uv_br.y - uv_bl.y) * res_h
+                            vt_dx, vt_dy = (uv_tr.x - uv_tl.x) * res_w, (uv_tr.y - uv_tl.y) * res_h
+                            vl_len = max(math.hypot(vl_dx, vl_dy), 1e-6)
+                            uv_u_perp = 0.5 * (
+                                abs(vl_dx * vb_dy - vl_dy * vb_dx) + abs(vl_dx * vt_dy - vl_dy * vt_dx)
+                            ) / vl_len
+                            td_u = uv_u_perp / miter["perp_u"]
+                            td_v = uv_v_px / frame["len_v"]
+                        else:
+                            td_u = uv_u_px / frame["len_u"]
+                            td_v = uv_v_px / frame["len_v"]
                         target = f_lay["texel_density_px_per_m"]
                         # Record true effective (post-padding) measured pixel density
                         density[f_idx] = (round(td_u, 3), round(td_v, 3))

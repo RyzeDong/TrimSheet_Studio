@@ -26,13 +26,18 @@ from ..schema.mesh_attrs import (
     ALL_FACE_FLOAT_ATTRS,
     ensure_bmesh_layers,
     copy_face_tss_attrs,
+    decode_orient,
+    encode_orient,
 )
 from ..schema.layout_schema import index_regions_by_id
 from ..schema.rules import normalize_resize_mode
 from ..utils.uv_compat import ensure_bmesh_uv_layer, channel_id, uv_channels, bound_uv
 from .layout_service import build_sheet_layout_map, resolve_layout_for_face
 from .period_math import (
+    compute_anchored_grid_coords,
     compute_target_panel_size,
+    cycle,
+    get_face_cut_period,
     panel_axis_specs,
     resolve_grid_axis_target,
 )
@@ -270,7 +275,7 @@ def dissolve_autocut_edges_in_bm(bm, layers, target_faces=None):
     return count, surviving
 
 
-def split_ring(ring, cuts_t, layers, structural=False):
+def split_ring(ring, cuts_t, layers, structural=False, edge_cuts_t=None):
     faces, edges = ring["faces"], ring["edges"]
     is_closed = ring["is_closed"]
     autocut_layer = layers[ATTR_EDGE_AUTOCUT]
@@ -283,15 +288,17 @@ def split_ring(ring, cuts_t, layers, structural=False):
     if any(e[lock_layer] for e, _, _ in edges):
         raise ValueError("切线将穿过手动锁边")
 
+    num_cuts = len(cuts_t)
+    per_edge = edge_cuts_t if edge_cuts_t is not None else [cuts_t] * len(edges)
     result = {}
-    # Step 1: Split each ordered edge at cuts_t, collecting split vertices in order [v_1, ..., v_{k-1}]
+    # Step 1: Split each ordered edge at its per-edge cut fractions, collecting [v_1, ..., v_{k-1}]
     edge_split_verts = []
-    for edge, v_start, v_end in edges:
+    for (edge, v_start, v_end), e_cuts in zip(edges, per_edge):
         cur_edge = edge
         cur_start = v_start
         prev_t = 0.0
         pts = []
-        for t in cuts_t:
+        for t in e_cuts:
             rem = max(1e-6, 1.0 - prev_t)
             local_fac = max(1e-8, min(1.0 - 1e-8, (t - prev_t) / rem))
             new_edge, new_vert = bmesh.utils.edge_split(cur_edge, cur_start, local_fac)
@@ -315,7 +322,7 @@ def split_ring(ring, cuts_t, layers, structural=False):
 
         cur_face = orig_face
         segment_faces = []
-        for j in range(len(cuts_t)):
+        for j in range(num_cuts):
             va = pts_a[j]
             vb = pts_b[j]
             nf, nl = bmesh.utils.face_split(cur_face, va, vb)
@@ -325,7 +332,7 @@ def split_ring(ring, cuts_t, layers, structural=False):
             ne[lock_layer] = 0
             copy_face_tss_attrs(orig_face, nf, layers)
 
-            if j + 1 < len(cuts_t):
+            if j + 1 < num_cuts:
                 next_va = pts_a[j + 1]
                 if next_va in cur_face.verts:
                     segment_faces.append(nf)
@@ -408,7 +415,196 @@ def _tile(f, layers, mw, layout, sheets, region_maps, mode, anchor, repeat, keep
     return reg, lay, mode, repeat, spans
 
 
-def _slice_axis(bm, cells, slice_seeds, axis, layers, mw, tile_for, report):
+def _build_continuous_strips(
+    scope,
+    cells,
+    wrap_map,
+    layers,
+    mw,
+    tile_for,
+    anchor_mode,
+    keep_uv_in_01,
+    strip_scale_mode,
+    offsets,
+):
+    """
+    Follow Strip (Core 2): trace connected same-region quad strips along U or V (including 90-degree
+    wall corners, curved corners, arches, and closed 360-degree cylinders) so texture phase carries
+    continuously across welded strip segments and turned horizontal/arch faces auto-align seamlessly.
+    """
+    orient_layer = layers[ATTR_FACE_ORIENT]
+    sheet_layer = layers[ATTR_FACE_SHEET_ID]
+    region_layer = layers[ATTR_FACE_REGION_ID]
+    uv_key_layer = layers[ATTR_FACE_UV]
+    zone_layer = layers[ATTR_FACE_ZONE]
+    lock_layer = layers[ATTR_EDGE_LOCK]
+    offset_zones = offsets or {}
+
+    for axis_idx, axis in ((0, "U"), (1, "V")):
+        valid_modes = ("TILE_U", "TILE_UV") if axis == "U" else ("TILE_V", "TILE_UV")
+        visited = set()
+
+        def _edge_spec(fr, side):
+            # side: 'exit' (+1) or 'entry' (-1)
+            corners = fr["corners"]
+            edges = fr["edges"]
+            if axis == "U":
+                if side == "exit":
+                    return edges[1], corners[1], corners[2]  # e_right: BR -> TR
+                return edges[3], corners[0], corners[3]  # e_left: BL -> TL
+            if side == "exit":
+                return edges[2], corners[3], corners[2]  # e_top: TL -> TR
+            return edges[0], corners[0], corners[1]  # e_bottom: BL -> BR
+
+        def _effective_period(reg, mode, fr):
+            rules = reg.get("rules", {}) if reg else {}
+            phys_h = max(1e-6, float(reg["physical_size_m"][1]))
+            crop_height = (
+                bool(rules.get("fixed_height"))
+                and mode == "STRICT_CROP"
+                and fr["len_v"] < phys_h - 1e-5
+            )
+            eff_scale = "STRICT_TD" if crop_height else strip_scale_mode
+            return get_face_cut_period(reg, axis, True, eff_scale, fr["len_u"], fr["len_v"])
+
+        def _strip_key(f, fr):
+            if f not in scope or f not in cells or f[zone_layer] in offset_zones:
+                return None
+            reg, _lay, mode, repeat, _spans = cells[f]
+            if reg is None or reg.get("tile_mode", "TILE_U") not in valid_modes:
+                return None
+            if fr is None or fr.get("miter") is not None:
+                return None
+            period = _effective_period(reg, mode, fr)
+            if not period:
+                return None
+            _rot, fu, fv = decode_orient(f[orient_layer])
+            return (
+                int(f[sheet_layer]),
+                int(f[region_layer]),
+                int(f.material_index),
+                int(f[uv_key_layer]),
+                mode,
+                repeat,
+                (fu, fv),
+                round(float(period), 4),
+            )
+
+        def _step(cur, cur_fr, cur_key, forward, blocked, allow_seed=None):
+            out_side = "exit" if forward else "entry"
+            in_side = "entry" if forward else "exit"
+            e_shared, v_a, v_b = _edge_spec(cur_fr, out_side)
+            if len(e_shared.link_faces) != 2 or e_shared[lock_layer]:
+                return None
+            nf = e_shared.link_faces[0] if e_shared.link_faces[1] == cur else e_shared.link_faces[1]
+            if nf in blocked or nf not in scope or nf not in cells or nf[zone_layer] in offset_zones:
+                return None
+            nf_fr = get_quad_frame(nf, mw, nf[orient_layer])
+            if nf_fr is not None:
+                ne, na, nb = _edge_spec(nf_fr, in_side)
+                if ne == e_shared and na == v_a and nb == v_b and _strip_key(nf, nf_fr) == cur_key:
+                    return nf, nf_fr
+            # Auto-align unrotated horizontal/arch turns along the strip when user hasn't explicitly rotated nf
+            if nf != allow_seed and int(nf[orient_layer]) == 0 and cur_key[6] == (0, 0):
+                for rot in (1, 2, 3):
+                    mask = encode_orient(rot, 0, 0)
+                    cand_fr = get_quad_frame(nf, mw, mask)
+                    if cand_fr is None:
+                        continue
+                    ne, na, nb = _edge_spec(cand_fr, in_side)
+                    if ne == e_shared and na == v_a and nb == v_b:
+                        prev_mask = nf[orient_layer]
+                        nf[orient_layer] = mask
+                        if _strip_key(nf, cand_fr) == cur_key:
+                            cells[nf] = tile_for(nf)
+                            return nf, cand_fr
+                        nf[orient_layer] = prev_mask
+            return None
+
+        ordered_seeds = sorted(
+            (f for f in scope if f.is_valid),
+            key=lambda f: (0 if int(f[orient_layer]) != 0 else 1, f.index),
+        )
+        for seed in ordered_seeds:
+            if seed in visited or not seed.is_valid:
+                continue
+            seed_fr = get_quad_frame(seed, mw, seed[orient_layer])
+            seed_key = _strip_key(seed, seed_fr)
+            if seed_key is None:
+                continue
+
+            chain_set = {seed}
+            fwd = []
+            closed = False
+            cur, cur_fr = seed, seed_fr
+            while True:
+                blocked = visited | (chain_set - {seed})
+                nxt = _step(cur, cur_fr, seed_key, True, blocked, allow_seed=seed)
+                if nxt is None:
+                    break
+                nf, nf_fr = nxt
+                if nf == seed:
+                    closed = True
+                    break
+                chain_set.add(nf)
+                fwd.append((nf, nf_fr))
+                cur, cur_fr = nf, nf_fr
+
+            bwd = []
+            if not closed:
+                cur, cur_fr = seed, seed_fr
+                while True:
+                    blocked = visited | chain_set
+                    nxt = _step(cur, cur_fr, seed_key, False, blocked)
+                    if nxt is None:
+                        break
+                    nf, nf_fr = nxt
+                    chain_set.add(nf)
+                    bwd.append((nf, nf_fr))
+                    cur, cur_fr = nf, nf_fr
+
+            chain = list(reversed(bwd)) + [(seed, seed_fr)] + fwd
+            if len(chain) < 2:
+                continue
+            visited.update(f for f, _ in chain)
+
+            if closed:
+                # Start closed rings deterministically at the lowest-index face
+                start_idx = min(range(len(chain)), key=lambda i: chain[i][0].index)
+                chain = chain[start_idx:] + chain[:start_idx]
+
+            lens = [float(fr["len_u" if axis == "U" else "len_v"]) for _, fr in chain]
+            total_len = sum(lens)
+            if total_len < 1e-6:
+                continue
+            reg, _lay, mode, repeat, _ = cells[chain[0][0]]
+            period = _effective_period(reg, mode, chain[0][1])
+            if not period:
+                continue
+
+            keep_axis = keep_uv_in_01 or repeat == "MIRROR"
+            full_span_axis = bool(reg.get("full_span_u" if axis == "U" else "full_span_v", False))
+            if keep_axis or not full_span_axis:
+                strip_start, strip_count = cycle(total_len, period, mode, anchor_mode, offset=None)
+                cum = 0.0
+                for (f_i, _fr_i), seg_len in zip(chain, lens):
+                    r_i, l_i, m_i, rep_i, sp_i = cells[f_i]
+                    new_sp = list(sp_i)
+                    new_sp[axis_idx] = (
+                        strip_start + strip_count * (cum / total_len),
+                        strip_count * (seg_len / total_len),
+                    )
+                    cells[f_i] = (r_i, l_i, m_i, rep_i, new_sp)
+                    cum += seg_len
+            else:
+                cum = 0.0
+                for (f_i, _fr_i), seg_len in zip(chain, lens):
+                    entry = wrap_map.setdefault(f_i, [None, None])
+                    entry[axis_idx] = (cum / period, (cum + seg_len) / period)
+                    cum += seg_len
+
+
+def _slice_axis(bm, cells, slice_seeds, axis, layers, mw, tile_for, report, wrap_map=None):
     visited = set()
     orient = layers[ATTR_FACE_ORIENT]
     for f in list(slice_seeds):
@@ -419,6 +615,8 @@ def _slice_axis(bm, cells, slice_seeds, axis, layers, mw, tile_for, report):
             raise ValueError("无法识别四边面环带")
         parts = {}
         positions = []
+        edge_bounds = [None] * len(ring["edges"])
+        has_miter_cut = False
         for i, face in enumerate(ring["faces"]):
             frame = get_quad_frame(face, mw, face[orient])
             edge, start, _ = ring["edges"][i]
@@ -427,6 +625,20 @@ def _slice_axis(bm, cells, slice_seeds, axis, layers, mw, tile_for, report):
             span = tile[-1][dim]
             parts[face] = (dim, forward, tile)
             positions.extend(x if forward else 1.0 - x for x in breakpoints(span))
+            miter = frame.get("miter")
+            if miter and miter.get("axis") == ("U" if dim == 0 else "V"):
+                has_miter_cut = True
+                fracs = miter["u_fracs"] if dim == 0 else miter["v_fracs"]
+                v_frac = {v: fr for v, fr in zip(frame["corners"], fracs)}
+                next_i = (i + 1) % len(ring["edges"]) if ring["is_closed"] else i + 1
+                for e_idx in (i, next_i):
+                    _e, vs, ve = ring["edges"][e_idx]
+                    if vs in v_frac and ve in v_frac:
+                        fs, fe = v_frac[vs], v_frac[ve]
+                        if not forward:
+                            fs, fe = 1.0 - fs, 1.0 - fe
+                        if abs(fe - fs) > 1e-6:
+                            edge_bounds[e_idx] = (fs, fe)
         visited.update(ring["faces"])
         cuts = []
         length = get_quad_frame(f, mw)["len_" + axis.lower()]
@@ -436,6 +648,16 @@ def _slice_axis(bm, cells, slice_seeds, axis, layers, mw, tile_for, report):
                 continue
             if not cuts or t - cuts[-1] > epsilon:
                 cuts.append(t)
+        edge_cuts_t = None
+        if cuts and has_miter_cut:
+            bounds = [b if b is not None else (0.0, 1.0) for b in edge_bounds]
+            valid_cuts = []
+            for t in cuts:
+                if all(epsilon < (t - fs) / (fe - fs) < 1.0 - epsilon for fs, fe in bounds):
+                    valid_cuts.append(t)
+            cuts = valid_cuts
+            if cuts:
+                edge_cuts_t = [[(t - fs) / (fe - fs) for t in cuts] for fs, fe in bounds]
         if not cuts:
             continue
         if len(cuts) > 8192 or len(bm.faces) + len(cuts) * len(parts) > 1000000:
@@ -450,16 +672,23 @@ def _slice_axis(bm, cells, slice_seeds, axis, layers, mw, tile_for, report):
             }
         )
         points = [0.0] + cuts + [1.0]
-        for orig, children in split_ring(ring, cuts, layers).items():
+        for orig, children in split_ring(ring, cuts, layers, edge_cuts_t=edge_cuts_t).items():
             dim, forward, tile = parts[orig]
             start, count = tile[-1][dim]
             was_seed = orig in slice_seeds
+            orig_wrap = wrap_map.get(orig) if wrap_map else None
             for child, a, b in zip(children, points, points[1:]):
                 if not forward:
                     a, b = 1.0 - b, 1.0 - a
                 spans = list(tile[-1])
                 spans[dim] = start + count * a, count * (b - a)
                 cells[child] = (*tile[:-1], spans)
+                if orig_wrap is not None:
+                    cw = list(orig_wrap)
+                    if cw[dim] is not None:
+                        w0, w1 = cw[dim]
+                        cw[dim] = (w0 + (w1 - w0) * a, w0 + (w1 - w0) * b)
+                    wrap_map[child] = cw
                 if was_seed:
                     slice_seeds.add(child)
                 visited.add(child)
@@ -811,30 +1040,18 @@ def resize_panel_grid(
             warnings.append(wmsg)
 
     if any(col_changed) or any(row_changed):
-        old_mid_x = 0.5 * (xs[0] + xs[num_c])
-        total_new_w = sum(target_w)
-        new_xs = [old_mid_x - 0.5 * total_new_w]
-        for wv in target_w:
-            new_xs.append(new_xs[-1] + wv)
-
-        if num_r > 1 and dir_y.z > 0.85:
-            # Upright multi-course wall: keep floor/bottom edge anchored and stack courses upward
-            new_ys = [ys[0]]
-            for hv in target_h:
-                new_ys.append(new_ys[-1] + hv)
-        elif num_r > 1 and dir_y.z < -0.85:
-            new_ys = [0.0] * (num_r + 1)
-            new_ys[num_r] = ys[num_r]
-            for ri in range(num_r - 1, -1, -1):
-                new_ys[ri] = new_ys[ri + 1] - target_h[ri]
-        else:
-            old_mid_y = 0.5 * (ys[0] + ys[num_r])
-            total_new_h = sum(target_h)
-            new_ys = [old_mid_y - 0.5 * total_new_h]
-            for hv in target_h:
-                new_ys.append(new_ys[-1] + hv)
-
         origin_local = vert_grid[0][0].co.copy()
+        rel_pivot = linear @ (-origin_local)
+        pivot_x = xs[0] + rel_pivot.dot(grid["dir_x"])
+        pivot_y = ys[0] + rel_pivot.dot(dir_y)
+        new_xs = compute_anchored_grid_coords(xs, target_w, pivot_coord=pivot_x)
+        new_ys = compute_anchored_grid_coords(
+            ys,
+            target_h,
+            pivot_coord=pivot_y,
+            prefer_end=(num_r > 1 and dir_y.z < -0.85),
+        )
+
         step_x_local = (vert_grid[0][num_c].co - vert_grid[0][0].co) / (xs[num_c] - xs[0])
         step_y_local = (vert_grid[num_r][0].co - vert_grid[0][0].co) / (ys[num_r] - ys[0])
         for ri in range(num_r + 1):
@@ -896,7 +1113,7 @@ def resize_panel(
     strict=False,
 ):
     """
-    Resize an independent rectangular quad around its center to match trim region dimensions.
+    Resize an independent rectangular quad while keeping its Object Origin (pivot) anchored.
 
     Supports all four tile modes:
     - SINGLE: match 1x region physical size (W, H) without cuts.
@@ -948,17 +1165,22 @@ def resize_panel(
     axis_u = b.co - a.co
     axis_v = d.co - a.co
     linear = mw.to_3x3()
-    if (
-        abs((linear @ axis_u).normalized().dot((linear @ axis_v).normalized())) > 1e-4
-        or (linear @ ((c.co - d.co) - axis_u)).length > 1e-5
-    ):
+    dir_u = (linear @ axis_u).normalized()
+    dir_v = (linear @ axis_v).normalized()
+    if abs(dir_u.dot(dir_v)) > 1e-4 or (linear @ ((c.co - d.co) - axis_u)).length > 1e-5:
         return _fail("非矩形面片，已跳过自动调尺寸")
 
-    center = face.calc_center_median()
-    du = axis_u * (target_u / (2.0 * u))
-    dv = axis_v * (target_v / (2.0 * v))
-    for point, offset in zip((a, b, c, d), (-du - dv, du - dv, du + dv, -du + dv)):
-        point.co = center + offset
+    origin_local = a.co.copy()
+    rel_pivot = linear @ (-origin_local)
+    new_us = compute_anchored_grid_coords([0.0, u], [target_u], pivot_coord=rel_pivot.dot(dir_u))
+    new_vs = compute_anchored_grid_coords([0.0, v], [target_v], pivot_coord=rel_pivot.dot(dir_v))
+    step_u = axis_u / u
+    step_v = axis_v / v
+    for point, (pu, pv) in zip(
+        (a, b, c, d),
+        ((new_us[0], new_vs[0]), (new_us[1], new_vs[0]), (new_us[1], new_vs[1]), (new_us[0], new_vs[1])),
+    ):
+        point.co = origin_local + step_u * pu + step_v * pv
     return {
         "region_id": reg["id"],
         "mode": mode,
@@ -968,7 +1190,7 @@ def resize_panel(
 
 
 def size_single_panel(obj, face, reg, mw, layers):
-    """Backward-compatible strict 1x single-panel sizer around the island centre."""
+    """Backward-compatible strict 1x single-panel sizer anchored to Object Origin."""
     change, _ = resize_panel(obj, face, reg, mw, layers, resize_mode="SINGLE", strict=True)
     return change
 
@@ -1077,10 +1299,24 @@ def stage_sync(
             offsets or {},
         )
 
+    bm.faces.index_update()
     cells = {f: tile_for(f) for f in bm.faces if f in scope}
+    wrap_map = {}
+    _build_continuous_strips(
+        scope,
+        cells,
+        wrap_map,
+        layers,
+        mw,
+        tile_for,
+        anchor_mode,
+        keep_uv_in_01,
+        strip_scale_mode,
+        offsets,
+    )
     slice_seeds = set(scope)
     for axis in "UV":
-        _slice_axis(bm, cells, slice_seeds, axis, layers, mw, tile_for, report)
+        _slice_axis(bm, cells, slice_seeds, axis, layers, mw, tile_for, report, wrap_map=wrap_map)
     check_quads(bm, previous)
 
     edges = set()
@@ -1096,6 +1332,7 @@ def stage_sync(
                 uv = ensure_bmesh_uv_layer(bm, uv_layer_name)
             target = uv if uv_layer_name else bound_uv(f, layers, channels, uv)
         f[uv_key_layer] = channel_id(target.name)
+        f_wrap = wrap_map.get(f)
         map_quad_face_uv(
             f,
             reg,
@@ -1113,6 +1350,8 @@ def stage_sync(
             keep_uv_in_01=keep_uv_in_01
             or repeat == "MIRROR"
             or f[zone_layer] in (offsets or {}),
+            u_wrap_span=f_wrap[0] if f_wrap else None,
+            v_wrap_span=f_wrap[1] if f_wrap else None,
         )
         report["mapped_faces"] += 1
     report["segments"] = [tuple(obj.matrix_world @ v.co for v in e.verts) for e in edges]

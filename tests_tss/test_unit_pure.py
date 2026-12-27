@@ -314,6 +314,65 @@ class TestGapSolverAndPeriodMath(unittest.TestCase):
         self.assertAlmostEqual(val_c, 2.4, places=5)
         self.assertIn("不同固定宽度", warn_c)
 
+    def test_compute_anchored_grid_coords_and_bevel_meta(self):
+        # 1) Bottom-left pivot (0.0 == c0) -> pins start at 0.0, grows rightward
+        self.assertEqual(
+            period_mod.compute_anchored_grid_coords([0.0, 2.0], [4.0], pivot_coord=0.0),
+            [0.0, 4.0],
+        )
+        # 2) Top-right pivot (0.0 == cn) -> pins end at 0.0, grows leftward
+        self.assertEqual(
+            period_mod.compute_anchored_grid_coords([-2.0, 0.0], [4.0], pivot_coord=0.0),
+            [-4.0, 0.0],
+        )
+        # 3) Center pivot (0.0 == mid) -> symmetric resize around 0.0
+        self.assertEqual(
+            period_mod.compute_anchored_grid_coords([-1.0, 1.0], [4.0], pivot_coord=0.0),
+            [-2.0, 2.0],
+        )
+        # 4) Internal grid seam pivot (0.0 == c1) -> pins seam at 0.0
+        self.assertEqual(
+            period_mod.compute_anchored_grid_coords([-0.5, 0.0, 1.5], [0.25, 1.0], pivot_coord=0.0),
+            [-0.25, 0.0, 1.0],
+        )
+        # 5) Proportional interior pivot (t = 0.25) -> preserves pivot at 0.0
+        res_prop = period_mod.compute_anchored_grid_coords([-0.5, 1.5], [4.0], pivot_coord=0.0)
+        self.assertAlmostEqual(res_prop[0], -1.0, places=5)
+        self.assertAlmostEqual(res_prop[1], 3.0, places=5)
+        # 6) External pivot (outside [10, 12.6]) -> pins start (10.0) by default or end when prefer_end=True
+        self.assertEqual(
+            period_mod.compute_anchored_grid_coords([10.0, 12.6], [3.0], pivot_coord=0.0),
+            [10.0, 13.0],
+        )
+        self.assertEqual(
+            period_mod.compute_anchored_grid_coords([10.0, 12.6], [3.0], pivot_coord=0.0, prefer_end=True),
+            [9.6, 12.6],
+        )
+        # 7) SD 45-degree bevel edge contract normalization in ai_meta
+        lay = schema_mod.normalize_layout(
+            {
+                "version": "1.3",
+                "resolution": [2048, 2048],
+                "texel_density_px_per_m": 512.0,
+                "regions": [
+                    {
+                        "id": 1,
+                        "rect_uv": [0, 0, 1, 0.125],
+                        "ai_meta": {"bevel_edges": ["top", "BOTTOM", "top", "BOGUS"], "bevel_width_px": 12},
+                    },
+                    {"id": 2, "rect_uv": [0, 0.5, 1, 1.0]},
+                ],
+            }
+        )
+        m1 = lay["regions"][0]["ai_meta"]
+        self.assertEqual(m1["bevel_edges"], ["TOP", "BOTTOM"])
+        self.assertAlmostEqual(m1["bevel_angle_deg"], 45.0)
+        self.assertEqual(m1["bevel_width_px"], 12)
+        m2 = lay["regions"][1]["ai_meta"]
+        self.assertEqual(m2["bevel_edges"], [])
+        self.assertAlmostEqual(m2["bevel_angle_deg"], 0.0)
+        self.assertEqual(m2["bevel_width_px"], 0)
+
     def test_calibration_paint_region_clamped(self):
         try:
             import numpy as np

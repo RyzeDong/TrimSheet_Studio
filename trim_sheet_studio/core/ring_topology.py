@@ -97,10 +97,74 @@ def get_quad_frame(face, matrix_world, orient_mask=0):
     v_bl, v_br, v_tr, v_tl = [loops[i].vert for i in idx]
     e_bottom, e_right, e_top, e_left = [loops[i].edge for i in idx]
 
-    len_bottom = (w_pts[idx[1]] - w_pts[idx[0]]).length
-    len_top = (w_pts[idx[2]] - w_pts[idx[3]]).length
-    len_left = (w_pts[idx[3]] - w_pts[idx[0]]).length
-    len_right = (w_pts[idx[2]] - w_pts[idx[1]]).length
+    p_bl, p_br, p_tr, p_tl = (w_pts[i] for i in idx)
+    vec_b = p_br - p_bl
+    vec_t = p_tr - p_tl
+    vec_l = p_tl - p_bl
+    vec_r = p_tr - p_br
+    len_bottom = vec_b.length
+    len_top = vec_t.length
+    len_left = vec_l.length
+    len_right = vec_r.length
+
+    miter = None
+    if len_bottom > 1e-6 and len_top > 1e-6 and len_left > 1e-6 and len_right > 1e-6:
+        par_u = (vec_b / len_bottom).dot(vec_t / len_top) > 0.995
+        par_v = (vec_l / len_left).dot(vec_r / len_right) > 0.995
+        try_u = par_u and (not par_v or max(len_bottom, len_top) >= max(len_left, len_right))
+        try_v = par_v and not try_u
+        if try_u:
+            axis_u = (vec_b + vec_t).normalized()
+            u_bl = 0.0
+            u_br = (p_br - p_bl).dot(axis_u)
+            u_tr = (p_tr - p_bl).dot(axis_u)
+            u_tl = (p_tl - p_bl).dot(axis_u)
+            skew_u = max(abs(u_tl - u_bl), abs(u_tr - u_br))
+            if skew_u > 1e-3 * max(len_bottom, len_top) and u_br > u_bl + 1e-6 and u_tr > u_tl + 1e-6:
+                u_lo = min(u_bl, u_tl)
+                u_hi = max(u_br, u_tr)
+                span_u = u_hi - u_lo
+                perp_l = ((p_tl - p_bl) - axis_u * u_tl).length
+                perp_r = ((p_tr - p_br) - axis_u * (u_tr - u_br)).length
+                perp_v = 0.5 * (perp_l + perp_r)
+                if span_u > 1e-6 and perp_v > 1e-6:
+                    miter = {
+                        "axis": "U",
+                        "span_u": span_u,
+                        "perp_v": perp_v,
+                        "u_fracs": (
+                            (u_bl - u_lo) / span_u,
+                            (u_br - u_lo) / span_u,
+                            (u_tr - u_lo) / span_u,
+                            (u_tl - u_lo) / span_u,
+                        ),
+                    }
+        elif try_v:
+            axis_v = (vec_l + vec_r).normalized()
+            pv_bl = 0.0
+            pv_br = (p_br - p_bl).dot(axis_v)
+            pv_tr = (p_tr - p_bl).dot(axis_v)
+            pv_tl = (p_tl - p_bl).dot(axis_v)
+            skew_v = max(abs(pv_br - pv_bl), abs(pv_tr - pv_tl))
+            if skew_v > 1e-3 * max(len_left, len_right) and pv_tl > pv_bl + 1e-6 and pv_tr > pv_br + 1e-6:
+                v_lo = min(pv_bl, pv_br)
+                v_hi = max(pv_tl, pv_tr)
+                span_v = v_hi - v_lo
+                perp_b = ((p_br - p_bl) - axis_v * pv_br).length
+                perp_t = ((p_tr - p_tl) - axis_v * (pv_tr - pv_tl)).length
+                perp_u = 0.5 * (perp_b + perp_t)
+                if span_v > 1e-6 and perp_u > 1e-6:
+                    miter = {
+                        "axis": "V",
+                        "span_v": span_v,
+                        "perp_u": perp_u,
+                        "v_fracs": (
+                            (pv_bl - v_lo) / span_v,
+                            (pv_br - v_lo) / span_v,
+                            (pv_tr - v_lo) / span_v,
+                            (pv_tl - v_lo) / span_v,
+                        ),
+                    }
 
     return {
         "corners": (v_bl, v_br, v_tr, v_tl),
@@ -112,6 +176,7 @@ def get_quad_frame(face, matrix_world, orient_mask=0):
         "len_left": len_left,
         "len_right": len_right,
         "base_idx": base_idx,
+        "miter": miter,
     }
 
 

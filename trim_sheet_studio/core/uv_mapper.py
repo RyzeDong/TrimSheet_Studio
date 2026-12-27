@@ -49,8 +49,10 @@ def map_quad_face_uv(
     fit_mode="FIT_NEAREST",
     strip_scale_mode="KEEP_ASPECT",
     keep_uv_in_01=True,
+    u_wrap_span=None,
+    v_wrap_span=None,
 ):
-    """Write exact folded/tiled UV coordinates onto a single quad BMFace and record snapshot lengths."""
+    """Write exact folded/tiled/miter-projected UV coordinates onto a single quad BMFace."""
     if len(face.loops) != 4 or region is None:
         return False
 
@@ -70,55 +72,85 @@ def map_quad_face_uv(
     pw = max(0.01, float(phys_w))
     ph = max(0.01, float(phys_h))
 
+    miter = frame.get("miter")
+    u_fracs = (0.0, 1.0, 1.0, 0.0)
+    v_fracs = (0.0, 0.0, 1.0, 1.0)
+    eff_len_u = frame["len_u"]
+    eff_len_v = frame["len_v"]
+    if miter and miter.get("axis") == "U":
+        u_fracs = miter["u_fracs"]
+        eff_len_u = miter["span_u"]
+        eff_len_v = miter["perp_v"]
+    elif miter and miter.get("axis") == "V":
+        v_fracs = miter["v_fracs"]
+        eff_len_u = miter["perp_u"]
+        eff_len_v = miter["span_v"]
+
     if region.get("rules", {}).get("fixed_height") and fit_mode == "STRICT_CROP" and v_phase != (0.0, 1.0):
         strip_scale_mode = "STRICT_TD"
 
     # Texture wrap alone repeats the same direction, so mirror each cycle explicitly.
     keep_uv_in_01 = keep_uv_in_01 or repeat_mode == "MIRROR"
 
-    # Compute U bounds for this quad
+    # Compute U bounds across the 4 corners (exact rectangle for standard quads, exact trapezoid for miters)
     if (not keep_uv_in_01) and tile_mode in ("TILE_U", "TILE_UV") and full_u:
-        if strip_scale_mode == "KEEP_ASPECT" and tile_mode == "TILE_U" and not full_v and frame["len_v"] > 1e-5:
-            u_span_cycles = (frame["len_u"] / frame["len_v"]) * (ph / pw)
+        if u_wrap_span is not None:
+            wa, wb = float(u_wrap_span[0]), float(u_wrap_span[1])
         else:
-            u_span_cycles = frame["len_u"] / pw
+            if strip_scale_mode == "KEEP_ASPECT" and tile_mode == "TILE_U" and not full_v and eff_len_v > 1e-5:
+                u_span_cycles = (eff_len_u / eff_len_v) * (ph / pw)
+            else:
+                u_span_cycles = eff_len_u / pw
+            wa, wb = 0.0, u_span_cycles
         if flip_u:
-            ua, ub = u_span_cycles, 0.0
-        else:
-            ua, ub = 0.0, u_span_cycles
+            wa, wb = wb, wa
+        u_corners = tuple(wa + (wb - wa) * f for f in u_fracs)
     else:
-        ua, ub = _map_phase_to_uv_range(
-            u_phase[0], u_phase[1], u_min, u_max,
-            repeat_mode=repeat_mode, cycle_idx=u_cycle, flip=flip_u,
+        u_corners = tuple(
+            _map_phase_to_uv_range(
+                u_phase[0] + (u_phase[1] - u_phase[0]) * f,
+                u_phase[0] + (u_phase[1] - u_phase[0]) * f,
+                u_min,
+                u_max,
+                repeat_mode=repeat_mode,
+                cycle_idx=u_cycle,
+                flip=flip_u,
+            )[0]
+            for f in u_fracs
         )
 
-    # Compute V bounds for this quad
+    # Compute V bounds across the 4 corners
     if (not keep_uv_in_01) and tile_mode in ("TILE_V", "TILE_UV") and full_v:
-        if strip_scale_mode == "KEEP_ASPECT" and tile_mode == "TILE_V" and not full_u and frame["len_u"] > 1e-5:
-            v_span_cycles = (frame["len_v"] / frame["len_u"]) * (pw / ph)
+        if v_wrap_span is not None:
+            wa, wb = float(v_wrap_span[0]), float(v_wrap_span[1])
         else:
-            v_span_cycles = frame["len_v"] / ph
+            if strip_scale_mode == "KEEP_ASPECT" and tile_mode == "TILE_V" and not full_u and eff_len_u > 1e-5:
+                v_span_cycles = (eff_len_v / eff_len_u) * (pw / ph)
+            else:
+                v_span_cycles = eff_len_v / ph
+            wa, wb = 0.0, v_span_cycles
         if flip_v:
-            va, vb = v_span_cycles, 0.0
-        else:
-            va, vb = 0.0, v_span_cycles
+            wa, wb = wb, wa
+        v_corners = tuple(wa + (wb - wa) * f for f in v_fracs)
     else:
-        va, vb = _map_phase_to_uv_range(
-            v_phase[0], v_phase[1], v_min, v_max,
-            repeat_mode=repeat_mode, cycle_idx=v_cycle, flip=flip_v,
+        v_corners = tuple(
+            _map_phase_to_uv_range(
+                v_phase[0] + (v_phase[1] - v_phase[0]) * f,
+                v_phase[0] + (v_phase[1] - v_phase[0]) * f,
+                v_min,
+                v_max,
+                repeat_mode=repeat_mode,
+                cycle_idx=v_cycle,
+                flip=flip_v,
+            )[0]
+            for f in v_fracs
         )
 
     # Assign UVs to the 4 loops ordered from base_idx: (BL, BR, TR, TL)
     base_idx = frame["base_idx"]
     loops = list(face.loops)
-    uv_coords = (
-        Vector((ua, va)),  # BL
-        Vector((ub, va)),  # BR
-        Vector((ub, vb)),  # TR
-        Vector((ua, vb)),  # TL
-    )
     for k in range(4):
-        loops[(base_idx + k) % 4][uv_layer].uv = uv_coords[k]
+        loops[(base_idx + k) % 4][uv_layer].uv = Vector((u_corners[k], v_corners[k]))
 
     # Record snapshot for drift/stretch detection
     if layers.get(ATTR_FACE_SYNCED_U) is not None:

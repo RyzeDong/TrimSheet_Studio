@@ -104,24 +104,34 @@ def sampling_spans(reg, fr, mode, anchor, keep, scale, run_offset=None):
     # A shortened rigid trim crops from the bottom of its artwork at native density.
     # A taller request cannot fit without distortion and must remain diagnosable.
     phys_h = max(1e-6, float(reg["physical_size_m"][1])) if reg else 1.0
+    miter = fr.get("miter")
+    if miter and miter.get("axis") == "U":
+        eff_u = float(miter["span_u"])
+        eff_v = float(miter["perp_v"])
+    elif miter and miter.get("axis") == "V":
+        eff_u = float(miter["perp_u"])
+        eff_v = float(miter["span_v"])
+    else:
+        eff_u = float(fr["len_u"])
+        eff_v = float(fr["len_v"])
     crop_height = (
         rules.get("fixed_height")
         and mode == "STRICT_CROP"
-        and fr["len_v"] < phys_h - 1e-5
+        and eff_v < phys_h - 1e-5
     )
     if crop_height:
         scale = "STRICT_TD"
     for axis in "UV":
         if crop_height and axis == "V":
-            spans.append((0.0, fr["len_v"] / phys_h))
+            spans.append((0.0, eff_v / phys_h))
             continue
         offset = run_offset if axis == "U" else None
         period = get_face_cut_period(
-            reg, axis, keep or offset is not None, scale, fr["len_u"], fr["len_v"]
+            reg, axis, keep or offset is not None, scale, eff_u, eff_v
         )
         if offset is not None and not period:
             raise ValueError("连续铺设要求区块允许横向平铺")
-        length = fr["len_" + axis.lower()]
+        length = eff_u if axis == "U" else eff_v
         spans.append(cycle(length, period, mode, anchor, offset))
     return spans
 
@@ -352,5 +362,67 @@ def resolve_grid_axis_target(
     eff_crop = next(iter(crops)) if len(crops) == 1 else crop_mode
     k = snap_tile_count(cur, shared_p, eff_crop)
     return k * shared_p, None
+
+
+def compute_anchored_grid_coords(
+    old_coords,
+    target_spans,
+    pivot_coord=None,
+    *,
+    prefer_end=False,
+    tol=1e-3,
+):
+    """
+    Compute new 1D grid-line coordinates from `old_coords` and `target_spans` while keeping
+    the Object Origin (pivot) anchored in place so resizing never shifts a panel off its pivot.
+
+    Priority:
+    1) Pivot at start edge `c_0` -> pin `c_0` (grow forward)
+    2) Pivot at end edge `c_N` -> pin `c_N` (grow backward)
+    3) Pivot at center `(c_0 + c_N) / 2` -> symmetric resize around center
+    4) Pivot on an internal grid seam `c_k` -> pin `c_k`
+    5) Pivot strictly inside `(c_0, c_N)` -> preserve proportional pivot ratio `t`
+    6) Pivot outside `[c_0, c_N]` or None -> pin `c_N` if `prefer_end` else `c_0`
+    """
+    coords = [float(v) for v in old_coords]
+    spans = [float(s) for s in target_spans]
+    n = len(spans)
+    if len(coords) != n + 1 or n < 1:
+        raise ValueError("网格坐标与段数不匹配")
+    c0, cn = coords[0], coords[-1]
+    total_old = cn - c0
+    total_new = sum(spans)
+
+    def _from_start(start_val):
+        out = [start_val]
+        for s in spans:
+            out.append(out[-1] + s)
+        return out
+
+    def _from_end(end_val):
+        out = [0.0] * (n + 1)
+        out[n] = end_val
+        for i in range(n - 1, -1, -1):
+            out[i] = out[i + 1] - spans[i]
+        return out
+
+    if pivot_coord is not None:
+        piv = float(pivot_coord)
+        if abs(piv - c0) <= tol:
+            return _from_start(c0)
+        if abs(piv - cn) <= tol:
+            return _from_end(cn)
+        mid = 0.5 * (c0 + cn)
+        if abs(piv - mid) <= tol:
+            return _from_start(mid - 0.5 * total_new)
+        for k in range(1, n):
+            if abs(piv - coords[k]) <= tol:
+                return _from_start(coords[k] - sum(spans[:k]))
+        if c0 < piv < cn and total_old > 1e-6:
+            t = (piv - c0) / total_old
+            return _from_start(piv - t * total_new)
+
+    return _from_end(cn) if prefer_end else _from_start(c0)
+
 
 
