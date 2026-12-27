@@ -523,8 +523,10 @@ def resize_panel(
         return None, None
     if obj.data.users > 1:
         return _fail("共享网格无法自动调尺寸，已跳过并保留原尺寸")
-    if any(e[layers[ATTR_EDGE_LOCK]] or e[layers[ATTR_EDGE_STRUCTURE]] for e in face.edges):
-        return _fail("遇到锁边或结构边，已跳过自动调尺寸")
+    if any(e[layers[ATTR_EDGE_LOCK]] for e in face.edges):
+        return _fail("遇到手动锁边，已跳过自动调尺寸（可在“关联与锁边”中解除）")
+    if any(e[layers[ATTR_EDGE_STRUCTURE]] for e in face.edges):
+        return _fail("遇到条带结构边，已跳过自动调尺寸（可在“关联与锁边”中解除）")
     if any(len(p.link_edges) != 2 or len(p.link_faces) != 1 for p in face.verts):
         return _fail("面片与相邻结构相连，已跳过自动调尺寸")
     if has_active_links(obj):

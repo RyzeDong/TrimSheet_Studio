@@ -40,6 +40,9 @@ class TSS_OT_assign_region(bpy.types.Operator):
         if obj is None or obj.type != "MESH":
             self.report({"WARNING"}, "请先选中一个网格模型")
             return {"CANCELLED"}
+        if self.region_id > 0 and obj.mode != "EDIT":
+            self.report({"WARNING"}, "请在编辑模式下操作")
+            return {"CANCELLED"}
 
         props = context.scene.tss_settings
         try:
@@ -67,7 +70,10 @@ class TSS_OT_assign_region(bpy.types.Operator):
         mark_dirty(immediate=True)
         tag_redraw_all(context)
         if res.get("pending"):
-            self.report({"INFO"}, f"已预览 {res['height_m']*100:g} cm 装饰条，请点击更新模型与UV确认")
+            self.report(
+                {"INFO"},
+                f"已预览 {res['height_m']*100:g} cm 固定高度条带（确认后切分并赋材质），请点击“更新模型与UV”确认",
+            )
             return {"FINISHED"}
         if self.region_id == 0:
             self.report({"INFO"}, f"已清除 {res['assigned_faces']} 个面的区块标记")
@@ -239,6 +245,13 @@ class TSS_OT_dock_map_click(bpy.types.Operator):
             if self.select_mode or event.ctrl:
                 bpy.ops.tss.select_by_region("EXEC_DEFAULT", True, region_id=rid)
             else:
+                obj = context.active_object
+                if obj is None or obj.type != "MESH":
+                    self.report({"WARNING"}, "请先选中一个网格模型")
+                    return {"CANCELLED"}
+                if obj.mode != "EDIT":
+                    self.report({"WARNING"}, "请在编辑模式下操作")
+                    return {"CANCELLED"}
                 bpy.ops.tss.assign_region("EXEC_DEFAULT", True, region_id=rid)
             tag_redraw_all(context)
             return {"FINISHED"}

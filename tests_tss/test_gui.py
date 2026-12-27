@@ -143,7 +143,7 @@ def go():
             log(bpy.ops.ed.redo())
     elif steps == 7:
         verify(0.45, True)
-        # Verify B5 fix: left-clicking the docked Trim Map creates a proper Ctrl+Z undo step!
+        # Verify B5 + 0.6.6: left-clicking the docked Trim Map in Edit Mode assigns immediately with material & Undo!
         dock_mesh = bpy.data.meshes.new("DockUndoQuad")
         dock_mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1)], [], [(0, 1, 2, 3)])
         dock_obj = bpy.data.objects.new("DockUndoQuad", dock_mesh)
@@ -151,6 +151,8 @@ def go():
         bpy.ops.object.select_all(action="DESELECT")
         dock_obj.select_set(True)
         bpy.context.view_layer.objects.active = dock_obj
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
         with bpy.context.temp_override(window=win, area=area, region=ui):
             bpy.ops.ed.undo_push(message="Dock click base")
         x, y, X, Y = get_dock_map_rects(ui)["map"]
@@ -159,22 +161,36 @@ def go():
         for key, val in [("MOUSEMOVE", "NOTHING"), ("LEFTMOUSE", "PRESS"), ("LEFTMOUSE", "RELEASE")]:
             win.event_simulate(type=key, value=val, x=mx, y=my)
     elif steps == 8:
+        import bmesh as _bm
+
         dock_obj = bpy.data.objects["DockUndoQuad"]
-        attr = dock_obj.data.attributes.get("tss_region_id")
-        assert attr is not None and attr.data[0].value == 2, f"Dock click failed to assign #2: {attr}"
+        bm = _bm.from_edit_mesh(dock_obj.data)
+        reg_l = bm.faces.layers.int.get("tss_region_id")
+        bm.faces.ensure_lookup_table()
+        assert reg_l is not None and bm.faces[0][reg_l] == 2, f"Dock click failed to assign #2: {reg_l}"
+        assert len(dock_obj.data.materials) == 1, f"Expected immediate material on dock click: {dock_obj.data.materials}"
         with bpy.context.temp_override(window=win, area=area, region=ui):
             assert bpy.ops.ed.undo() == {"FINISHED"}
     elif steps == 9:
+        import bmesh as _bm
+
         dock_obj = bpy.data.objects["DockUndoQuad"]
-        attr = dock_obj.data.attributes.get("tss_region_id")
-        assert attr is None or attr.data[0].value == 0, f"Dock click Undo failed: {attr.data[0].value if attr else None}"
+        bm = _bm.from_edit_mesh(dock_obj.data)
+        reg_l = bm.faces.layers.int.get("tss_region_id")
+        bm.faces.ensure_lookup_table()
+        assert reg_l is None or bm.faces[0][reg_l] == 0, "Dock click Undo failed"
         log("Dock map click undo verified")
         with bpy.context.temp_override(window=win, area=area, region=ui):
             assert bpy.ops.ed.redo() == {"FINISHED"}
     elif steps == 10:
+        import bmesh as _bm
+
         dock_obj = bpy.data.objects["DockUndoQuad"]
-        attr = dock_obj.data.attributes.get("tss_region_id")
-        assert attr is not None and attr.data[0].value == 2, "Dock click Redo failed"
+        bm = _bm.from_edit_mesh(dock_obj.data)
+        reg_l = bm.faces.layers.int.get("tss_region_id")
+        bm.faces.ensure_lookup_table()
+        assert reg_l is not None and bm.faces[0][reg_l] == 2, "Dock click Redo failed"
+        bpy.ops.object.mode_set(mode="OBJECT")
         log("Dock map click redo verified")
         samples_dir = Path(os.environ.get("TSS_SAMPLES_DIR", str(root / "samples")))
         bpy.ops.wm.open_mainfile(filepath=str(samples_dir / "Building_before.blend"), load_ui=False)

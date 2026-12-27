@@ -87,14 +87,18 @@ def ensure_trim_material_for_image(img, uv_name=""):
     # 1. Prefer exact named writable material if it already uses this image
     existing = bpy.data.materials.get(preferred_name)
     if existing is not None and not existing.library and existing.node_tree:
-        if matches(_find_base_color_tex(existing.node_tree)):
+        tex = _find_base_color_tex(existing.node_tree)
+        if matches(tex):
+            existing.node_tree.nodes.active = tex
             return existing
 
     # 2. Reuse any existing writable material whose Base Color TEX_IMAGE points to `img`
     for mat in bpy.data.materials:
         if mat.library or not mat.node_tree:
             continue
-        if matches(_find_base_color_tex(mat.node_tree)):
+        tex = _find_base_color_tex(mat.node_tree)
+        if matches(tex):
+            mat.node_tree.nodes.active = tex
             return mat
 
     # 3. Create clean Principled BSDF material linked to `img`
@@ -120,6 +124,7 @@ def ensure_trim_material_for_image(img, uv_name=""):
         uv.location = (-600, 260)
         nt.links.new(uv.outputs["UV"], tex_node.inputs["Vector"])
     nt.links.new(tex_node.outputs["Color"], bsdf.inputs["Base Color"])
+    nt.nodes.active = tex_node
     return mat
 
 

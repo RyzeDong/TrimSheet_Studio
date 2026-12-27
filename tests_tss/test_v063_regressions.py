@@ -625,6 +625,81 @@ class TestV063Regressions(unittest.TestCase):
             props.auto_resize_single = False
             props.auto_resize_continuous = False
 
+    # --- 0.6.6: Remove implicit w>=10h strip heuristic, Edit Mode assign guard, immediate material, visible/unlockable lock & structure edges ---
+    def test_v066_no_sneaky_structure_cut_edit_mode_guard_and_overlay_visibility(self):
+        from trim_sheet_studio.schema.presets import get_preset_layout
+        from trim_sheet_studio.viewport import batch_cache
+
+        props = bpy.context.scene.tss_settings
+        ult = get_preset_layout("ULTIMATE_TRIM")
+        img = self.ls.generate_blockout_image(ult, image_name="V066Ultimate")["image"]
+        props.active_image = img
+        props.auto_assign_material = True
+
+        # 1) Brand-new 2x2m Plane on ULTIMATE_TRIM #4 (4.0m x 0.25m, w/h = 16):
+        #    Object Mode assign_region must CANCEL ("请在编辑模式下操作") with zero material/region mutations.
+        plane = _make_mesh_obj("V066Plane", [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)], [(0, 1, 2, 3)])
+        bpy.ops.object.select_all(action="DESELECT")
+        plane.select_set(True)
+        bpy.context.view_layer.objects.active = plane
+        self.assertEqual(plane.mode, "OBJECT")
+        self.assertEqual(bpy.ops.tss.assign_region(region_id=4), {"CANCELLED"})
+        self.assertEqual(len(plane.data.materials), 0)
+        self.assertIsNone(plane.data.attributes.get("tss_region_id"))
+
+        # 2) In Edit Mode: clicking #4 assigns material + UV IMMEDIATELY (no pending, no hidden tss_structure cut!)
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        self.assertEqual(bpy.ops.tss.assign_region(region_id=4), {"FINISHED"})
+        self.assertEqual(len(plane.data.materials), 1)
+        mat = plane.data.materials[0]
+        self.assertIsNotNone(mat.node_tree.nodes.active)
+        self.assertEqual(mat.node_tree.nodes.active.type, "TEX_IMAGE")
+        bm = bmesh.from_edit_mesh(plane.data)
+        self.assertEqual(len(bm.faces), 1)
+        struct_l = bm.edges.layers.int.get("tss_structure")
+        if struct_l is not None:
+            self.assertTrue(all(e[struct_l] == 0 for e in bm.edges))
+
+        # 3) Resizing with 适配单块尺寸 succeeds cleanly with 0 structure/lock skips!
+        props.auto_resize_single = True
+        try:
+            self.assertEqual(bpy.ops.tss.apply_trim_sync(selected_only=False), {"FINISHED"})
+        finally:
+            props.auto_resize_single = False
+        bpy.ops.object.mode_set(mode="OBJECT")
+        self.assertEqual(len(plane.data.polygons), 1)
+        self.assertAlmostEqual(plane.dimensions.x, 4.0, places=4)
+        self.assertAlmostEqual(plane.dimensions.y, 0.25, places=4)
+        self.assertTrue(self.api.check_trim_health(plane.name, image_name=img.name)["healthy"])
+
+        # 4) Explicit fixed_height=True strip still creates tss_structure edge, which is VISIBLE in 3D cache & UNLOCKABLE!
+        self.assertTrue(self.api.set_region_rules(4, {"role": "TILE_U", "fixed_height": True}, img.name)["ok"])
+        wall = _make_mesh_obj("V066StructWall", [(0, 0, 0), (2, 0, 0), (2, 0, 2), (0, 0, 2)], [(0, 1, 2, 3)])
+        r_prop = self.api.assign_faces_region(wall.name, [0], 4, image_name=img.name)
+        self.assertTrue(r_prop.get("pending"), r_prop)
+        self.assertTrue(self.api.apply_trim_sync(wall.name, image_name=img.name)["ok"])
+        self.assertEqual(len(wall.data.polygons), 2)
+
+        bpy.ops.object.select_all(action="DESELECT")
+        wall.select_set(True)
+        bpy.context.view_layer.objects.active = wall
+        cache = batch_cache.rebuild_cache_safe(bpy.context)
+        self.assertGreater(len(cache["structure_lines"]), 0, "Expected visible structure_lines in 3D cache!")
+        self.assertEqual(len(cache["lock_lines"]), 0)
+
+        # Lock an edge manually -> visible in lock_lines; UNLOCK clears BOTH tss_lock and tss_structure!
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        self.assertEqual(bpy.ops.tss.assembly(action="LOCK"), {"FINISHED"})
+        cache_locked = batch_cache.rebuild_cache_safe(bpy.context)
+        self.assertGreater(len(cache_locked["lock_lines"]), 0)
+        self.assertEqual(bpy.ops.tss.assembly(action="UNLOCK"), {"FINISHED"})
+        cache_unlocked = batch_cache.rebuild_cache_safe(bpy.context)
+        self.assertEqual(len(cache_unlocked["lock_lines"]), 0)
+        self.assertEqual(len(cache_unlocked["structure_lines"]), 0)
+        bpy.ops.object.mode_set(mode="OBJECT")
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestV063Regressions)

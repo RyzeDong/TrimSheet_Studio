@@ -146,14 +146,6 @@ class TSS_OT_rule_editor(bpy.types.Operator):
         else:
             self.layout.label(text=HINTS[self.role])
         if self.role != "FIT_LOCKED":
-            if (
-                self.role == "TILE_U"
-                and not self.fixed_height
-                and region
-                and not region.get("rules")
-                and w >= 10 * h
-            ):
-                self.layout.label(text="确认后按现有高度铺设，关闭旧版细条切分提示")
             example = {
                 "STRICT_CROP": "保留 2 块和 0.3 块",
                 "FIT_NEAREST": "缩放 2 块铺满",

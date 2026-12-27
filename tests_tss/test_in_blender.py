@@ -321,6 +321,12 @@ p2 = bm_sq.verts.new((1, 1, 0)); p3 = bm_sq.verts.new((-1, 1, 0))
 bm_sq.faces.new((p0, p1, p2, p3))
 bm_sq.to_mesh(mesh_sq); bm_sq.free()
 bpy.context.view_layer.objects.active = obj_sq
+obj_sq.select_set(True)
+
+# 0.6.6: Assigning a new region in Object Mode must refuse with CANCELLED ("请在编辑模式下操作")
+assert bpy.ops.tss.assign_region(region_id=1) == {"CANCELLED"}
+bpy.ops.object.mode_set(mode="EDIT")
+bpy.ops.mesh.select_all(action="SELECT")
 
 bpy.context.scene.tss_settings.keep_uv_in_01 = False
 bpy.context.scene.tss_settings.strip_scale_mode = "KEEP_ASPECT"
@@ -337,22 +343,29 @@ bpy.context.scene.tss_settings.strip_scale_mode = "KEEP_ASPECT"
 
 # (b) 2m x 1m panel on #8 (FIT_LOCKED): default preserves geometry & flags density;
 # enabling auto_resize_single=True keeps assign geometry-preserving (A2) and resizes on apply_trim_sync!
+bpy.ops.object.mode_set(mode="OBJECT")
 bm_sq2 = bmesh.new()
 bm_sq2.from_mesh(obj_sq.data)
 for v in bm_sq2.verts:
     if v.co.y > 0: v.co.y = 0.0  # now 2m x 1m
 bm_sq2.to_mesh(obj_sq.data); bm_sq2.free()
+bpy.ops.object.mode_set(mode="EDIT")
+bpy.ops.mesh.select_all(action="SELECT")
 assert bpy.context.scene.tss_settings.auto_resize_single is False
 assert bpy.context.scene.tss_settings.auto_resize_continuous is False
 assert bpy.ops.tss.assign_region(region_id=8) == {"FINISHED"}
+bpy.ops.object.mode_set(mode="OBJECT")
 assert abs(obj_sq.data.polygons[0].area - 2.0) < 1e-5, "Expected original 2x1m geometry preserved when resize toggles are OFF"
 h_p8_off = check_object_trim_health(obj_sq, get_layout(scene=bpy.context.scene), tolerance=0.10)
 assert (not h_p8_off["healthy"]) and h_p8_off["density_errors"] == [0], h_p8_off
 
+bpy.ops.object.mode_set(mode="EDIT")
+bpy.ops.mesh.select_all(action="SELECT")
 bpy.context.scene.tss_settings.auto_resize_single = True
 assert bpy.ops.tss.assign_region(region_id=8) == {"FINISHED"}
-assert abs(obj_sq.data.polygons[0].area - 2.0) < 1e-5, "assign_region must NOT resize before apply_trim_sync"
+assert abs(next(iter(bmesh.from_edit_mesh(obj_sq.data).faces)).calc_area() - 2.0) < 1e-5, "assign_region must NOT resize before apply_trim_sync"
 assert bpy.ops.tss.apply_trim_sync(selected_only=False) == {"FINISHED"}
+bpy.ops.object.mode_set(mode="OBJECT")
 h_p8 = check_object_trim_health(obj_sq, get_layout(scene=bpy.context.scene), tolerance=0.10)
 assert h_p8["healthy"] and abs(obj_sq.data.polygons[0].area - 1)<1e-5, h_p8
 for loop in obj_sq.data.uv_layers.active.data:
@@ -440,13 +453,19 @@ lc = bm_l.verts.new((8.0, 0.0, 0.5)); ld = bm_l.verts.new((0.0, 0.0, 0.5))
 bm_l.faces.new((la, lb, lc, ld))
 bm_l.to_mesh(mesh_long); bm_l.free()
 bpy.context.view_layer.objects.active = obj_long
+obj_long.select_set(True)
 assert len(obj_long.data.materials) == 0
 
 bpy.context.scene.tss_settings.keep_uv_in_01 = True
 bpy.context.scene.tss_settings.auto_assign_material = True
+assert bpy.ops.tss.assign_region(region_id=2) == {"CANCELLED"}
+bpy.ops.object.mode_set(mode="EDIT")
+bpy.ops.mesh.select_all(action="SELECT")
 assert bpy.ops.tss.assign_region(region_id=2) == {"FINISHED"}
-# Verify material was auto-assigned to the object & face!
+# Verify material was auto-assigned immediately to the object & face while still in Edit Mode!
 assert len(obj_long.data.materials) == 1, f"Auto-assign material failed! slots={len(obj_long.data.materials)}"
+assert next(iter(bmesh.from_edit_mesh(obj_long.data).faces)).material_index == 0
+bpy.ops.object.mode_set(mode="OBJECT")
 assert obj_long.data.polygons[0].material_index == 0
 
 # Verify preview shows upcoming cut even on full-width strip!

@@ -15,7 +15,12 @@ import time
 import bpy
 from mathutils import Vector, geometry as geom_utils
 
-from ..schema.mesh_attrs import ATTR_FACE_SHEET_ID, ATTR_FACE_REGION_ID
+from ..schema.mesh_attrs import (
+    ATTR_FACE_SHEET_ID,
+    ATTR_FACE_REGION_ID,
+    ATTR_EDGE_LOCK,
+    ATTR_EDGE_STRUCTURE,
+)
 from ..schema.layout_schema import index_regions_by_id
 from ..core.layout_service import get_layout, build_sheet_layout_map, resolve_layout_for_face
 from ..core.slice_engine import preview_trim_cuts_for_object
@@ -37,6 +42,8 @@ _CACHE = {
     "region_tris": {},
     "cut_dashes": [],
     "non_quad_lines": [],
+    "lock_lines": [],
+    "structure_lines": [],
     "issue_tris": [],
     "issue_lines": [],
     "health_report": None,
@@ -44,6 +51,8 @@ _CACHE = {
     "batches_region": [],
     "batch_cut_dashes": None,
     "batch_non_quad": None,
+    "batch_lock_lines": None,
+    "batch_structure_lines": None,
     "batch_issue_tris": None,
     "batch_issue_lines": None,
 }
@@ -65,6 +74,8 @@ def _clear_gpu_batches():
     _CACHE["batches_region"] = []
     _CACHE["batch_cut_dashes"] = None
     _CACHE["batch_non_quad"] = None
+    _CACHE["batch_lock_lines"] = None
+    _CACHE["batch_structure_lines"] = None
     _CACHE["batch_issue_tris"] = None
     _CACHE["batch_issue_lines"] = None
     _CACHE["gpu_dirty"] = False
@@ -74,6 +85,8 @@ def _clear_geometry_data():
     _CACHE["region_tris"] = {}
     _CACHE["cut_dashes"] = []
     _CACHE["non_quad_lines"] = []
+    _CACHE["lock_lines"] = []
+    _CACHE["structure_lines"] = []
     _CACHE["issue_tris"] = []
     _CACHE["issue_lines"] = []
 
@@ -106,6 +119,16 @@ def ensure_gpu_batches_compiled():
         _CACHE["batch_non_quad"] = (
             batch_for_shader(line_shader, "LINES", {"pos": _CACHE["non_quad_lines"]})
             if _CACHE["non_quad_lines"]
+            else None
+        )
+        _CACHE["batch_lock_lines"] = (
+            batch_for_shader(line_shader, "LINES", {"pos": _CACHE["lock_lines"]})
+            if _CACHE["lock_lines"]
+            else None
+        )
+        _CACHE["batch_structure_lines"] = (
+            batch_for_shader(line_shader, "LINES", {"pos": _CACHE["structure_lines"]})
+            if _CACHE["structure_lines"]
             else None
         )
         _CACHE["batch_issue_tris"] = (
@@ -197,6 +220,8 @@ def rebuild_cache_safe(context=None):
     issue_lines = []
     cut_dashes = []
     non_quad_lines = []
+    lock_lines = []
+    structure_lines = []
 
     try:
         layout = get_layout(scene=scene)
@@ -234,13 +259,32 @@ def rebuild_cache_safe(context=None):
                 for a, b in prev.get("segments", []):
                     cut_dashes.extend(_subdivide_to_dashes(a, b))
 
-        # 3. Colored ID triangles & issue warning geometry
+        # 3. Colored ID triangles, issue warnings & lock/structure edge highlights
         with bmesh_view(obj) as (bm, _is_edit):
             sheet_layer = bm.faces.layers.int.get(ATTR_FACE_SHEET_ID)
             region_layer = bm.faces.layers.int.get(ATTR_FACE_REGION_ID)
+            lock_layer = bm.edges.layers.int.get(ATTR_EDGE_LOCK)
+            struct_layer = bm.edges.layers.int.get(ATTR_EDGE_STRUCTURE)
             offset_id = 0.0018
             offset_warn = 0.0030
             region_maps = {}
+
+            if lock_layer is not None or struct_layer is not None:
+                for e in bm.edges:
+                    if e.hide:
+                        continue
+                    is_lock = lock_layer is not None and int(e[lock_layer]) != 0
+                    is_struct = struct_layer is not None and int(e[struct_layer]) != 0
+                    if not (is_lock or is_struct):
+                        continue
+                    p0 = mw @ e.verts[0].co
+                    p1 = mw @ e.verts[1].co
+                    if is_lock:
+                        lock_lines.append(p0)
+                        lock_lines.append(p1)
+                    else:
+                        structure_lines.append(p0)
+                        structure_lines.append(p1)
 
             if region_layer is not None and (props.show_id_overlay or (props.show_health_overlay and issue_set)):
                 for f_idx, f in enumerate(bm.faces):
@@ -302,6 +346,8 @@ def rebuild_cache_safe(context=None):
     _CACHE["region_tris"] = region_tris
     _CACHE["cut_dashes"] = cut_dashes
     _CACHE["non_quad_lines"] = non_quad_lines
+    _CACHE["lock_lines"] = lock_lines
+    _CACHE["structure_lines"] = structure_lines
     _CACHE["issue_tris"] = issue_tris
     _CACHE["issue_lines"] = issue_lines
     _CACHE["gpu_dirty"] = True

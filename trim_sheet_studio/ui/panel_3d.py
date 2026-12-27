@@ -29,7 +29,7 @@ class TSS_MT_assembly(bpy.types.Menu):
             ("RUN", "连续铺设（反向）"),
             ("UNRUN", "解除连续铺设"),
             ("LOCK", "锁定选中边"),
-            ("UNLOCK", "解除锁边"),
+            ("UNLOCK", "解除锁边/结构边"),
             ("RATIO", "记住选区设计比例"),
             ("RETRY", "重新同步选区所在组"),
         ):

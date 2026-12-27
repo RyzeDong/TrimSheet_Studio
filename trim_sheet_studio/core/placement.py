@@ -75,17 +75,6 @@ def propose(
 ):
     requested = height(reg)
     mw = metric_matrix(obj)
-    if requested is None and not reg.get("rules") and reg.get("tile_mode") == "TILE_U":
-        w, h = reg["physical_size_m"]
-        if (
-            w >= h * 10
-            and h > 0
-            and all(
-                len(f.verts) == 4 and get_quad_frame(f, mw)["len_v"] > 2 * h
-                for f in faces
-            )
-        ):
-            requested = h
     if requested is None:
         return None
     if not img or any(len(f.verts) != 4 for f in faces):

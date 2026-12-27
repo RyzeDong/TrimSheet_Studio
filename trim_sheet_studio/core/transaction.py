@@ -123,6 +123,8 @@ def _write(obj, bm):
             mesh.uv_layers.active = mesh.uv_layers[active_uv]
         if render_uv and render_uv in mesh.uv_layers:
             mesh.uv_layers[render_uv].active_render = True
+        mesh.update_tag()
+        obj.update_tag(refresh={"DATA"})
     finally:
         bpy.data.meshes.remove(temp)
 

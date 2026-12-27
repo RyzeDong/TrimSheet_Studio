@@ -398,11 +398,7 @@ bad_layout = ls.generate_blockout_image(
     "Legacy",
 )["image"]
 q = api.assign_faces_region(bad.name, [0], 1, image_name=bad_layout.name)
-assert q["pending"]
-api.cancel_assignment(bad.name)
-assert assign_region_to_faces(
-    bad, 1, ls.get_layout(bad_layout), [0], map_uv_immediately=False, image=bad_layout
-)["ok"]
+assert q["ok"] and not q.get("pending"), q
 h = api.apply_trim_sync(bad.name, [0], image_name=bad_layout.name, remainder_mode="STRICT_CROP")
 assert h["ok"], h
 report = api.check_trim_health(bad.name, image_name=bad_layout.name)

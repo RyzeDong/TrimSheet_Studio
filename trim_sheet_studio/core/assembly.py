@@ -14,6 +14,7 @@ from ..schema.mesh_attrs import (
     ATTR_FACE_ZONE,
     ATTR_FACE_WEIGHT,
     ATTR_EDGE_LOCK,
+    ATTR_EDGE_STRUCTURE,
     ensure_bmesh_layers,
 )
 from ..schema.layout_schema import index_regions_by_id
@@ -179,10 +180,13 @@ def apply_edge_lock_or_ratio(obj, action):
                 count += 1
         else:
             lock_layer = layers[ATTR_EDGE_LOCK]
+            struct_layer = layers[ATTR_EDGE_STRUCTURE]
             val = int(action == "LOCK")
             for e in bm.edges:
                 if e.select:
                     e[lock_layer] = val
+                    if action == "UNLOCK":
+                        e[struct_layer] = 0
                     count += 1
         if not count:
             raise ValueError("没有有效选择")

@@ -89,6 +89,16 @@ def _draw_3d_overlay():
             gpu.state.depth_test_set("NONE")
             bind_line_shader(line_shader, is_poly, (1.0, 0.82, 0.12, 0.92), 2.2, vp_size)
             cache["batch_non_quad"].draw(line_shader)
+
+        # 5. Pre-built cyan manual lock edges & magenta strip structure edges (always visible when overlays active)
+        if cache.get("batch_structure_lines") is not None:
+            gpu.state.depth_test_set("NONE")
+            bind_line_shader(line_shader, is_poly, (0.88, 0.30, 0.98, 0.92), 2.4, vp_size)
+            cache["batch_structure_lines"].draw(line_shader)
+        if cache.get("batch_lock_lines") is not None:
+            gpu.state.depth_test_set("NONE")
+            bind_line_shader(line_shader, is_poly, (0.12, 0.85, 1.0, 0.96), 2.8, vp_size)
+            cache["batch_lock_lines"].draw(line_shader)
     finally:
         gpu.state.line_width_set(1.0)
         gpu.state.depth_mask_set(prev_depth_mask)
