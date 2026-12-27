@@ -577,11 +577,13 @@ class TestV063Regressions(unittest.TestCase):
             self.assertAlmostEqual(c_uv.dimensions.z, 1.0, places=4)
             self.assertTrue(self.api.check_trim_health(c_uv.name, image_name=img.name)["healthy"])
 
-            # 5) A3 safe skip: welded wall, trapezoid, shared mesh, and mixed standalone+welded object NEVER error!
+            # 5) A3 safe skip + 0.6.7 welded coplanar grid resize:
+            #    - Coplanar 1x2 welded panels resize TOGETHER cleanly (2.6+2.0 -> 3.0+2.0 = 5.0m x 0.5m)
+            #    - Non-coplanar 3D 90-degree corner safely skips resize while standalone panel in same object resizes!
             props.auto_resize_continuous = True
             welded = _make_mesh_obj(
                 "WeldedMixed",
-                # Welded 2-face wall (2.6m x 0.8m + 2.0m x 0.8m) + disconnected standalone panel (2.6m x 0.8m)
+                # Coplanar 1x2 welded wall (2.6m x 0.8m + 2.0m x 0.8m) + disconnected standalone panel (2.6m x 0.8m)
                 [
                     (0, 0, 0), (2.6, 0, 0), (2.6, 0, 0.8), (0, 0, 0.8),
                     (4.6, 0, 0), (4.6, 0, 0.8),
@@ -592,10 +594,28 @@ class TestV063Regressions(unittest.TestCase):
             self.assertTrue(self.api.assign_faces_region(welded.name, [0, 1, 2], 2, image_name=img.name)["ok"])
             r_mix = self.api.apply_trim_sync(welded.name, image_name=img.name)
             self.assertTrue(r_mix["ok"], r_mix)
-            self.assertEqual(len(r_mix["resized"]), 1, r_mix)  # standalone panel resized!
-            self.assertEqual(len(r_mix["resize_skipped"]), 2, r_mix)  # 2 welded faces safely skipped!
-            self.assertTrue(len(r_mix["warnings"]) >= 1, r_mix)
-            self.assertGreater(r_mix["new_cut_edges"], 0)  # still sliced & updated UV!
+            self.assertEqual(len(r_mix["resized"]), 3, r_mix)  # 1x2 coplanar welded grid + standalone panel all resized!
+            self.assertEqual(len(r_mix["resize_skipped"]), 0, r_mix)
+            self.assertGreater(r_mix["new_cut_edges"], 0)
+            self.assertTrue(self.api.check_trim_health(welded.name, image_name=img.name)["healthy"])
+
+            corner_mixed = _make_mesh_obj(
+                "CornerMixed",
+                # 3D 90-degree L-corner (non-coplanar, must skip resize) + standalone panel (must resize!)
+                [
+                    (0, 0, 0), (2.6, 0, 0), (2.6, 0, 0.8), (0, 0, 0.8),
+                    (2.6, 2.0, 0), (2.6, 2.0, 0.8),
+                    (10, 0, 0), (12.6, 0, 0), (12.6, 0, 0.8), (10, 0, 0.8),
+                ],
+                [(0, 1, 2, 3), (1, 4, 5, 2), (6, 7, 8, 9)],
+            )
+            self.assertTrue(self.api.assign_faces_region(corner_mixed.name, [0, 1, 2], 2, image_name=img.name)["ok"])
+            r_cm = self.api.apply_trim_sync(corner_mixed.name, image_name=img.name)
+            self.assertTrue(r_cm["ok"], r_cm)
+            self.assertEqual(len(r_cm["resized"]), 1, r_cm)  # standalone panel resized!
+            self.assertEqual(len(r_cm["resize_skipped"]), 2, r_cm)  # 3D corner faces safely skipped!
+            self.assertTrue(len(r_cm["warnings"]) >= 1, r_cm)
+            self.assertGreater(r_cm["new_cut_edges"], 0)  # still sliced & updated UV!
 
             trap = _make_mesh_obj("TrapSkip", [(0, 0, 0), (3, 0, 0), (2.5, 0, 1.5), (0.5, 0, 1.5)], [(0, 1, 2, 3)])
             self.assertTrue(self.api.assign_faces_region(trap.name, [0], 1, image_name=img.name)["ok"])
@@ -699,6 +719,187 @@ class TestV063Regressions(unittest.TestCase):
         self.assertEqual(len(cache_unlocked["lock_lines"]), 0)
         self.assertEqual(len(cache_unlocked["structure_lines"]), 0)
         bpy.ops.object.mode_set(mode="OBJECT")
+
+    # --- 0.6.7: Coplanar welded R x C rectangular grid resize (baseboard + wall move together!) ---
+    def test_v067_welded_coplanar_grid_resize_baseboard_and_wall(self):
+        from trim_sheet_studio.schema.presets import get_preset_layout
+
+        props = bpy.context.scene.tss_settings
+        ult = get_preset_layout("ULTIMATE_TRIM")
+        img_ult = self.ls.generate_blockout_image(ult, image_name="V067Ultimate")["image"]
+
+        # Mixed widths sheet (2048px @ 512 px/m = 4m x 4m):
+        # 1: Baseboard TILE_U 1.0m x 0.25m
+        # 2: Brick Wall TILE_UV 2.0m x 2.0m
+        # 3: Fixed Window FIT_LOCKED 2.0m x 2.0m
+        # 4: Narrow Door FIT_LOCKED 1.5m x 1.0m
+        mixed_lay = {
+            "version": "1.3",
+            "resolution": [2048, 2048],
+            "texel_density_px_per_m": 512.0,
+            "regions": [
+                {"id": 1, "name": "Skirt1m", "rect_uv": [0.0, 0.0, 0.25, 0.0625], "tile_mode": "TILE_U"},
+                {"id": 2, "name": "Wall2m", "rect_uv": [0.0, 0.5, 0.5, 1.0], "tile_mode": "TILE_UV"},
+                {"id": 3, "name": "Win2m", "rect_uv": [0.5, 0.5, 1.0, 1.0], "tile_mode": "FIT_LOCKED"},
+                {"id": 4, "name": "Door15m", "rect_uv": [0.5, 0.0, 0.875, 0.25], "tile_mode": "FIT_LOCKED"},
+            ],
+        }
+        img_mix = self.ls.generate_blockout_image(mixed_lay, image_name="V067Mixed")["image"]
+
+        try:
+            # 1) Upright 2x1 welded baseboard (#4: 4x0.25m) + wall (#1: 4x1.0m), both selected:
+            #    SINGLE -> extends BOTH to 4.0m wide, floor z=0 anchored, 0.25m + 1.0m = 1.25m tall!
+            wall2 = _make_mesh_obj(
+                "V067BaseWall",
+                [(0, 0, 0), (2, 0, 0), (2, 0, 0.5), (0, 0, 0.5), (2, 0, 2.0), (0, 0, 2.0)],
+                [(0, 1, 2, 3), (3, 2, 4, 5)],
+            )
+            self.assertTrue(self.api.assign_faces_region(wall2.name, [0], 4, image_name=img_ult.name)["ok"])
+            self.assertTrue(self.api.assign_faces_region(wall2.name, [1], 1, image_name=img_ult.name)["ok"])
+            props.auto_resize_single = True
+            r1 = self.api.apply_trim_sync(wall2.name, image_name=img_ult.name)
+            self.assertTrue(r1["ok"] and len(r1["resized"]) == 2 and not r1["warnings"], r1)
+            self.assertEqual(len(wall2.data.polygons), 2)
+            bpy.context.view_layer.update()
+            zs = [v.co.z for v in wall2.data.vertices]
+            self.assertAlmostEqual(min(zs), 0.0, places=4)  # bottom edge stays planted on floor!
+            self.assertAlmostEqual(max(zs), 1.25, places=4)
+            self.assertAlmostEqual(wall2.dimensions.x, 4.0, places=4)
+            self.assertAlmostEqual(wall2.dimensions.z, 1.25, places=4)
+            self.assertTrue(self.api.check_trim_health(wall2.name, image_name=img_ult.name)["healthy"])
+
+            # Scale to 7.5m x (0.6m + 2.3m) -> CONTINUOUS snaps BOTH to 8.0m wide & slices cleanly!
+            # (#1 in ULTIMATE_TRIM is TILE_U 4.0x1.0m -> height snaps to 1.0m, total 0.25 + 1.0 = 1.25m, 2x2=4 quads)
+            for v in wall2.data.vertices:
+                v.co.x *= 7.5 / 4.0
+                if abs(v.co.z - 0.25) < 1e-4:
+                    v.co.z = 0.6
+                elif abs(v.co.z - 1.25) < 1e-4:
+                    v.co.z = 2.9
+            props.auto_resize_continuous = True
+            r2 = self.api.apply_trim_sync(wall2.name, image_name=img_ult.name)
+            self.assertTrue(r2["ok"] and len(r2["resized"]) == 2 and r2["new_cut_edges"] > 0, r2)
+            bpy.context.view_layer.update()
+            self.assertAlmostEqual(wall2.dimensions.x, 8.0, places=4)
+            self.assertAlmostEqual(wall2.dimensions.z, 1.25, places=4)  # 0.25m + 1.0m (TILE_U)
+            self.assertEqual(len(wall2.data.polygons), 4)  # 2 cols x 2 rows
+            self.assertTrue(self.api.check_trim_health(wall2.name, image_name=img_ult.name)["healthy"])
+
+            # Switching back to SINGLE dissolves autocuts and returns cleanly to 4.0 x 1.25m (2 quads)
+            props.auto_resize_single = True
+            r3 = self.api.apply_trim_sync(wall2.name, image_name=img_ult.name)
+            self.assertTrue(r3["ok"] and len(wall2.data.polygons) == 2, r3)
+            bpy.context.view_layer.update()
+            self.assertAlmostEqual(wall2.dimensions.x, 4.0, places=4)
+            self.assertAlmostEqual(wall2.dimensions.z, 1.25, places=4)
+
+            # 1b) Baseboard #4 (TILE_U 4x0.25m) + TILE_UV #9 (1x1m) at 7.5m x (0.6m + 2.3m):
+            #     CONTINUOUS snaps width to LCM(4,1)*2 = 8.0m and wall height to 2x1.0m = 2.0m (total 2.25m)!
+            wall_uv = _make_mesh_obj(
+                "V067BaseWallUV",
+                [(0, 0, 0), (7.5, 0, 0), (7.5, 0, 0.6), (0, 0, 0.6), (7.5, 0, 2.9), (0, 0, 2.9)],
+                [(0, 1, 2, 3), (3, 2, 4, 5)],
+            )
+            self.assertTrue(self.api.assign_faces_region(wall_uv.name, [0], 4, image_name=img_ult.name)["ok"])
+            self.assertTrue(self.api.assign_faces_region(wall_uv.name, [1], 9, image_name=img_ult.name)["ok"])
+            props.auto_resize_continuous = True
+            r_uv = self.api.apply_trim_sync(wall_uv.name, image_name=img_ult.name)
+            self.assertTrue(r_uv["ok"] and len(r_uv["resized"]) == 2 and not r_uv["warnings"], r_uv)
+            bpy.context.view_layer.update()
+            self.assertAlmostEqual(wall_uv.dimensions.x, 8.0, places=4)
+            self.assertAlmostEqual(wall_uv.dimensions.z, 2.25, places=4)  # 0.25m + 2x1.0m
+            self.assertTrue(self.api.check_trim_health(wall_uv.name, image_name=img_ult.name)["healthy"])
+
+            # 2) Different periods (1.0m baseboard + 2.0m wall, current width 5.3m):
+            #    CONTINUOUS uses rational LCM=2.0m -> snaps to 6.0m wide; BOTH 100% healthy!
+            diff_w = _make_mesh_obj(
+                "V067DiffWidth",
+                [(0, 0, 0), (5.3, 0, 0), (5.3, 0, 0.4), (0, 0, 0.4), (5.3, 0, 2.6), (0, 0, 2.6)],
+                [(0, 1, 2, 3), (3, 2, 4, 5)],
+            )
+            self.assertTrue(self.api.assign_faces_region(diff_w.name, [0], 1, image_name=img_mix.name)["ok"])
+            self.assertTrue(self.api.assign_faces_region(diff_w.name, [1], 2, image_name=img_mix.name)["ok"])
+            props.auto_resize_continuous = True
+            rd = self.api.apply_trim_sync(diff_w.name, image_name=img_mix.name)
+            self.assertTrue(rd["ok"] and len(rd["resized"]) == 2 and not rd["warnings"], rd)
+            bpy.context.view_layer.update()
+            self.assertAlmostEqual(diff_w.dimensions.x, 6.0, places=4)
+            self.assertAlmostEqual(diff_w.dimensions.z, 2.25, places=4)  # 0.25 + 2.0
+            self.assertTrue(self.api.check_trim_health(diff_w.name, image_name=img_mix.name)["healthy"])
+
+            # 3) Rigid governs over tiling (1.0m TILE_U baseboard + 2.0m FIT_LOCKED window -> width 2.0m!)
+            rigid_tile = _make_mesh_obj(
+                "V067RigidTile",
+                [(0, 0, 0), (3.2, 0, 0), (3.2, 0, 0.4), (0, 0, 0.4), (3.2, 0, 2.8), (0, 0, 2.8)],
+                [(0, 1, 2, 3), (3, 2, 4, 5)],
+            )
+            self.assertTrue(self.api.assign_faces_region(rigid_tile.name, [0], 1, image_name=img_mix.name)["ok"])
+            self.assertTrue(self.api.assign_faces_region(rigid_tile.name, [1], 3, image_name=img_mix.name)["ok"])
+            props.auto_resize_continuous = True
+            rrt = self.api.apply_trim_sync(rigid_tile.name, image_name=img_mix.name)
+            self.assertTrue(rrt["ok"] and not rrt["warnings"], rrt)
+            bpy.context.view_layer.update()
+            self.assertAlmostEqual(rigid_tile.dimensions.x, 2.0, places=4)
+            self.assertAlmostEqual(rigid_tile.dimensions.z, 2.25, places=4)
+            self.assertTrue(self.api.check_trim_health(rigid_tile.name, image_name=img_mix.name)["healthy"])
+
+            # 4) Partial selection: selecting ONLY baseboard on a 2x1 welded wall extends BOTH baseboard & wall width
+            #    together, keeps unselected wall's height (1.8m), and automatically re-syncs wall's UVs!
+            part_wall = _make_mesh_obj(
+                "V067PartialSel",
+                [(0, 0, 0), (2.0, 0, 0), (2.0, 0, 0.5), (0, 0, 0.5), (2.0, 0, 2.3), (0, 0, 2.3)],
+                [(0, 1, 2, 3), (3, 2, 4, 5)],
+            )
+            self.assertTrue(self.api.assign_faces_region(part_wall.name, [0], 4, image_name=img_ult.name)["ok"])
+            self.assertTrue(self.api.assign_faces_region(part_wall.name, [1], 1, image_name=img_ult.name)["ok"])
+            props.auto_resize_single = True
+            rp = self.api.apply_trim_sync(part_wall.name, face_indices=[0], image_name=img_ult.name)
+            self.assertTrue(rp["ok"] and len(rp["resized"]) == 2 and not rp["warnings"], rp)
+            bpy.context.view_layer.update()
+            self.assertAlmostEqual(part_wall.dimensions.x, 4.0, places=4)  # both extended to 4.0m!
+            self.assertAlmostEqual(part_wall.dimensions.z, 2.05, places=4)  # 0.25m + preserved 1.8m!
+
+            # 5) Conflicting rigid widths (1.5m FIT_LOCKED + 2.0m FIT_LOCKED) keeps width with warning, resizes heights!
+            conf = _make_mesh_obj(
+                "V067ConflictRigid",
+                [(0, 0, 0), (2.5, 0, 0), (2.5, 0, 0.7), (0, 0, 0.7), (2.5, 0, 2.0), (0, 0, 2.0)],
+                [(0, 1, 2, 3), (3, 2, 4, 5)],
+            )
+            self.assertTrue(self.api.assign_faces_region(conf.name, [0], 4, image_name=img_mix.name)["ok"])
+            self.assertTrue(self.api.assign_faces_region(conf.name, [1], 3, image_name=img_mix.name)["ok"])
+            props.auto_resize_single = True
+            rc = self.api.apply_trim_sync(conf.name, image_name=img_mix.name)
+            self.assertTrue(rc["ok"] and any("不同固定宽度" in w for w in rc["warnings"]), rc)
+            bpy.context.view_layer.update()
+            self.assertAlmostEqual(conf.dimensions.x, 2.5, places=4)  # preserved conflicting width
+            self.assertAlmostEqual(conf.dimensions.z, 3.0, places=4)  # 1.0m + 2.0m heights resized cleanly!
+
+            # 6) Manual edge lock STILL blocks welded grid resize, whereas internal tss_structure seam allows it!
+            bpy.ops.object.select_all(action="DESELECT")
+            wall2.select_set(True)
+            bpy.context.view_layer.objects.active = wall2
+            for v in wall2.data.vertices:
+                v.co.x *= 2.0 / 4.0  # shrink to 2.0m so resize is needed
+            bpy.ops.object.mode_set(mode="EDIT")
+            bpy.ops.mesh.select_all(action="SELECT")
+            self.assertEqual(bpy.ops.tss.assembly(action="LOCK"), {"FINISHED"})
+            bpy.ops.object.mode_set(mode="OBJECT")
+            r_lk = self.api.apply_trim_sync(wall2.name, image_name=img_ult.name)
+            self.assertTrue(r_lk["ok"] and any("手动锁边" in w for w in r_lk["warnings"]), r_lk)
+            self.assertAlmostEqual(wall2.dimensions.x, 2.0, places=4)
+
+            # 7) Non-rectangular L-shape (3 quads in an L) safely skips resize with warning
+            lshape = _make_mesh_obj(
+                "V067LShape",
+                [(0, 0, 0), (1.3, 0, 0), (2.6, 0, 0), (0, 0, 1.3), (1.3, 0, 1.3), (2.6, 0, 1.3), (0, 0, 2.6), (1.3, 0, 2.6)],
+                [(0, 1, 4, 3), (1, 2, 5, 4), (3, 4, 7, 6)],
+            )
+            self.assertTrue(self.api.assign_faces_region(lshape.name, [0, 1, 2], 2, image_name=img_mix.name)["ok"])
+            r_ls = self.api.apply_trim_sync(lshape.name, image_name=img_mix.name)
+            self.assertTrue(r_ls["ok"] and len(r_ls["resize_skipped"]) == 3 and r_ls["warnings"], r_ls)
+        finally:
+            props.auto_resize_single = False
+            props.auto_resize_continuous = False
 
 
 if __name__ == "__main__":

@@ -68,7 +68,7 @@ class TSS_OT_select_issues(bpy.types.Operator):
 class TSS_OT_fix_issues(bpy.types.Operator):
     bl_idname = "tss.fix_issues"
     bl_label = "一键修好"
-    bl_description = "按规则修复当前模型的异常面；勾选“适配单块尺寸”或“适配连续尺寸”时会同步调整独立矩形面尺寸"
+    bl_description = "按规则修复当前模型的异常面；勾选“适配单块尺寸”或“适配连续尺寸”时会同步调整矩形面或共面焊接面组尺寸"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):

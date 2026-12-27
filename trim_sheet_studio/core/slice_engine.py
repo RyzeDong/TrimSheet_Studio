@@ -26,6 +26,7 @@ from .quad_slicer import (  # re-exported for backward compatibility
     resolve_target_faces,
     check_quads,
     resize_panel,
+    resize_panel_grid,
     size_single_panel,
     stage_sync,
 )

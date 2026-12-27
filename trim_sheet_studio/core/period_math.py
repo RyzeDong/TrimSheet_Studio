@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Pure-Python texture period, cycle phase, and cut breakpoint math (zero Blender dependencies)."""
 
+from fractions import Fraction
 import math
 
 
@@ -142,6 +143,108 @@ def snap_tile_count(length, period, crop_mode="FIT_NEAREST"):
     return max(1, int(count))
 
 
+def panel_axis_specs(
+    reg,
+    len_u,
+    len_v,
+    resize_mode="NONE",
+    crop_mode="FIT_NEAREST",
+    strip_scale_mode="KEEP_ASPECT",
+    *,
+    resolved_u=None,
+    resolved_v=None,
+):
+    """
+    Return per-axis resize specs `(spec_u, spec_v)` for a face.
+
+    Each spec is a dict:
+        target: target physical length (m) for this face alone
+        is_tiling: True if this face tiles along this axis (flexible integer periods)
+        period: tiling period (m) along this axis when `is_tiling` is True, else `target`
+        crop: effective remainder crop mode for this face
+    """
+    from ..schema.rules import height as rule_height, normalize_resize_mode
+
+    mode = normalize_resize_mode(resize_mode)
+    if reg is None or mode == "NONE":
+        return (
+            {"target": float(len_u), "is_tiling": False, "period": float(len_u), "crop": crop_mode},
+            {"target": float(len_v), "is_tiling": False, "period": float(len_v), "crop": crop_mode},
+        )
+
+    pw, ph = reg.get("physical_size_m", [1.0, 1.0])
+    w = float(pw)
+    h = float(ph)
+    if min(w, h) < 1e-6:
+        return (
+            {"target": w, "is_tiling": False, "period": w, "crop": crop_mode},
+            {"target": h, "is_tiling": False, "period": h, "crop": crop_mode},
+        )
+
+    tile_mode = reg.get("tile_mode", "TILE_U")
+    rules = reg.get("rules", {}) or {}
+    eff_crop = rules.get("crop", crop_mode)
+
+    if tile_mode == "FIT_LOCKED":
+        return (
+            {"target": w, "is_tiling": False, "period": w, "crop": eff_crop},
+            {"target": h, "is_tiling": False, "period": h, "crop": eff_crop},
+        )
+
+    if tile_mode == "TILE_U":
+        target_v = h if mode == "SINGLE" else float(rule_height(reg) or h)
+        ref_v = float(resolved_v) if resolved_v is not None else target_v
+        crop_height = (
+            rules.get("fixed_height")
+            and eff_crop == "STRICT_CROP"
+            and ref_v < h - 1e-5
+        )
+        eff_scale = "STRICT_TD" if crop_height else strip_scale_mode
+        if mode == "SINGLE" and resolved_v is None:
+            period_u = w
+            target_u = w
+        else:
+            period_u = get_face_cut_period(reg, "U", True, eff_scale, len_u, ref_v) or w
+            target_u = period_u if mode == "SINGLE" else snap_tile_count(len_u, period_u, eff_crop) * period_u
+        return (
+            {"target": target_u, "is_tiling": True, "period": period_u, "crop": eff_crop},
+            {"target": target_v, "is_tiling": False, "period": target_v, "crop": eff_crop},
+        )
+
+    if tile_mode == "TILE_V":
+        target_u = w
+        ref_u = float(resolved_u) if resolved_u is not None else target_u
+        if mode == "SINGLE" and resolved_u is None:
+            period_v = h
+            target_v = h
+        else:
+            period_v = get_face_cut_period(reg, "V", True, strip_scale_mode, ref_u, len_v) or h
+            target_v = period_v if mode == "SINGLE" else snap_tile_count(len_v, period_v, eff_crop) * period_v
+        return (
+            {"target": target_u, "is_tiling": False, "period": target_u, "crop": eff_crop},
+            {"target": target_v, "is_tiling": True, "period": period_v, "crop": eff_crop},
+        )
+
+    if tile_mode == "TILE_UV":
+        if mode == "SINGLE":
+            target_u, target_v = w, h
+        else:
+            k = snap_tile_count(len_u, w, eff_crop)
+            m = snap_tile_count(len_v, h, eff_crop)
+            if k * m > 1000000:
+                raise ValueError("切线数量过大，请检查单位")
+            target_u, target_v = k * w, m * h
+        return (
+            {"target": target_u, "is_tiling": True, "period": w, "crop": eff_crop},
+            {"target": target_v, "is_tiling": True, "period": h, "crop": eff_crop},
+        )
+
+    return (
+        {"target": w, "is_tiling": False, "period": w, "crop": eff_crop},
+        {"target": h, "is_tiling": False, "period": h, "crop": eff_crop},
+    )
+
+
 def compute_target_panel_size(
     reg,
     len_u,
@@ -161,48 +264,93 @@ def compute_target_panel_size(
       * TILE_V     -> (W, m * period_v)
       * TILE_UV    -> (k * W, m * H)
     """
-    from ..schema.rules import height as rule_height, normalize_resize_mode
+    spec_u, spec_v = panel_axis_specs(
+        reg,
+        len_u,
+        len_v,
+        resize_mode=resize_mode,
+        crop_mode=crop_mode,
+        strip_scale_mode=strip_scale_mode,
+    )
+    return spec_u["target"], spec_v["target"]
 
+
+def _rational_lcm_period(periods, max_mult=4.0):
+    """Compute bounded rational LCM of positive tiling periods (e.g. 1m & 2m -> 2m, 1.5m & 2m -> 6m)."""
+    uniq = []
+    for p in sorted(float(v) for v in periods if float(v) > 1e-6):
+        if not uniq or abs(p - uniq[-1]) > 1e-4:
+            uniq.append(p)
+    if not uniq:
+        return 0.0
+    if len(uniq) == 1:
+        return uniq[0]
+    max_p = uniq[-1]
+    fracs = []
+    for p in uniq:
+        f = Fraction(p).limit_denominator(64)
+        if abs(float(f) - p) > 1e-4 * max(1.0, p):
+            return max_p
+        fracs.append(f)
+    acc = fracs[0]
+    for f in fracs[1:]:
+        acc = Fraction(math.lcm(acc.numerator, f.numerator), math.gcd(acc.denominator, f.denominator))
+        if float(acc) > max_mult * max_p + 1e-6:
+            return max_p
+    return float(acc)
+
+
+def resolve_grid_axis_target(
+    requests,
+    cur_len,
+    resize_mode="SINGLE",
+    crop_mode="FIT_NEAREST",
+    axis_label="",
+):
+    """
+    Resolve one shared column width or shared row height across welded coplanar faces.
+
+    Rules:
+    - No requests on this column/row -> preserve `cur_len` (allows partial selection to keep unselected axis height).
+    - Rigid (non-tiling) requests govern over tiling requests on the same column/row.
+      If multiple rigid requests disagree (> 0.1 mm), preserve `cur_len` with a human-readable warning.
+    - All-tiling requests:
+      * SINGLE -> max period (exact common multiple for standard 1/2/4m Trim Sheets without multi-tile blowup).
+      * CONTINUOUS -> snap `cur_len` to integer multiple of bounded rational LCM period so every course stays healthy.
+    """
+    from ..schema.rules import normalize_resize_mode
+
+    cur = float(cur_len)
+    if not requests:
+        return cur, None
     mode = normalize_resize_mode(resize_mode)
-    if reg is None or mode == "NONE":
-        return float(len_u), float(len_v)
+    if mode == "NONE":
+        return cur, None
 
-    pw, ph = reg.get("physical_size_m", [1.0, 1.0])
-    w = float(pw)
-    h = float(ph)
-    if min(w, h) < 1e-6:
-        return w, h
+    rigid = [r for r in requests if not r.get("is_tiling", False)]
+    tiling = [r for r in requests if r.get("is_tiling", False)]
 
+    if rigid:
+        lo = min(float(r["target"]) for r in rigid)
+        hi = max(float(r["target"]) for r in rigid)
+        if hi - lo <= 1e-4:
+            return 0.5 * (lo + hi), None
+        if axis_label == "X":
+            return cur, "同一列存在不同固定宽度的区块，已保留原宽度"
+        if axis_label == "Y":
+            return cur, "同一行存在不同固定高度的区块，已保留原高度"
+        return cur, "同行/列存在不同固定尺寸的区块，已保留该轴原尺寸"
+
+    periods = [float(r["period"]) for r in tiling if float(r.get("period", 0.0)) > 1e-6]
+    if not periods:
+        return max(float(r["target"]) for r in tiling), None
     if mode == "SINGLE":
-        return w, h
+        return max(periods), None
 
-    tile_mode = reg.get("tile_mode", "TILE_U")
-    rules = reg.get("rules", {}) or {}
-    eff_crop = rules.get("crop", crop_mode)
+    shared_p = _rational_lcm_period(periods)
+    crops = {r.get("crop", crop_mode) for r in tiling}
+    eff_crop = next(iter(crops)) if len(crops) == 1 else crop_mode
+    k = snap_tile_count(cur, shared_p, eff_crop)
+    return k * shared_p, None
 
-    if tile_mode == "FIT_LOCKED":
-        return w, h
-    if tile_mode == "TILE_U":
-        target_v = float(rule_height(reg) or h)
-        crop_height = (
-            rules.get("fixed_height")
-            and eff_crop == "STRICT_CROP"
-            and target_v < h - 1e-5
-        )
-        eff_scale = "STRICT_TD" if crop_height else strip_scale_mode
-        period_u = get_face_cut_period(reg, "U", True, eff_scale, len_u, target_v) or w
-        k = snap_tile_count(len_u, period_u, eff_crop)
-        return k * period_u, target_v
-    if tile_mode == "TILE_V":
-        target_u = w
-        period_v = get_face_cut_period(reg, "V", True, strip_scale_mode, target_u, len_v) or h
-        m = snap_tile_count(len_v, period_v, eff_crop)
-        return target_u, m * period_v
-    if tile_mode == "TILE_UV":
-        k = snap_tile_count(len_u, w, eff_crop)
-        m = snap_tile_count(len_v, h, eff_crop)
-        if k * m > 1000000:
-            raise ValueError("切线数量过大，请检查单位")
-        return k * w, m * h
-    return w, h
 

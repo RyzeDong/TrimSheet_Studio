@@ -258,6 +258,62 @@ class TestGapSolverAndPeriodMath(unittest.TestCase):
         self.assertEqual(period_mod.compute_target_panel_size(reg_uv, 2.6, 1.7, "CONTINUOUS", "FIT_NEAREST"), (3.0, 2.0))
         self.assertEqual(period_mod.compute_target_panel_size(reg_uv, 0.2, 0.2, "CONTINUOUS", "FIT_FLOOR"), (1.0, 1.0))
 
+    def test_resolve_grid_axis_target_welded_courses(self):
+        # Empty request preserves unselected row/column dimension
+        self.assertEqual(period_mod.resolve_grid_axis_target([], 1.75, "SINGLE"), (1.75, None))
+        # Equal periods (4m baseboard + 4m wall)
+        reqs_4 = [
+            {"target": 4.0, "is_tiling": True, "period": 4.0, "crop": "FIT_NEAREST"},
+            {"target": 4.0, "is_tiling": True, "period": 4.0, "crop": "FIT_NEAREST"},
+        ]
+        self.assertEqual(period_mod.resolve_grid_axis_target(reqs_4, 2.0, "SINGLE"), (4.0, None))
+        self.assertEqual(period_mod.resolve_grid_axis_target(reqs_4, 7.5, "CONTINUOUS"), (8.0, None))
+        # Different power-of-2 periods (1m baseboard + 2m wall -> LCM 2m)
+        reqs_1_2 = [
+            {"target": 1.0, "is_tiling": True, "period": 1.0, "crop": "FIT_NEAREST"},
+            {"target": 2.0, "is_tiling": True, "period": 2.0, "crop": "FIT_NEAREST"},
+        ]
+        self.assertEqual(period_mod.resolve_grid_axis_target(reqs_1_2, 5.3, "SINGLE"), (2.0, None))
+        self.assertEqual(period_mod.resolve_grid_axis_target(reqs_1_2, 5.3, "CONTINUOUS"), (6.0, None))
+        # Rational LCM (1.5m + 2.0m -> 6.0m in CONTINUOUS; stays 2.0m in SINGLE to avoid multi-tile blowup)
+        reqs_15_2 = [
+            {"target": 1.5, "is_tiling": True, "period": 1.5, "crop": "FIT_NEAREST"},
+            {"target": 2.0, "is_tiling": True, "period": 2.0, "crop": "FIT_NEAREST"},
+        ]
+        self.assertEqual(period_mod.resolve_grid_axis_target(reqs_15_2, 5.3, "SINGLE"), (2.0, None))
+        self.assertEqual(period_mod.resolve_grid_axis_target(reqs_15_2, 5.3, "CONTINUOUS"), (6.0, None))
+        # Rational third (1/3 m + 1.0 m -> 1.0 m)
+        reqs_third = [
+            {"target": 1.0 / 3.0, "is_tiling": True, "period": 1.0 / 3.0, "crop": "FIT_NEAREST"},
+            {"target": 1.0, "is_tiling": True, "period": 1.0, "crop": "FIT_NEAREST"},
+        ]
+        val_third, warn_third = period_mod.resolve_grid_axis_target(reqs_third, 2.7, "CONTINUOUS")
+        self.assertAlmostEqual(val_third, 3.0, places=5)
+        self.assertIsNone(warn_third)
+        # Incommensurate periods cap LCM to avoid huge blowups (fallback to max period = 1.93m)
+        reqs_weird = [
+            {"target": 1.37, "is_tiling": True, "period": 1.37, "crop": "FIT_NEAREST"},
+            {"target": 1.93, "is_tiling": True, "period": 1.93, "crop": "FIT_NEAREST"},
+        ]
+        val_weird, warn_weird = period_mod.resolve_grid_axis_target(reqs_weird, 3.8, "CONTINUOUS")
+        self.assertAlmostEqual(val_weird, 3.86, places=4)
+        self.assertIsNone(warn_weird)
+        # Rigid (FIT_LOCKED 2.0m) governs over tiling (TILE_U 4.0m)
+        reqs_rigid_tile = [
+            {"target": 4.0, "is_tiling": True, "period": 4.0, "crop": "FIT_NEAREST"},
+            {"target": 2.0, "is_tiling": False, "period": 2.0, "crop": "FIT_NEAREST"},
+        ]
+        self.assertEqual(period_mod.resolve_grid_axis_target(reqs_rigid_tile, 3.0, "CONTINUOUS"), (2.0, None))
+        self.assertEqual(period_mod.resolve_grid_axis_target(reqs_rigid_tile, 3.0, "SINGLE"), (2.0, None))
+        # Conflicting rigid widths preserve cur_len and emit warning
+        reqs_conflict = [
+            {"target": 1.5, "is_tiling": False, "period": 1.5, "crop": "FIT_NEAREST"},
+            {"target": 2.0, "is_tiling": False, "period": 2.0, "crop": "FIT_NEAREST"},
+        ]
+        val_c, warn_c = period_mod.resolve_grid_axis_target(reqs_conflict, 2.4, "SINGLE", axis_label="X")
+        self.assertAlmostEqual(val_c, 2.4, places=5)
+        self.assertIn("不同固定宽度", warn_c)
+
     def test_calibration_paint_region_clamped(self):
         try:
             import numpy as np

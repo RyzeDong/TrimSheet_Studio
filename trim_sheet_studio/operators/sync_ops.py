@@ -14,7 +14,7 @@ from ..utils.uv_compat import tag_redraw_all
 class TSS_OT_apply_trim_sync(bpy.types.Operator):
     bl_idname = "tss.apply_trim_sync"
     bl_label = "更新模型与UV"
-    bl_description = "按规则切线并对齐 UV；勾选“适配单块尺寸”或“适配连续尺寸”时会同步调整独立矩形面尺寸"
+    bl_description = "按规则切线并对齐 UV；勾选“适配单块尺寸”或“适配连续尺寸”时会同步调整矩形面或共面焊接面组尺寸"
     bl_options = {"REGISTER", "UNDO"}
 
     remainder_mode: EnumProperty(

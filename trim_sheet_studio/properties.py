@@ -465,14 +465,14 @@ class TSS_Settings(bpy.types.PropertyGroup):
 
     auto_resize_single: BoolProperty(
         name="适配单块尺寸",
-        description="自动根据贴图规定尺寸将模型调整为 1 块标准大小（不切线，适用于全部平铺类型；与“适配连续尺寸”互斥）",
+        description="自动根据贴图规定尺寸将模型调整为 1 块标准大小（支持共面焊接的相邻矩形面联动调整，如踢脚线与墙面同步伸缩；与“适配连续尺寸”互斥）",
         default=False,
         update=_on_auto_resize_single_update,
     )
 
     auto_resize_continuous: BoolProperty(
         name="适配连续尺寸",
-        description="自动根据贴图规定尺寸将模型调整为整周期连续大小并切好线（单块平铺按单块尺寸；与“适配单块尺寸”互斥）",
+        description="自动根据贴图规定尺寸将模型调整为整周期连续大小并切好线（支持共面焊接的相邻矩形面按公共周期联动调整；与“适配单块尺寸”互斥）",
         default=False,
         update=_on_auto_resize_continuous_update,
     )

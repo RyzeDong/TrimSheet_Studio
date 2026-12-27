@@ -140,7 +140,7 @@ class TSS_OT_rule_editor(bpy.types.Operator):
         elif self.role == "FIT_LOCKED" and region:
             props = getattr(getattr(context, "scene", None), "tss_settings", None)
             if props and (props.auto_resize_single or props.auto_resize_continuous):
-                self.layout.label(text=f"已开启尺寸适配：更新时独立面将以中心缩放到 {w:g} × {h:g} m", icon="FULLSCREEN_ENTER")
+                self.layout.label(text=f"已开启尺寸适配：更新时将按 {w:g} × {h:g} m 自动调整矩形面/共面焊接面", icon="FULLSCREEN_ENTER")
             else:
                 self.layout.label(text=f"保留原尺寸贴整图（需缩放到 {w:g} × {h:g} m 请勾选适配尺寸）", icon="FULLSCREEN_ENTER")
         else:
