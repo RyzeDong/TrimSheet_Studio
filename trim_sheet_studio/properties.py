@@ -582,3 +582,138 @@ class TSS_Settings(bpy.types.PropertyGroup):
         default=256,
         update=_field_update("rect_uv"),
     )
+
+    # --- Quick Modeling Panel (0.6.9: Door/Window Frame, Trim Bevel, Snap Rotate & Safe Mirror) ---
+    show_modeling_tools: BoolProperty(
+        name="展开快速建模工具",
+        description="展开/收起正交门窗框生成、Trim 倒角与对齐旋转镜像工具区",
+        default=False,
+    )
+
+    frame_type: EnumProperty(
+        name="框体",
+        description="选择 3 边 U 形门框或 4 边口字形窗框",
+        items=[
+            ("DOOR_3", "3 边门框", "左右立柱 + 顶部横梁（底部敞开）"),
+            ("WINDOW_4", "4 边窗框", "四边闭合口字形窗框/装饰框"),
+        ],
+        default="DOOR_3",
+    )
+
+    frame_corner_style: EnumProperty(
+        name="转角",
+        description="选择顽皮狗式正交矩形对接（推荐）或 45° 斜接拼角",
+        items=[
+            ("BUTT_JOINT", "正交对接", "四四方方纯矩形拼接，彻底规避 45° 斜角拉伸与切线问题（推荐）"),
+            ("MITER_45", "45° 斜接", "45° 梯形斜角焊接（适合细框、画框）"),
+        ],
+        default="BUTT_JOINT",
+    )
+
+    frame_width: FloatProperty(
+        name="宽",
+        description="门窗框整体外宽",
+        default=1.20,
+        min=0.15,
+        max=20.0,
+        subtype="DISTANCE",
+        unit="LENGTH",
+    )
+
+    frame_height: FloatProperty(
+        name="高",
+        description="门窗框整体外高",
+        default=2.20,
+        min=0.15,
+        max=20.0,
+        subtype="DISTANCE",
+        unit="LENGTH",
+    )
+
+    frame_depth: FloatProperty(
+        name="厚",
+        description="门窗框沿墙体方向的进深厚度",
+        default=0.25,
+        min=0.02,
+        max=5.0,
+        subtype="DISTANCE",
+        unit="LENGTH",
+    )
+
+    frame_snap_bar_width: BoolProperty(
+        name="带宽吸附区块",
+        description="开启后自动读取当前选中 Trim 区块的物理带宽作为边框宽（零拉伸）",
+        default=True,
+    )
+
+    frame_bar_width: FloatProperty(
+        name="框宽",
+        description="手动指定的门窗框边框宽度（关闭“带宽吸附区块”时生效）",
+        default=0.25,
+        min=0.02,
+        max=2.0,
+        subtype="DISTANCE",
+        unit="LENGTH",
+    )
+
+    frame_mullion_v: IntProperty(
+        name="竖梃",
+        description="窗框/门框内部均匀分布的竖向中梃数量",
+        default=0,
+        min=0,
+        max=4,
+    )
+
+    frame_mullion_h: IntProperty(
+        name="横梃",
+        description="窗框/门框内部均匀分布的横向中梃数量",
+        default=0,
+        min=0,
+        max=4,
+    )
+
+    frame_pivot: EnumProperty(
+        name="原点",
+        description="生成模型的物体原点位置（左下角原点与模块化尺寸适配完美配合）",
+        items=[
+            ("BOTTOM_LEFT", "左下角原点", "原点位于左下前角"),
+            ("BOTTOM_CENTER", "底边居中", "原点位于底边前中点"),
+        ],
+        default="BOTTOM_LEFT",
+    )
+
+    bevel_snap_width: BoolProperty(
+        name="宽度吸附区块",
+        description="开启后按当前选中 Trim 区块的物理带宽作为倒角面真实宽度",
+        default=True,
+    )
+
+    bevel_width_m: FloatProperty(
+        name="倒角宽",
+        description="手动指定的倒角面真实宽度（关闭“宽度吸附区块”时生效）",
+        default=0.05,
+        min=0.002,
+        max=1.0,
+        subtype="DISTANCE",
+        unit="LENGTH",
+    )
+
+    bevel_segments: IntProperty(
+        name="段数",
+        description="倒角分段数（1 段为标准 45° 斜面倒角条）",
+        default=1,
+        min=1,
+        max=8,
+    )
+
+    rotate_axis: EnumProperty(
+        name="轴",
+        description="步进对齐旋转使用的世界/局部轴向",
+        items=[
+            ("Z", "Z 轴", "绕竖直 Z 轴水平旋转（最常用）"),
+            ("X", "X 轴", "绕 X 轴翻转"),
+            ("Y", "Y 轴", "绕 Y 轴翻转"),
+        ],
+        default="Z",
+    )
+

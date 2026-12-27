@@ -124,14 +124,19 @@ def get_quad_frame(face, matrix_world, orient_mask=0):
                 u_lo = min(u_bl, u_tl)
                 u_hi = max(u_br, u_tr)
                 span_u = u_hi - u_lo
-                perp_l = ((p_tl - p_bl) - axis_u * u_tl).length
-                perp_r = ((p_tr - p_br) - axis_u * (u_tr - u_br)).length
+                perp_vec_l = (p_tl - p_bl) - axis_u * u_tl
+                perp_vec_r = (p_tr - p_br) - axis_u * (u_tr - u_br)
+                perp_l = perp_vec_l.length
+                perp_r = perp_vec_r.length
                 perp_v = 0.5 * (perp_l + perp_r)
-                if span_u > 1e-6 and perp_v > 1e-6:
+                axis_v_vec = (perp_vec_l + perp_vec_r)
+                if span_u > 1e-6 and perp_v > 1e-6 and axis_v_vec.length > 1e-6:
                     miter = {
                         "axis": "U",
                         "span_u": span_u,
                         "perp_v": perp_v,
+                        "axis_u": axis_u.copy(),
+                        "axis_v": axis_v_vec.normalized(),
                         "u_fracs": (
                             (u_bl - u_lo) / span_u,
                             (u_br - u_lo) / span_u,
@@ -150,14 +155,19 @@ def get_quad_frame(face, matrix_world, orient_mask=0):
                 v_lo = min(pv_bl, pv_br)
                 v_hi = max(pv_tl, pv_tr)
                 span_v = v_hi - v_lo
-                perp_b = ((p_br - p_bl) - axis_v * pv_br).length
-                perp_t = ((p_tr - p_tl) - axis_v * (pv_tr - pv_tl)).length
+                perp_vec_b = (p_br - p_bl) - axis_v * pv_br
+                perp_vec_t = (p_tr - p_tl) - axis_v * (pv_tr - pv_tl)
+                perp_b = perp_vec_b.length
+                perp_t = perp_vec_t.length
                 perp_u = 0.5 * (perp_b + perp_t)
-                if span_v > 1e-6 and perp_u > 1e-6:
+                axis_u_vec = (perp_vec_b + perp_vec_t)
+                if span_v > 1e-6 and perp_u > 1e-6 and axis_u_vec.length > 1e-6:
                     miter = {
                         "axis": "V",
                         "span_v": span_v,
                         "perp_u": perp_u,
+                        "axis_u": axis_u_vec.normalized(),
+                        "axis_v": axis_v.copy(),
                         "v_fracs": (
                             (pv_bl - v_lo) / span_v,
                             (pv_br - v_lo) / span_v,

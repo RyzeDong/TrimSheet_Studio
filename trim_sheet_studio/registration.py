@@ -7,7 +7,16 @@ from .properties import TSS_Settings, sync_edit_props_from_active
 from .core.layout_service import clear_layout_cache
 from .core.placement import clear_pending
 from .core.policy import register_post_publish_hook, unregister_post_publish_hook
-from .operators import rule_ops, layout_ops, assign_ops, sync_ops, health_ops, uv_canvas_ops, sheet_ops
+from .operators import (
+    rule_ops,
+    layout_ops,
+    assign_ops,
+    sync_ops,
+    health_ops,
+    uv_canvas_ops,
+    sheet_ops,
+    modeling_ops,
+)
 from .ui import panel_3d, panel_uv
 from .utils.uv_compat import tag_redraw_all
 from .viewport.batch_cache import mark_dirty, reset_cache
@@ -25,6 +34,7 @@ ALL_CLASSES = (
     *health_ops.CLASSES,
     *uv_canvas_ops.CLASSES,
     *sheet_ops.CLASSES,
+    *modeling_ops.CLASSES,
     *panel_3d.CLASSES,
     *panel_uv.CLASSES,
 )

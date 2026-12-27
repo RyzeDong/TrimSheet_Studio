@@ -49,6 +49,9 @@ attrs_mod = _load_module_direct("trim_sheet_studio.schema.mesh_attrs", PKG_ROOT 
 presets_mod = _load_module_direct("trim_sheet_studio.schema.presets", PKG_ROOT / "schema" / "presets.py")
 gap_mod = _load_module_direct("trim_sheet_studio.core.gap_solver", PKG_ROOT / "core" / "gap_solver.py")
 period_mod = _load_module_direct("trim_sheet_studio.core.period_math", PKG_ROOT / "core" / "period_math.py")
+modeling_math_mod = _load_module_direct(
+    "trim_sheet_studio.core.trim_modeling_math", PKG_ROOT / "core" / "trim_modeling_math.py"
+)
 
 
 class TestSchemaRules(unittest.TestCase):
@@ -373,6 +376,112 @@ class TestGapSolverAndPeriodMath(unittest.TestCase):
         self.assertAlmostEqual(m2["bevel_angle_deg"], 0.0)
         self.assertEqual(m2["bevel_width_px"], 0)
 
+    def test_v069_miter_redline_snap_and_frame_recipes(self):
+        # 1) Image 3 right miter: top [0, 4.3], bottom [0, 3.8], period 4.0 -> cut at 4.0/4.3 snaps to 3.8/4.3!
+        top_hi = 3.8 / 4.3
+        cuts, edge_cuts, inner_idxs = period_mod.resolve_miter_cut_positions(
+            [4.0 / 4.3], [(0.0, top_hi), (0.0, 1.0)]
+        )
+        self.assertEqual(len(cuts), 1)
+        self.assertAlmostEqual(cuts[0], top_hi, places=6)
+        self.assertEqual(inner_idxs, {0})
+        self.assertAlmostEqual(edge_cuts[0][0], 1.0, places=6)  # existing bottom inner corner vert (NO split)
+        self.assertAlmostEqual(edge_cuts[1][0], top_hi, places=6)  # exact top red-line split
+
+        # 2) Long double cut: top [0, 8.3], bottom [0, 7.8], cuts at 4.0 and 8.0 -> interior quad + red-line cap
+        cuts2, edge_cuts2, inner2 = period_mod.resolve_miter_cut_positions(
+            [4.0 / 8.3, 8.0 / 8.3], [(0.0, 7.8 / 8.3), (0.0, 1.0)]
+        )
+        self.assertEqual(len(cuts2), 2)
+        self.assertAlmostEqual(cuts2[0], 4.0 / 8.3, places=6)
+        self.assertAlmostEqual(cuts2[1], 7.8 / 8.3, places=6)
+        self.assertEqual(inner2, {1})
+        self.assertAlmostEqual(edge_cuts2[0][1], 1.0, places=6)
+
+        # 3) Left miter: top [0, 4.3], bottom [0.5, 4.3], cut at 0.3/4.3 snaps to left inner corner 0.5/4.3!
+        cuts_l, edge_cuts_l, inner_l = period_mod.resolve_miter_cut_positions(
+            [0.3 / 4.3], [(0.5 / 4.3, 1.0), (0.0, 1.0)]
+        )
+        self.assertEqual(len(cuts_l), 1)
+        self.assertAlmostEqual(cuts_l[0], 0.5 / 4.3, places=6)
+        self.assertEqual(inner_l, {0})
+        self.assertAlmostEqual(edge_cuts_l[0][0], 0.0, places=6)
+
+        # 4) Interior cut strictly inside body stays unchanged; stubby no-body miter returns empty safely
+        cuts_in, _, inner_in = period_mod.resolve_miter_cut_positions(
+            [4.0 / 5.0], [(0.0, 4.5 / 5.0), (0.0, 1.0)]
+        )
+        self.assertEqual(len(cuts_in), 1)
+        self.assertAlmostEqual(cuts_in[0], 0.8, places=6)
+        self.assertEqual(inner_in, set())
+        self.assertEqual(
+            period_mod.resolve_miter_cut_positions([0.5], [(0.6, 1.0), (0.0, 0.4)]),
+            ([], [], set()),
+        )
+
+        # 5) Strip width resolver & angle snapping
+        self.assertAlmostEqual(
+            modeling_math_mod.resolve_region_strip_width({"tile_mode": "TILE_U", "physical_size_m": [4.0, 0.25]}),
+            0.25,
+        )
+        self.assertAlmostEqual(
+            modeling_math_mod.resolve_region_strip_width({"tile_mode": "TILE_V", "physical_size_m": [0.5, 4.0]}),
+            0.5,
+        )
+        self.assertAlmostEqual(modeling_math_mod.snap_angle_deg(89.9999, 0.0), 90.0)
+        self.assertAlmostEqual(modeling_math_mod.snap_angle_deg(180.0, 90.0), -90.0)
+        self.assertAlmostEqual(modeling_math_mod.snap_angle_deg(45.0, 45.0), 90.0)
+
+        # 6) Frame recipes: positive signed volume, exact outward normals, watertight MITER_45 manifoldness
+        def _signed_volume(verts, faces):
+            vol6 = 0.0
+            for a, b, c, d in faces:
+                for i0, i1, i2 in ((a, b, c), (a, c, d)):
+                    x0, y0, z0 = verts[i0]
+                    x1, y1, z1 = verts[i1]
+                    x2, y2, z2 = verts[i2]
+                    vol6 += x0 * (y1 * z2 - z1 * y2) - y0 * (x1 * z2 - z1 * x2) + z0 * (x1 * y2 - y1 * x2)
+            return vol6 / 6.0
+
+        r_door = modeling_math_mod.build_trim_frame_recipe(
+            width_m=1.2, height_m=2.2, depth_m=0.25, bar_width_m=0.25, frame_type="DOOR_3", corner_style="BUTT_JOINT"
+        )
+        self.assertEqual(len(r_door["faces"]), 18)  # 3 solid rectangular bars * 6 faces
+        self.assertGreater(_signed_volume(r_door["verts"], r_door["faces"]), 0.2)
+        self.assertEqual(min(v[0] for v in r_door["verts"]), 0.0)
+        self.assertEqual(min(v[2] for v in r_door["verts"]), 0.0)
+
+        r_win = modeling_math_mod.build_trim_frame_recipe(
+            width_m=1.6,
+            height_m=1.8,
+            depth_m=0.25,
+            bar_width_m=0.25,
+            frame_type="WINDOW_4",
+            corner_style="BUTT_JOINT",
+            mullion_v=1,
+            mullion_h=1,
+            pivot="BOTTOM_CENTER",
+        )
+        self.assertEqual(len(r_win["faces"]), 42)  # 4 outer + 1 vertical + 2 split horizontal transoms = 7 boxes
+        self.assertAlmostEqual(min(v[0] for v in r_win["verts"]), -0.8, places=5)
+        self.assertAlmostEqual(max(v[0] for v in r_win["verts"]), 0.8, places=5)
+        self.assertGreater(_signed_volume(r_win["verts"], r_win["faces"]), 0.3)
+
+        for ft, exp_faces in (("DOOR_3", 14), ("WINDOW_4", 16)):
+            rm = modeling_math_mod.build_trim_frame_recipe(
+                width_m=1.4, height_m=2.0, depth_m=0.25, bar_width_m=0.25, frame_type=ft, corner_style="MITER_45"
+            )
+            self.assertEqual(len(rm["faces"]), exp_faces)
+            self.assertGreater(_signed_volume(rm["verts"], rm["faces"]), 0.2)
+            # Every directed half-edge in a watertight manifold has an exact reverse partner
+            half_edges = {}
+            for f in rm["faces"]:
+                for k in range(4):
+                    he = (f[k], f[(k + 1) % 4])
+                    half_edges[he] = half_edges.get(he, 0) + 1
+            self.assertTrue(all(cnt == 1 for cnt in half_edges.values()))
+            self.assertTrue(all((b, a) in half_edges for (a, b) in half_edges))
+
     def test_calibration_paint_region_clamped(self):
         try:
             import numpy as np
@@ -438,6 +547,7 @@ class TestContractsAndArchitecture(unittest.TestCase):
             PKG_ROOT / "core" / "gap_solver.py",
             PKG_ROOT / "core" / "period_math.py",
             PKG_ROOT / "core" / "calibration.py",
+            PKG_ROOT / "core" / "trim_modeling_math.py",
         ]
         forbidden = {"bpy", "bmesh", "gpu", "blf", "mathutils"}
         for path in pure_files:

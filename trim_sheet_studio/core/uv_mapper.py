@@ -163,6 +163,102 @@ def map_quad_face_uv(
     return True
 
 
+def map_miter_tri_face_uv(
+    face,
+    region,
+    layout,
+    matrix_world,
+    uv_layer,
+    layers,
+    axis_u,
+    axis_v,
+    u_phase=(0.0, 1.0),
+    v_phase=(0.0, 1.0),
+    u_cycle=0,
+    v_cycle=0,
+    repeat_mode="REPEAT",
+    fit_mode="FIT_NEAREST",
+    keep_uv_in_01=True,
+    u_wrap_span=None,
+    v_wrap_span=None,
+):
+    """Write exact distortion-free projected UVs on a 3-vert miter corner cap split at the inner corner."""
+    if len(face.loops) != 3 or region is None:
+        return False
+
+    orient_layer = layers.get(ATTR_FACE_ORIENT)
+    orient_mask = int(face[orient_layer]) if orient_layer is not None else 0
+    _rot, flip_u, flip_v = decode_orient(orient_mask)
+
+    u_min, v_min, u_max, v_max = compute_padded_rect_uv(region, layout["resolution"])
+    tile_mode = region.get("tile_mode", "TILE_U")
+    full_u = bool(region.get("full_span_u", False))
+    full_v = bool(region.get("full_span_v", False))
+    keep_uv_in_01 = keep_uv_in_01 or repeat_mode == "MIRROR"
+
+    linear = matrix_world.to_3x3()
+    loops = list(face.loops)
+    p0 = loops[0].vert.co
+    pts = [linear @ (l.vert.co - p0) for l in loops]
+    us = [p.dot(axis_u) for p in pts]
+    vs = [p.dot(axis_v) for p in pts]
+    u_lo, u_hi = min(us), max(us)
+    v_lo, v_hi = min(vs), max(vs)
+    du = max(1e-6, u_hi - u_lo)
+    dv = max(1e-6, v_hi - v_lo)
+    u_fracs = [(val - u_lo) / du for val in us]
+    v_fracs = [(val - v_lo) / dv for val in vs]
+
+    if (not keep_uv_in_01) and tile_mode in ("TILE_U", "TILE_UV") and full_u and u_wrap_span is not None:
+        wa, wb = float(u_wrap_span[0]), float(u_wrap_span[1])
+        if flip_u:
+            wa, wb = wb, wa
+        u_vals = [wa + (wb - wa) * f for f in u_fracs]
+    else:
+        u_vals = [
+            _map_phase_to_uv_range(
+                u_phase[0] + (u_phase[1] - u_phase[0]) * f,
+                u_phase[0] + (u_phase[1] - u_phase[0]) * f,
+                u_min,
+                u_max,
+                repeat_mode=repeat_mode,
+                cycle_idx=u_cycle,
+                flip=flip_u,
+            )[0]
+            for f in u_fracs
+        ]
+
+    if (not keep_uv_in_01) and tile_mode in ("TILE_V", "TILE_UV") and full_v and v_wrap_span is not None:
+        wa, wb = float(v_wrap_span[0]), float(v_wrap_span[1])
+        if flip_v:
+            wa, wb = wb, wa
+        v_vals = [wa + (wb - wa) * f for f in v_fracs]
+    else:
+        v_vals = [
+            _map_phase_to_uv_range(
+                v_phase[0] + (v_phase[1] - v_phase[0]) * f,
+                v_phase[0] + (v_phase[1] - v_phase[0]) * f,
+                v_min,
+                v_max,
+                repeat_mode=repeat_mode,
+                cycle_idx=v_cycle,
+                flip=flip_v,
+            )[0]
+            for f in v_fracs
+        ]
+
+    for loop, uu, vv in zip(loops, u_vals, v_vals):
+        loop[uv_layer].uv = Vector((uu, vv))
+
+    if layers.get(ATTR_FACE_SYNCED_U) is not None:
+        face[layers[ATTR_FACE_SYNCED_U]] = float(du)
+    if layers.get(ATTR_FACE_SYNCED_V) is not None:
+        face[layers[ATTR_FACE_SYNCED_V]] = float(dv)
+    if layers.get(ATTR_FACE_FIT_MODE) is not None:
+        face[layers[ATTR_FACE_FIT_MODE]] = int(FIT_MODE_TO_INT.get(fit_mode, 1))
+    return True
+
+
 def map_non_quad_face_uv(face, region, layout, matrix_world, uv_layer, layers):
     """Fallback planar projection into region bounds for triangles / N-gons (no slicing)."""
     if len(face.loops) < 3 or region is None:

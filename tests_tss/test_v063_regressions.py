@@ -1128,6 +1128,215 @@ class TestV063Regressions(unittest.TestCase):
             props.auto_resize_single = False
             props.auto_resize_continuous = False
 
+    def test_v069_miter_redline_cut_door_window_bevel_and_transforms(self):
+        """0.6.9: Option A inner-corner red-line miter slicing + door/window frame generator + Trim bevel + snap rotate/mirror."""
+        import bmesh
+        import math
+        from trim_sheet_studio.schema.presets import get_preset_layout
+        from trim_sheet_studio.core import layout_service as service
+
+        props = bpy.context.scene.tss_settings
+        ult_lay = get_preset_layout("ULTIMATE_TRIM")
+        img_ult = service.generate_blockout_image(ult_lay, image_name="V069Ultimate")["image"]
+        props.active_image = img_ult
+        props.active_region_id = 4  # 0.25m TILE_U strip (4.0m period)
+
+        # 1) Image 3 exact reproduction: 45-deg miter L-corner where 4.0m cycle boundary lands inside [3.8, 4.3] diagonal!
+        l_corner = _make_mesh_obj(
+            "V069MiterRedLine",
+            [
+                (0.0, 0.0, 0.0),   # 0: top-bar BL
+                (3.8, 0.0, 0.0),   # 1: inner corner (Image 3 red line x=3.8!)
+                (4.3, 0.5, 0.0),   # 2: outer top-right corner
+                (0.0, 0.5, 0.0),   # 3: top-bar TL
+                (3.8, -1.5, 0.0),  # 4: right vertical bar inner bottom
+                (4.3, -1.5, 0.0),  # 5: right vertical bar outer bottom
+            ],
+            [
+                (0, 1, 2, 3),  # horizontal trapezoid: top 4.3m, bottom 3.8m, 45° diagonal (1, 2)
+                (4, 5, 2, 1),  # welded vertical trapezoid sharing exact 45° diagonal edge (1, 2)
+            ],
+        )
+        self.assertTrue(self.api.assign_faces_region(l_corner.name, [0], 3, image_name=img_ult.name)["ok"])
+        self.assertTrue(self.api.assign_faces_region(l_corner.name, [1], 3, image_name=img_ult.name, orient=1)["ok"])
+
+        # Sync #1: period 4.0m lands in (3.8, 4.3) -> MUST NOT crash and MUST cut at exact red line x=3.8!
+        r_red = self.api.apply_trim_sync(
+            l_corner.name, image_name=img_ult.name, remainder_mode="STRICT_CROP", keep_uv_in_01=True
+        )
+        self.assertTrue(r_red["ok"] and r_red["new_cut_edges"] == 1, r_red)
+        # Expect 3 faces: left pure rectangle (4 verts), right 45° corner tri (3 verts), untouched vertical quad (4 verts)
+        vert_counts = sorted(len(p.vertices) for p in l_corner.data.polygons)
+        self.assertEqual(vert_counts, [3, 4, 4], vert_counts)
+        # 45° diagonal edge (3.8, 0) -> (4.3, 0.5) must stay 100% unsplit (no intermediate vertex on diagonal!)
+        diag_verts = [
+            v for v in l_corner.data.vertices
+            if 3.8 + 1e-3 < v.co.x < 4.3 - 1e-3 and abs((v.co.x - 3.8) - v.co.y) < 1e-3
+        ]
+        self.assertEqual(diag_verts, [], "45° diagonal edge must NOT be split!")
+        # Exact cut vertex at (3.8, 0.5, 0.0) on top edge
+        self.assertTrue(
+            any(abs(v.co.x - 3.8) < 1e-4 and abs(v.co.y - 0.5) < 1e-4 for v in l_corner.data.vertices)
+        )
+        h_red = self.api.check_trim_health(l_corner.name, image_name=img_ult.name)
+        self.assertTrue(h_red["healthy"], h_red)
+
+        # Re-sync #2 after extending outer bar to 5.0m (inner 4.5m): autocut tri dissolves back to quad & cuts at x=4.0!
+        for v in l_corner.data.vertices:
+            if v.co.x > 1.0:
+                v.co.x += 0.7
+        l_corner.data.update()
+        r_ext = self.api.apply_trim_sync(
+            l_corner.name, image_name=img_ult.name, remainder_mode="STRICT_CROP", keep_uv_in_01=True
+        )
+        self.assertTrue(r_ext["ok"] and r_ext["new_cut_edges"] == 1, r_ext)
+        self.assertEqual(sorted(len(p.vertices) for p in l_corner.data.polygons), [4, 4, 4])
+        self.assertTrue(self.api.check_trim_health(l_corner.name, image_name=img_ult.name)["healthy"])
+
+        # Re-sync back to 4.3m/3.8m and test clear_autocuts cleanly restores original 2-quad L-corner!
+        for v in l_corner.data.vertices:
+            if v.co.x > 1.0:
+                v.co.x -= 0.7
+        l_corner.data.update()
+        self.assertTrue(
+            self.api.apply_trim_sync(
+                l_corner.name, image_name=img_ult.name, remainder_mode="STRICT_CROP", keep_uv_in_01=True
+            )["ok"]
+        )
+        self.assertEqual(sorted(len(p.vertices) for p in l_corner.data.polygons), [3, 4, 4])
+        r_clr = self.api.clear_autocuts(l_corner.name)
+        self.assertTrue(r_clr["ok"] and r_clr["dissolved_edges"] == 1, r_clr)
+        self.assertEqual(sorted(len(p.vertices) for p in l_corner.data.polygons), [4, 4])
+
+        # Left miter with anchor="END": top [0, 4.3], bottom [0.5, 4.3] -> snaps cleanly to x=0.5!
+        left_m = _make_mesh_obj(
+            "V069LeftMiterRedLine",
+            [(0.5, 0.0, 0.0), (4.3, 0.0, 0.0), (4.3, 0.5, 0.0), (0.0, 0.5, 0.0)],
+            [(0, 1, 2, 3)],
+        )
+        self.assertTrue(self.api.assign_faces_region(left_m.name, [0], 3, image_name=img_ult.name)["ok"])
+        r_lm = self.api.apply_trim_sync(
+            left_m.name, image_name=img_ult.name, remainder_mode="STRICT_CROP", anchor_mode="END", keep_uv_in_01=True
+        )
+        self.assertTrue(r_lm["ok"] and r_lm["new_cut_edges"] == 1, r_lm)
+        self.assertEqual(sorted(len(p.vertices) for p in left_m.data.polygons), [3, 4])
+        self.assertTrue(self.api.check_trim_health(left_m.name, image_name=img_ult.name)["healthy"])
+
+        # 2) Orthogonal Door & Window Frame Generator (BUTT_JOINT & MITER_45)
+        bpy.context.scene.cursor.location = (2.0, -1.0, 0.0)
+        res_door = bpy.ops.tss.create_trim_frame(
+            frame_type="DOOR_3",
+            corner_style="BUTT_JOINT",
+            width_m=1.2,
+            height_m=2.2,
+            depth_m=0.25,
+            snap_bar_width=True,
+            pivot="BOTTOM_LEFT",
+            region_id=4,
+        )
+        self.assertEqual(res_door, {"FINISHED"})
+        door = bpy.context.active_object
+        self.assertTrue(door is not None and door.type == "MESH")
+        self.assertEqual(tuple(round(c, 3) for c in door.location), (2.0, -1.0, 0.0))
+        self.assertTrue(all(len(p.vertices) == 4 for p in door.data.polygons))
+        self.assertAlmostEqual(min(v.co.x for v in door.data.vertices), 0.0, places=5)
+        self.assertAlmostEqual(min(v.co.z for v in door.data.vertices), 0.0, places=5)
+        self.assertTrue(len(door.data.materials) >= 1)
+        h_door = self.api.check_trim_health(door.name, image_name=img_ult.name)
+        self.assertTrue(h_door["healthy"], h_door)
+
+        res_win = bpy.ops.tss.create_trim_frame(
+            frame_type="WINDOW_4",
+            corner_style="BUTT_JOINT",
+            width_m=1.6,
+            height_m=1.8,
+            depth_m=0.25,
+            snap_bar_width=True,
+            mullion_v=1,
+            mullion_h=1,
+            pivot="BOTTOM_CENTER",
+            region_id=4,
+        )
+        self.assertEqual(res_win, {"FINISHED"})
+        win = bpy.context.active_object
+        self.assertTrue(all(len(p.vertices) == 4 for p in win.data.polygons))
+        self.assertAlmostEqual(min(v.co.x for v in win.data.vertices), -0.8, places=5)
+        self.assertAlmostEqual(max(v.co.x for v in win.data.vertices), 0.8, places=5)
+        h_win = self.api.check_trim_health(win.name, image_name=img_ult.name)
+        self.assertTrue(h_win["healthy"], h_win)
+
+        res_miter = bpy.ops.tss.create_trim_frame(
+            frame_type="WINDOW_4",
+            corner_style="MITER_45",
+            width_m=1.5,
+            height_m=1.5,
+            depth_m=0.25,
+            snap_bar_width=True,
+            region_id=4,
+        )
+        self.assertEqual(res_miter, {"FINISHED"})
+        win_m = bpy.context.active_object
+        self.assertGreaterEqual(len(win_m.data.polygons), 16)
+        self.assertTrue(all(len(p.vertices) == 4 for p in win_m.data.polygons))
+        self.assertTrue(self.api.check_trim_health(win_m.name, image_name=img_ult.name)["healthy"])
+
+        # 3) Trim Bevel in Edit Mode: preserves adjacent wall region #1, assigns new 0.25m bevel strip to region #5
+        cube = _make_mesh_obj(
+            "V069BevelWall",
+            [
+                (0, 0, 0), (2, 0, 0), (2, 2, 0), (0, 2, 0),
+                (0, 0, 1), (2, 0, 1), (2, 2, 1), (0, 2, 1),
+            ],
+            [
+                (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7),
+                (4, 5, 6, 7), (3, 2, 1, 0),
+            ],
+        )
+        self.assertTrue(self.api.assign_faces_region(cube.name, list(range(6)), 1, image_name=img_ult.name)["ok"])
+        self.assertTrue(self.api.apply_trim_sync(cube.name, image_name=img_ult.name)["ok"])
+        bpy.context.view_layer.objects.active = cube
+        # Guard in Object Mode must cancel cleanly
+        self.assertEqual(bpy.ops.tss.trim_bevel(snap_to_region_width=True, region_id=5), {"CANCELLED"})
+
+        bpy.ops.object.mode_set(mode="EDIT")
+        bm_e = bmesh.from_edit_mesh(cube.data)
+        for v in bm_e.verts:
+            v.select = False
+        for f in bm_e.faces:
+            f.select = False
+        for e in bm_e.edges:
+            e.select = abs(e.verts[0].co.x - e.verts[1].co.x) < 1e-4 and abs(e.verts[0].co.y - e.verts[1].co.y) < 1e-4
+        bmesh.update_edit_mesh(cube.data)
+        self.assertEqual(
+            bpy.ops.tss.trim_bevel(snap_to_region_width=True, segments=1, region_id=5), {"FINISHED"}
+        )
+        bpy.ops.object.mode_set(mode="OBJECT")
+        rids = [d.value for d in cube.data.attributes["tss_region_id"].data]
+        self.assertEqual(rids.count(5), 4, rids)  # 4 vertical 45° bevel strips got region #5
+        self.assertEqual(rids.count(1), 6, rids)  # all 6 original faces preserved region #1!
+        h_bev = self.api.check_trim_health(cube.name, image_name=img_ult.name)
+        self.assertTrue(h_bev["healthy"], h_bev)
+
+        # 4) Pivot-Safe Snap Rotate & Positive-Scale Safe Mirror
+        bpy.context.view_layer.objects.active = door
+        loc_before = tuple(door.location)
+        self.assertEqual(bpy.ops.tss.snap_rotate(axis="Z", angle_deg=90.0), {"FINISHED"})
+        self.assertEqual(tuple(door.location), loc_before)
+        self.assertAlmostEqual(math.degrees(door.rotation_euler.z), 90.0, places=4)
+        self.assertEqual(bpy.ops.tss.snap_rotate(axis="Z", angle_deg=-45.0), {"FINISHED"})
+        self.assertAlmostEqual(math.degrees(door.rotation_euler.z), 45.0, places=4)
+
+        self.assertEqual(bpy.ops.tss.mirror_trim(axis="X"), {"FINISHED"})
+        self.assertEqual(tuple(round(s, 4) for s in door.scale), (1.0, 1.0, 1.0))
+        # Mirrored X coords span [-1.2, 0.0], normals remain strictly outward (signed volume > 0), health stays True!
+        self.assertAlmostEqual(min(v.co.x for v in door.data.vertices), -1.2, places=5)
+        self.assertAlmostEqual(max(v.co.x for v in door.data.vertices), 0.0, places=5)
+        bm_chk = bmesh.new()
+        bm_chk.from_mesh(door.data)
+        self.assertGreater(bm_chk.calc_volume(signed=True), 0.2)
+        bm_chk.free()
+        self.assertTrue(self.api.check_trim_health(door.name, image_name=img_ult.name)["healthy"])
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestV063Regressions)

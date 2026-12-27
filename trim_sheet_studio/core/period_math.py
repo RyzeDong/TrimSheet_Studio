@@ -425,4 +425,74 @@ def compute_anchored_grid_coords(
     return _from_end(cn) if prefer_end else _from_start(c0)
 
 
+def resolve_miter_cut_positions(raw_cuts, edge_bounds, eps=1e-5):
+    """
+    Resolve cycle cut fractions `raw_cuts` (in 0..1 of outer miter envelope) against per-edge
+    normalized bounds `edge_bounds = [(fs, fe), ...]` so cuts NEVER slice into a 45-degree
+    miter diagonal edge (Image 3 "错误位置").
+
+    Instead:
+    - Cuts strictly inside the rectangular body `(body_lo, body_hi)` stay exact interior vertical cuts.
+    - Cuts falling inside the left or right miter triangle (`t <= body_lo` or `t >= body_hi`)
+      snap cleanly to the exact inner-corner vertex (`body_lo` / `body_hi`, Image 3 red line),
+      splitting off an intact 45-degree corner triangle without creating T-junctions or N-gons.
+
+    Returns `(final_cuts, edge_cuts_t, inner_corner_indices)`:
+    - `final_cuts`: sorted deduplicated list of envelope cut fractions in `(0, 1)`.
+    - `edge_cuts_t`: per-edge cut fractions in `[0.0, 1.0]` (`0.0`/`1.0` means existing endpoint vertex).
+    - `inner_corner_indices`: set of indices in `final_cuts` that snapped to an inner corner.
+    """
+    if not raw_cuts or not edge_bounds:
+        return [], [], set()
+
+    body_lo = max(min(float(fs), float(fe)) for fs, fe in edge_bounds)
+    body_hi = min(max(float(fs), float(fe)) for fs, fe in edge_bounds)
+    if body_hi <= body_lo + 2.0 * eps:
+        return [], [], set()
+
+    snapped = []
+    for raw_t in sorted(float(x) for x in raw_cuts):
+        if raw_t <= eps or raw_t >= 1.0 - eps:
+            continue
+        is_inner = False
+        if body_lo + eps < raw_t < body_hi - eps:
+            t = raw_t
+        elif raw_t <= body_lo + eps:
+            if body_lo <= eps:
+                continue
+            t = body_lo
+            is_inner = True
+        else:
+            if 1.0 - body_hi <= eps:
+                continue
+            t = body_hi
+            is_inner = True
+        if snapped and abs(t - snapped[-1][0]) <= eps:
+            if is_inner:
+                snapped[-1] = (snapped[-1][0], True)
+            continue
+        snapped.append((t, is_inner))
+
+    if not snapped:
+        return [], [], set()
+
+    final_cuts = [t for t, _ in snapped]
+    inner_indices = {idx for idx, (_, is_in) in enumerate(snapped) if is_in}
+    edge_cuts_t = []
+    for fs, fe in edge_bounds:
+        fs_f, fe_f = float(fs), float(fe)
+        denom = fe_f - fs_f
+        per_e = []
+        for t in final_cuts:
+            et = (t - fs_f) / denom
+            if et <= eps:
+                et = 0.0
+            elif et >= 1.0 - eps:
+                et = 1.0
+            per_e.append(et)
+        edge_cuts_t.append(per_e)
+    return final_cuts, edge_cuts_t, inner_indices
+
+
+
 

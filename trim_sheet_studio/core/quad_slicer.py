@@ -9,6 +9,7 @@ Strictly lower-level than `placement.py` and `assembly.py` (zero circular import
 - Staged UV folding & sync execution on a BMesh draft
 """
 
+import math
 import bmesh
 
 from ..schema.mesh_attrs import (
@@ -40,6 +41,7 @@ from .period_math import (
     get_face_cut_period,
     panel_axis_specs,
     resolve_grid_axis_target,
+    resolve_miter_cut_positions,
 )
 from .ring_topology import (
     trace_quad_ring,
@@ -48,7 +50,7 @@ from .ring_topology import (
     phase,
     breakpoints,
 )
-from .uv_mapper import map_quad_face_uv
+from .uv_mapper import map_quad_face_uv, map_miter_tri_face_uv
 from .transaction import metric_matrix, has_active_links
 
 
@@ -243,8 +245,9 @@ def dissolve_autocut_edges_in_bm(bm, layers, target_faces=None):
                             queue.append(nf)
         rec_idx = len(comp_records)
         in_scope = any(cf in scope_faces for cf in comp)
+        was_selected = any(cf.select for cf in comp)
         attrs = {key: comp[0][layers[key]] for key in (*ALL_FACE_INT_ATTRS, *ALL_FACE_FLOAT_ATTRS)}
-        comp_records.append((attrs, in_scope))
+        comp_records.append((attrs, in_scope, was_selected))
         for cf in comp:
             for v in cf.verts:
                 vert_to_comps.setdefault(v, set()).add(rec_idx)
@@ -253,7 +256,7 @@ def dissolve_autocut_edges_in_bm(bm, layers, target_faces=None):
     count = len(edges_to_dissolve)
     bmesh.ops.dissolve_edges(bm, edges=edges_to_dissolve, use_verts=True, use_face_split=False)
 
-    # Restore TSS attributes on newly merged faces using surviving corner vertices in O(F)
+    # Restore TSS attributes and selection on newly merged faces using surviving corner vertices in O(F)
     surviving = {f for f in untouched_scope if f.is_valid}
     for f in bm.faces:
         if not f.is_valid or f in pre_existing_untouched:
@@ -266,16 +269,18 @@ def dissolve_autocut_edges_in_bm(bm, layers, target_faces=None):
             continue
         best_idx, best_score = max(votes.items(), key=lambda kv: kv[1])
         if best_score >= 3:
-            attrs, in_scope = comp_records[best_idx]
+            attrs, in_scope, was_selected = comp_records[best_idx]
             for key, value in attrs.items():
                 f[layers[key]] = value
+            if was_selected:
+                f.select = True
             if in_scope:
                 surviving.add(f)
 
     return count, surviving
 
 
-def split_ring(ring, cuts_t, layers, structural=False, edge_cuts_t=None):
+def split_ring(ring, cuts_t, layers, structural=False, edge_cuts_t=None, return_ranges=False):
     faces, edges = ring["faces"], ring["edges"]
     is_closed = ring["is_closed"]
     autocut_layer = layers[ATTR_EDGE_AUTOCUT]
@@ -291,7 +296,7 @@ def split_ring(ring, cuts_t, layers, structural=False, edge_cuts_t=None):
     num_cuts = len(cuts_t)
     per_edge = edge_cuts_t if edge_cuts_t is not None else [cuts_t] * len(edges)
     result = {}
-    # Step 1: Split each ordered edge at its per-edge cut fractions, collecting [v_1, ..., v_{k-1}]
+    # Step 1: Split each ordered edge at its per-edge cut fractions (0.0/1.0 reuse existing corner verts)
     edge_split_verts = []
     for (edge, v_start, v_end), e_cuts in zip(edges, per_edge):
         cur_edge = edge
@@ -299,6 +304,12 @@ def split_ring(ring, cuts_t, layers, structural=False, edge_cuts_t=None):
         prev_t = 0.0
         pts = []
         for t in e_cuts:
+            if t <= 1e-7:
+                pts.append(v_start)
+                continue
+            if t >= 1.0 - 1e-7:
+                pts.append(v_end)
+                continue
             rem = max(1e-6, 1.0 - prev_t)
             local_fac = max(1e-8, min(1.0 - 1e-8, (t - prev_t) / rem))
             new_edge, new_vert = bmesh.utils.edge_split(cur_edge, cur_start, local_fac)
@@ -317,38 +328,47 @@ def split_ring(ring, cuts_t, layers, structural=False, edge_cuts_t=None):
         if not orig_face.is_valid:
             continue
 
+        next_i = (i + 1) % num_edges if is_closed else i + 1
         pts_a = edge_split_verts[i]
-        pts_b = edge_split_verts[(i + 1) % num_edges] if is_closed else edge_split_verts[i + 1]
+        pts_b = edge_split_verts[next_i]
 
         cur_face = orig_face
         segment_faces = []
+        seg_ranges = []
+        prev_p = 0.0
         for j in range(num_cuts):
             va = pts_a[j]
             vb = pts_b[j]
+            if va == vb or any(vb in e.verts for e in va.link_edges):
+                continue
             nf, nl = bmesh.utils.face_split(cur_face, va, vb)
             ne = nl.edge
             ne[autocut_layer] = int(not structural)
             ne[struct_layer] = int(structural)
             ne[lock_layer] = 0
             copy_face_tss_attrs(orig_face, nf, layers)
+            nf.select = orig_face.select
 
-            if j + 1 < num_cuts:
-                next_va = pts_a[j + 1]
-                if next_va in cur_face.verts:
-                    segment_faces.append(nf)
-                else:
-                    segment_faces.append(cur_face)
-                    cur_face = nf
+            later_markers = []
+            for k in range(j + 1, num_cuts):
+                for mv in (pts_a[k], pts_b[k]):
+                    if mv not in (va, vb):
+                        later_markers.append(mv)
+                if later_markers:
+                    break
+            if not later_markers:
+                later_markers = [mv for mv in (edges[i][2], edges[next_i][2]) if mv not in (va, vb)]
+            if any(m in cur_face.verts for m in later_markers):
+                segment_faces.append(nf)
             else:
-                v_end_i = edges[i][2]
-                if v_end_i in cur_face.verts:
-                    segment_faces.append(nf)
-                    segment_faces.append(cur_face)
-                else:
-                    segment_faces.append(cur_face)
-                    segment_faces.append(nf)
+                segment_faces.append(cur_face)
+                cur_face = nf
+            seg_ranges.append((prev_p, cuts_t[j]))
+            prev_p = cuts_t[j]
 
-        result[orig_face] = segment_faces
+        segment_faces.append(cur_face)
+        seg_ranges.append((prev_p, 1.0))
+        result[orig_face] = list(zip(segment_faces, seg_ranges)) if return_ranges else segment_faces
     return result
 
 
@@ -604,18 +624,51 @@ def _build_continuous_strips(
                     cum += seg_len
 
 
-def _slice_axis(bm, cells, slice_seeds, axis, layers, mw, tile_for, report, wrap_map=None):
-    visited = set()
+def _normalize_miter_span_if_straddling(span_val, a, b, eps=1e-5):
+    """Keep a snapped 45-degree corner cap strictly inside a single 0..1 cycle at native density."""
+    start, count = float(span_val[0]), float(span_val[1])
+    lo, hi = sorted((start, start + count))
+    if math.floor(lo + eps) == math.floor(hi - eps):
+        return (start, count)
+    abs_c = abs(count)
+    if abs_c >= 1.0 - eps:
+        return (0.0, 1.0)
+    if a <= eps and b < 1.0 - eps:
+        return (1.0 - abs_c, abs_c)
+    return (0.0, abs_c)
+
+
+def _slice_axis(
+    bm,
+    cells,
+    slice_seeds,
+    axis,
+    layers,
+    mw,
+    tile_for,
+    report,
+    wrap_map=None,
+    miter_tri_frames=None,
+    visited_axes=None,
+):
+    if visited_axes is None:
+        visited_axes = set()
+    target_dim = (0 if axis == "U" else 1) if isinstance(axis, str) else int(axis)
+    axis_label = "U" if target_dim == 0 else "V"
     orient = layers[ATTR_FACE_ORIENT]
-    for f in list(slice_seeds):
-        if f in visited or not f.is_valid:
+    ordered_seeds = sorted((f for f in slice_seeds if f.is_valid), key=lambda face: face.index)
+    for f in ordered_seeds:
+        if not f.is_valid or len(f.verts) != 4 or (f, target_dim) in visited_axes:
             continue
-        ring = trace_quad_ring(f, axis, mw)
+        rot = decode_orient(f[orient])[0]
+        raw_axis = ("U" if target_dim == 0 else "V") if (rot % 2 == 0) else ("V" if target_dim == 0 else "U")
+        ring = trace_quad_ring(f, raw_axis, mw)
         if not ring:
             raise ValueError("无法识别四边面环带")
         parts = {}
-        positions = []
+        face_raw_bps = {}
         edge_bounds = [None] * len(ring["edges"])
+        miter_axes_by_face = {}
         has_miter_cut = False
         for i, face in enumerate(ring["faces"]):
             frame = get_quad_frame(face, mw, face[orient])
@@ -623,11 +676,13 @@ def _slice_axis(bm, cells, slice_seeds, axis, layers, mw, tile_for, report, wrap
             dim, forward = _aligned(frame, edge, start)
             tile = cells.get(face) or tile_for(face)
             span = tile[-1][dim]
-            parts[face] = (dim, forward, tile)
-            positions.extend(x if forward else 1.0 - x for x in breakpoints(span))
+            parts[face] = (i, dim, forward, tile)
+            visited_axes.add((face, dim))
+            face_raw_bps[face] = [x if forward else 1.0 - x for x in breakpoints(span)]
             miter = frame.get("miter")
             if miter and miter.get("axis") == ("U" if dim == 0 else "V"):
                 has_miter_cut = True
+                miter_axes_by_face[face] = (miter["axis_u"], miter["axis_v"])
                 fracs = miter["u_fracs"] if dim == 0 else miter["v_fracs"]
                 v_frac = {v: fr for v, fr in zip(frame["corners"], fracs)}
                 next_i = (i + 1) % len(ring["edges"]) if ring["is_closed"] else i + 1
@@ -639,9 +694,25 @@ def _slice_axis(bm, cells, slice_seeds, axis, layers, mw, tile_for, report, wrap
                             fs, fe = 1.0 - fs, 1.0 - fe
                         if abs(fe - fs) > 1e-6:
                             edge_bounds[e_idx] = (fs, fe)
-        visited.update(ring["faces"])
+
+        bounds = [b if b is not None else (0.0, 1.0) for b in edge_bounds]
+        num_ring_edges = len(ring["edges"])
+
+        def _face_env_bounds(face, f_idx):
+            if (not has_miter_cut) or face in miter_axes_by_face:
+                return 0.0, 1.0
+            n_idx = (f_idx + 1) % num_ring_edges if ring["is_closed"] else f_idx + 1
+            b0, b1 = bounds[f_idx], bounds[n_idx]
+            return 0.5 * (b0[0] + b1[0]), 0.5 * (b0[1] + b1[1])
+
+        positions = []
+        for face, (f_idx, _dim, _fwd, _tile) in parts.items():
+            fs, fe = _face_env_bounds(face, f_idx)
+            for rf in face_raw_bps[face]:
+                positions.append(fs + rf * (fe - fs))
+
         cuts = []
-        length = get_quad_frame(f, mw)["len_" + axis.lower()]
+        length = get_quad_frame(f, mw)["len_" + raw_axis.lower()]
         epsilon = min(1e-5, 1e-5 / max(length, 1e-6))
         for t in sorted(positions):
             if t < epsilon or 1.0 - t < epsilon:
@@ -650,38 +721,48 @@ def _slice_axis(bm, cells, slice_seeds, axis, layers, mw, tile_for, report, wrap
                 cuts.append(t)
         edge_cuts_t = None
         if cuts and has_miter_cut:
-            bounds = [b if b is not None else (0.0, 1.0) for b in edge_bounds]
-            valid_cuts = []
-            for t in cuts:
-                if all(epsilon < (t - fs) / (fe - fs) < 1.0 - epsilon for fs, fe in bounds):
-                    valid_cuts.append(t)
-            cuts = valid_cuts
-            if cuts:
-                edge_cuts_t = [[(t - fs) / (fe - fs) for t in cuts] for fs, fe in bounds]
+            cuts, edge_cuts_t, _inner_idxs = resolve_miter_cut_positions(cuts, bounds, eps=epsilon)
+            if not cuts:
+                # Stubby miter with no rectangular body (inner edge collapsed): normalize straddling span safely
+                for orig, (_fi, dim, _fwd, tile) in parts.items():
+                    if orig in miter_axes_by_face:
+                        sp_list = list(tile[-1])
+                        sp_list[dim] = _normalize_miter_span_if_straddling(sp_list[dim], 0.0, 1.0)
+                        cells[orig] = (*tile[:-1], sp_list)
         if not cuts:
             continue
         if len(cuts) > 8192 or len(bm.faces) + len(cuts) * len(parts) > 1000000:
             raise ValueError("切线数量过大，请检查单位")
         report["rings"].append(
             {
-                "axis": axis,
+                "axis": axis_label,
                 "cut_count": len(cuts),
                 "face_count": len(parts),
                 "cuts_t": cuts,
                 "ring_len_m": length,
             }
         )
-        points = [0.0] + cuts + [1.0]
-        for orig, children in split_ring(ring, cuts, layers, edge_cuts_t=edge_cuts_t).items():
-            dim, forward, tile = parts[orig]
+        split_res = split_ring(ring, cuts, layers, edge_cuts_t=edge_cuts_t, return_ranges=True)
+        for orig, child_entries in split_res.items():
+            f_idx, dim, forward, tile = parts[orig]
+            fs, fe = _face_env_bounds(orig, f_idx)
             start, count = tile[-1][dim]
             was_seed = orig in slice_seeds
             orig_wrap = wrap_map.get(orig) if wrap_map else None
-            for child, a, b in zip(children, points, points[1:]):
+            orig_miter_axes = miter_axes_by_face.get(orig)
+            for child, (a, b) in child_entries:
+                if abs(fe - fs) > 1e-6 and (fs != 0.0 or fe != 1.0):
+                    a = max(0.0, min(1.0, (a - fs) / (fe - fs)))
+                    b = max(0.0, min(1.0, (b - fs) / (fe - fs)))
                 if not forward:
                     a, b = 1.0 - b, 1.0 - a
                 spans = list(tile[-1])
-                spans[dim] = start + count * a, count * (b - a)
+                child_span = (start + count * a, count * (b - a))
+                if len(child.verts) == 3:
+                    child_span = _normalize_miter_span_if_straddling(child_span, a, b)
+                    if miter_tri_frames is not None and orig_miter_axes is not None:
+                        miter_tri_frames[child] = orig_miter_axes
+                spans[dim] = child_span
                 cells[child] = (*tile[:-1], spans)
                 if orig_wrap is not None:
                     cw = list(orig_wrap)
@@ -689,15 +770,41 @@ def _slice_axis(bm, cells, slice_seeds, axis, layers, mw, tile_for, report, wrap
                         w0, w1 = cw[dim]
                         cw[dim] = (w0 + (w1 - w0) * a, w0 + (w1 - w0) * b)
                     wrap_map[child] = cw
-                if was_seed:
+                if was_seed and len(child.verts) == 4:
                     slice_seeds.add(child)
-                visited.add(child)
-        report["new_cut_edges"] += len(cuts) * len(parts)
+                visited_axes.add((child, dim))
+        report["new_cut_edges"] += sum(max(0, len(entries) - 1) for entries in split_res.values())
 
 
-def check_quads(bm, previous):
+def non_quad_guard_map(bm, layers, allow_autocut_tris=True):
+    """Capture pre-existing non-quad faces that must remain untouched (excluding autocut miter triangles when dissolving)."""
+    autocut_layer = layers[ATTR_EDGE_AUTOCUT] if allow_autocut_tris else None
+    result = {}
+    for f in bm.faces:
+        if len(f.verts) == 4:
+            continue
+        if (
+            autocut_layer is not None
+            and len(f.verts) == 3
+            and any(int(e[autocut_layer]) == 1 for e in f.edges)
+        ):
+            continue
+        result[f] = set(f.verts)
+    return result
+
+
+def check_quads(bm, previous, allowed_miter_tris=None):
     bm.normal_update()
-    if any(len(f.verts) != 4 or f.calc_area() < 1e-12 for f in bm.faces if f not in previous):
+    allowed_tris = allowed_miter_tris or ()
+    for f in bm.faces:
+        if f in previous:
+            continue
+        if f.calc_area() < 1e-12:
+            raise ValueError("调整会产生非四边面或退化面，已取消")
+        if len(f.verts) == 4:
+            continue
+        if len(f.verts) == 3 and f in allowed_tris:
+            continue
         raise ValueError("调整会产生非四边面或退化面，已取消")
     for face, vertices in previous.items():
         if not face.is_valid or set(face.verts) != vertices:
@@ -1214,11 +1321,11 @@ def stage_sync(
     strict_resize=False,
 ):
     eff_resize_mode = normalize_resize_mode(resize_mode)
-    previous = {f: set(f.verts) for f in bm.faces if len(f.verts) != 4}
+    layers = ensure_bmesh_layers(bm)
+    previous = non_quad_guard_map(bm, layers, allow_autocut_tris=dissolve)
     if not targets or any(f in previous for f in targets):
         raise ValueError("请先选中已分配的四边面")
     mw = metric_matrix(obj)
-    layers = ensure_bmesh_layers(bm)
     channels = uv_channels(bm)
     # Batch saves can touch unrelated meshes with different UV channel names.
     # Resolve the scene default lazily, only for faces with no existing binding.
@@ -1314,13 +1421,30 @@ def stage_sync(
         strip_scale_mode,
         offsets,
     )
+    miter_tri_frames = {}
+    visited_axes = set()
     slice_seeds = set(scope)
-    for axis in "UV":
-        _slice_axis(bm, cells, slice_seeds, axis, layers, mw, tile_for, report, wrap_map=wrap_map)
-    check_quads(bm, previous)
+    for target_dim in (0, 1):
+        bm.faces.index_update()
+        _slice_axis(
+            bm,
+            cells,
+            slice_seeds,
+            target_dim,
+            layers,
+            mw,
+            tile_for,
+            report,
+            wrap_map=wrap_map,
+            miter_tri_frames=miter_tri_frames,
+            visited_axes=visited_axes,
+        )
+    check_quads(bm, previous, allowed_miter_tris=set(miter_tri_frames.keys()))
 
     edges = set()
     for f, (reg, lay, mode, repeat, spans) in cells.items():
+        if not f.is_valid:
+            continue
         edges.update(e for e in f.edges if e[autocut_layer])
         if reg is None:
             continue
@@ -1333,26 +1457,47 @@ def stage_sync(
             target = uv if uv_layer_name else bound_uv(f, layers, channels, uv)
         f[uv_key_layer] = channel_id(target.name)
         f_wrap = wrap_map.get(f)
-        map_quad_face_uv(
-            f,
-            reg,
-            lay,
-            mw,
-            target,
-            layers,
-            u_phase=u[:2],
-            v_phase=v[:2],
-            u_cycle=u[2],
-            v_cycle=v[2],
-            repeat_mode=repeat,
-            fit_mode=mode,
-            strip_scale_mode=strip_scale_mode,
-            keep_uv_in_01=keep_uv_in_01
-            or repeat == "MIRROR"
-            or f[zone_layer] in (offsets or {}),
-            u_wrap_span=f_wrap[0] if f_wrap else None,
-            v_wrap_span=f_wrap[1] if f_wrap else None,
-        )
+        eff_keep = keep_uv_in_01 or repeat == "MIRROR" or f[zone_layer] in (offsets or {})
+        if len(f.verts) == 3 and f in miter_tri_frames:
+            ax_u, ax_v = miter_tri_frames[f]
+            map_miter_tri_face_uv(
+                f,
+                reg,
+                lay,
+                mw,
+                target,
+                layers,
+                ax_u,
+                ax_v,
+                u_phase=u[:2],
+                v_phase=v[:2],
+                u_cycle=u[2],
+                v_cycle=v[2],
+                repeat_mode=repeat,
+                fit_mode=mode,
+                keep_uv_in_01=eff_keep,
+                u_wrap_span=f_wrap[0] if f_wrap else None,
+                v_wrap_span=f_wrap[1] if f_wrap else None,
+            )
+        else:
+            map_quad_face_uv(
+                f,
+                reg,
+                lay,
+                mw,
+                target,
+                layers,
+                u_phase=u[:2],
+                v_phase=v[:2],
+                u_cycle=u[2],
+                v_cycle=v[2],
+                repeat_mode=repeat,
+                fit_mode=mode,
+                strip_scale_mode=strip_scale_mode,
+                keep_uv_in_01=eff_keep,
+                u_wrap_span=f_wrap[0] if f_wrap else None,
+                v_wrap_span=f_wrap[1] if f_wrap else None,
+            )
         report["mapped_faces"] += 1
     report["segments"] = [tuple(obj.matrix_world @ v.co for v in e.verts) for e in edges]
     if not report["mapped_faces"]:

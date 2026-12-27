@@ -166,6 +166,92 @@ class TSS_PT_main_3d(bpy.types.Panel):
                 act.operator("tss.select_issues", text="选中异常面", icon="RESTRICT_SELECT_OFF")
                 act.operator("tss.fix_issues", text="一键修好", icon="FILE_REFRESH")
 
+        # --- Row 5: Collapsible Quick Modeling Tools (0.6.9: Frame Generator, Trim Bevel, Rotate & Mirror) ---
+        box_mod = ui.box()
+        hdr_mod = box_mod.row(align=True)
+        hdr_mod.prop(
+            props,
+            "show_modeling_tools",
+            text="快速建模 · 门窗框 / 倒角 / 旋转",
+            icon="TRIA_DOWN" if props.show_modeling_tools else "TRIA_RIGHT",
+            emboss=False,
+        )
+        if props.show_modeling_tools:
+            # 1) Door / Window Frame Generator
+            col_f = box_mod.column(align=True)
+            row_ft = col_f.row(align=True)
+            row_ft.prop(props, "frame_type", text="")
+            row_ft.prop(props, "frame_corner_style", text="")
+
+            row_dim = col_f.row(align=True)
+            row_dim.prop(props, "frame_width", text="宽")
+            row_dim.prop(props, "frame_height", text="高")
+            row_dim.prop(props, "frame_depth", text="厚")
+
+            row_bw = col_f.row(align=True)
+            row_bw.prop(props, "frame_snap_bar_width", text="带宽吸附区块")
+            sub_bw = row_bw.row(align=True)
+            sub_bw.enabled = not props.frame_snap_bar_width
+            sub_bw.prop(props, "frame_bar_width", text="框宽")
+
+            row_mul = col_f.row(align=True)
+            row_mul.prop(props, "frame_mullion_v", text="竖梃")
+            row_mul.prop(props, "frame_mullion_h", text="横梃")
+            row_mul.prop(props, "frame_pivot", text="")
+
+            op_frame = col_f.operator(
+                "tss.create_trim_frame",
+                text=f"生成{'窗框' if props.frame_type == 'WINDOW_4' else '门框'}（用分区 #{props.active_region_id}）",
+                icon="MOD_BUILD",
+            )
+            op_frame.frame_type = props.frame_type
+            op_frame.corner_style = props.frame_corner_style
+            op_frame.width_m = props.frame_width
+            op_frame.height_m = props.frame_height
+            op_frame.depth_m = props.frame_depth
+            op_frame.snap_bar_width = props.frame_snap_bar_width
+            op_frame.bar_width_m = props.frame_bar_width
+            op_frame.mullion_v = props.frame_mullion_v
+            op_frame.mullion_h = props.frame_mullion_h
+            op_frame.pivot = props.frame_pivot
+            op_frame.region_id = props.active_region_id
+
+            box_mod.separator(factor=0.4)
+
+            # 2) Trim Bevel (Edit Mode selected edges)
+            col_b = box_mod.column(align=True)
+            row_bopt = col_b.row(align=True)
+            row_bopt.prop(props, "bevel_snap_width", text="倒角吸附区块")
+            sub_b = row_bopt.row(align=True)
+            sub_b.enabled = not props.bevel_snap_width
+            sub_b.prop(props, "bevel_width_m", text="宽")
+            row_bopt.prop(props, "bevel_segments", text="段")
+            op_bev = col_b.operator(
+                "tss.trim_bevel",
+                text=f"Trim 倒角（新面赋分区 #{props.active_region_id}）",
+                icon="MOD_BEVEL",
+            )
+            op_bev.snap_to_region_width = props.bevel_snap_width
+            op_bev.width_m = props.bevel_width_m
+            op_bev.segments = props.bevel_segments
+            op_bev.region_id = props.active_region_id
+
+            box_mod.separator(factor=0.4)
+
+            # 3) Pivot-Safe Snap Rotate & Positive-Scale Mirror
+            col_t = box_mod.column(align=True)
+            row_rot = col_t.row(align=True)
+            row_rot.prop(props, "rotate_axis", text="")
+            for ang, lbl in ((-90.0, "-90°"), (90.0, "+90°"), (-45.0, "-45°"), (45.0, "+45°")):
+                op_r = row_rot.operator("tss.snap_rotate", text=lbl)
+                op_r.axis = props.rotate_axis
+                op_r.angle_deg = ang
+
+            row_mir = col_t.row(align=True)
+            for ax, lbl in (("X", "镜像 X"), ("Y", "镜像 Y"), ("Z", "镜像 Z")):
+                op_m = row_mir.operator("tss.mirror_trim", text=lbl, icon="MOD_MIRROR")
+                op_m.axis = ax
+
         # --- Exact Embedded Placeholder for the Visual Trim Map ---
         if props.show_docked_map:
             region = getattr(context, "region", None)

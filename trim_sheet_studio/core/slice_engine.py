@@ -25,6 +25,7 @@ from .quad_slicer import (  # re-exported for backward compatibility
     split_ring,
     resolve_target_faces,
     check_quads,
+    non_quad_guard_map,
     resize_panel,
     resize_panel_grid,
     size_single_panel,
@@ -152,7 +153,7 @@ def clear_autocuts_on_object(obj, face_indices=None):
     try:
         with draft(obj) as bm:
             layers = ensure_bmesh_layers(bm)
-            previous = {f: set(f.verts) for f in bm.faces if len(f.verts) != 4}
+            previous = non_quad_guard_map(bm, layers, allow_autocut_tris=True)
             faces = None
             if face_indices is not None:
                 indices = set(face_indices)
