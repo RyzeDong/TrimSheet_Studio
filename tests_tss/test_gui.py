@@ -113,6 +113,9 @@ def go():
         )
         sys.setprofile(profile)
         log((ui.active_panel_category, DOCK_STATE["tab_active"], ui.as_pointer()))
+        assert hasattr(bpy.types, "TSS_PT_modeling_3d"), "Missing independent Quick Modeling sub-panel"
+        assert getattr(bpy.types.TSS_PT_modeling_3d, "bl_order", 0) > getattr(bpy.types.TSS_PT_main_3d, "bl_order", 0)
+        assert "DEFAULT_CLOSED" in getattr(bpy.types.TSS_PT_modeling_3d, "bl_options", set())
         screen("panel")
         x, y, X, Y = get_dock_map_rects(ui)["map"]
         mx = int(ui.x + (x + X) / 2)

@@ -289,6 +289,76 @@ def check_object_trim_health(
                             degenerate_uv.append(f_idx)
                     elif fit_key is not None:
                         fit_groups[fit_key][3].append((f_idx, uvs, False))
+            elif len(f.verts) == 3:
+                loops = list(f.loops)
+                p0 = mw @ loops[0].vert.co
+                p1 = mw @ loops[1].vert.co
+                p2 = mw @ loops[2].vert.co
+                e1 = p1 - p0
+                e2 = p2 - p0
+                len1 = e1.length
+                if len1 > 1e-6:
+                    t1 = e1 / len1
+                    e2_proj = e2.dot(t1)
+                    len2_perp = (e2 - t1 * e2_proj).length
+                    if len2_perp > 1e-6:
+                        uv0 = loops[0][uv_layer].uv
+                        uv1 = loops[1][uv_layer].uv
+                        uv2 = loops[2][uv_layer].uv
+                        dq1_x = (uv1.x - uv0.x) * res_w
+                        dq1_y = (uv1.y - uv0.y) * res_h
+                        dq2_x = (uv2.x - uv0.x) * res_w
+                        dq2_y = (uv2.y - uv0.y) * res_h
+
+                        du_ds = dq1_x / len1
+                        dv_ds = dq1_y / len1
+                        du_dt = (dq2_x - e2_proj * du_ds) / len2_perp
+                        dv_dt = (dq2_y - e2_proj * dv_ds) / len2_perp
+
+                        td_u = math.hypot(du_ds, du_dt)
+                        td_v = math.hypot(dv_ds, dv_dt)
+                        target = f_lay["texel_density_px_per_m"]
+                        density[f_idx] = (round(td_u, 3), round(td_v, 3))
+
+                        pad_key = (id(f_lay), rid)
+                        pad_rect = padded_cache.get(pad_key)
+                        if pad_rect is None:
+                            pad_rect = compute_padded_rect_uv(reg, f_lay["resolution"])
+                            padded_cache[pad_key] = pad_rect
+                        x0, y0, x1, y1 = pad_rect
+                        w_m, h_m = reg["physical_size_m"]
+                        scale_u = w_m * target / max((x1 - x0) * res_w, 1e-6)
+                        scale_v = h_m * target / max((y1 - y0) * res_h, 1e-6)
+
+                        # Singular values of padding-compensated 2x2 UV Jacobian catch both scale & shear
+                        a, b = du_ds * scale_u, du_dt * scale_u
+                        c, d = dv_ds * scale_v, dv_dt * scale_v
+                        tr = a * a + b * b + c * c + d * d
+                        det = abs(a * d - b * c)
+                        disc = math.sqrt(max(0.0, tr * tr - 4.0 * det * det))
+                        sig_max = math.sqrt(max(0.0, 0.5 * (tr + disc)))
+                        sig_min = math.sqrt(max(0.0, 0.5 * (tr - disc)))
+
+                        adj_td_u = td_u * scale_u
+                        adj_td_v = td_v * scale_v
+                        off_target = max(abs(adj_td_u / target - 1.0), abs(adj_td_v / target - 1.0)) > tol
+
+                        if tile_mode == "FIT_LOCKED":
+                            zone = f[zone_layer] if zone_layer is not None else 0
+                            fit_key = (sid, rid, zone or -1 - f_idx, uv_layer.name)
+                            if fit_key not in fit_groups:
+                                fit_groups[fit_key] = (pad_rect, res_w, res_h, [])
+                            fit_groups[fit_key][3].append((f_idx, uvs, off_target))
+                        elif off_target:
+                            density_errors.append(f_idx)
+
+                        if sig_min > 1e-4 and sig_max > 1e-4:
+                            ratio = sig_max / sig_min
+                            max_aspect_ratio = max(max_aspect_ratio, ratio)
+                            if (ratio - 1.0) > (tol if tile_mode == "FIT_LOCKED" else aspect_tol):
+                                aspect_stretch.append(f_idx)
+                        else:
+                            degenerate_uv.append(f_idx)
 
         if missing_uv_faces:
             return _empty_error_report(missing_uv_error, total_faces, missing_uv_faces)

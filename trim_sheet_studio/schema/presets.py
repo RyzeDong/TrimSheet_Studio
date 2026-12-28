@@ -120,6 +120,10 @@ def get_preset_layout(preset_key, image_name="", resolution=(2048, 2048), texel_
         }
         return normalize_layout(raw)
 
+    def _fmt_m(frac_v):
+        val = round(abs(float(frac_v)) * float(res[1]) / max(1.0, td), 4)
+        return f"{val:.1f}m" if abs(val - round(val, 1)) < 1e-4 else f"{val:g}m"
+
     if preset_key == "ULTIMATE_TRIM":
         # Classic Insomniac-inspired full-width horizontal strips (power-of-two height gradient)
         raw = {
@@ -129,17 +133,17 @@ def get_preset_layout(preset_key, image_name="", resolution=(2048, 2048), texel_
             "default_padding_px": 2,
             "grid_snap_px": 32,
             "regions": [
-                {"id": 1, "name": "宽面板带 (1.0m)", "rect_uv": [0.0, 0.0, 1.0, 0.25], "tile_mode": "TILE_U",
+                {"id": 1, "name": f"宽面板带 ({_fmt_m(0.25)})", "rect_uv": [0.0, 0.0, 1.0, 0.25], "tile_mode": "TILE_U",
                  "ai_meta": {"semantic_role": "wall_body", "material_tag": "concrete", "preferred_normal": "VERTICAL"}},
-                {"id": 2, "name": "中墙裙带 (0.5m)", "rect_uv": [0.0, 0.25, 1.0, 0.375], "tile_mode": "TILE_U",
+                {"id": 2, "name": f"中墙裙带 ({_fmt_m(0.125)})", "rect_uv": [0.0, 0.25, 1.0, 0.375], "tile_mode": "TILE_U",
                  "ai_meta": {"semantic_role": "wall_base", "material_tag": "concrete", "preferred_normal": "VERTICAL"}},
-                {"id": 3, "name": "门窗框带 (0.5m)", "rect_uv": [0.0, 0.375, 1.0, 0.50], "tile_mode": "TILE_U",
+                {"id": 3, "name": f"门窗框带 ({_fmt_m(0.125)})", "rect_uv": [0.0, 0.375, 1.0, 0.50], "tile_mode": "TILE_U",
                  "ai_meta": {"semantic_role": "frame", "material_tag": "metal", "preferred_normal": "ANY"}},
-                {"id": 4, "name": "腰线装饰 (0.25m)", "rect_uv": [0.0, 0.50, 1.0, 0.5625], "tile_mode": "TILE_U",
+                {"id": 4, "name": f"腰线装饰 ({_fmt_m(0.0625)})", "rect_uv": [0.0, 0.50, 1.0, 0.5625], "tile_mode": "TILE_U",
                  "ai_meta": {"semantic_role": "trim_molding", "material_tag": "stone", "preferred_normal": "VERTICAL"}},
-                {"id": 5, "name": "倒角边条 (0.25m)", "rect_uv": [0.0, 0.5625, 1.0, 0.625], "tile_mode": "TILE_U",
+                {"id": 5, "name": f"倒角边条 ({_fmt_m(0.0625)})", "rect_uv": [0.0, 0.5625, 1.0, 0.625], "tile_mode": "TILE_U",
                  "ai_meta": {"semantic_role": "bevel_edge", "material_tag": "metal", "preferred_normal": "ANY"}},
-                {"id": 6, "name": "细管线带 (0.125m)", "rect_uv": [0.0, 0.625, 1.0, 0.65625], "tile_mode": "TILE_U",
+                {"id": 6, "name": f"细管线带 ({_fmt_m(0.03125)})", "rect_uv": [0.0, 0.625, 1.0, 0.65625], "tile_mode": "TILE_U",
                  "ai_meta": {"semantic_role": "pipe", "material_tag": "metal", "preferred_normal": "ANY"}},
                 {"id": 7, "name": "独立面板 A", "rect_uv": [0.0, 0.75, 0.25, 1.0], "tile_mode": "FIT_LOCKED",
                  "ai_meta": {"semantic_role": "panel", "material_tag": "metal", "preferred_normal": "ANY"}},
@@ -162,9 +166,9 @@ def get_preset_layout(preset_key, image_name="", resolution=(2048, 2048), texel_
             "default_padding_px": 2,
             "grid_snap_px": 32,
             "regions": [
-                {"id": 1, "name": "墙体主块 (1.0m)", "rect_uv": [0.0, 0.0, 0.25, 0.5], "tile_mode": "TILE_U"},
-                {"id": 2, "name": "踢脚线 (0.5m)", "rect_uv": [0.25, 0.0, 0.375, 0.25], "tile_mode": "TILE_U"},
-                {"id": 3, "name": "装饰腰线 (0.25m)", "rect_uv": [0.375, 0.0, 0.4375, 0.125], "tile_mode": "TILE_U"},
+                {"id": 1, "name": f"墙体主块 ({_fmt_m(0.5)})", "rect_uv": [0.0, 0.0, 0.25, 0.5], "tile_mode": "TILE_U"},
+                {"id": 2, "name": f"踢脚线 ({_fmt_m(0.25)})", "rect_uv": [0.25, 0.0, 0.375, 0.25], "tile_mode": "TILE_U"},
+                {"id": 3, "name": f"装饰腰线 ({_fmt_m(0.125)})", "rect_uv": [0.375, 0.0, 0.4375, 0.125], "tile_mode": "TILE_U"},
                 {"id": 4, "name": "通栏屋檐 (免切线)", "rect_uv": [0.0, 0.75, 1.0, 1.0], "tile_mode": "TILE_U"},
             ],
         }

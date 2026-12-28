@@ -4,11 +4,28 @@
 import bpy
 from bpy.props import BoolProperty, EnumProperty
 
+from ..schema.mesh_attrs import ATTR_FACE_FIT_MODE, FIT_MODE_TO_INT, INT_TO_FIT_MODE
 from ..schema.rules import CROP_ITEMS, REPEAT_ITEMS, ANCHOR_ITEMS, resize_mode_from_settings
 from ..core.layout_service import get_layout, build_sheet_layout_map
 from ..core.slice_engine import apply_trim_sync_to_object, clear_autocuts_on_object
 from ..viewport.batch_cache import mark_dirty
 from ..utils.uv_compat import tag_redraw_all
+
+
+def _default_frame_remainder_mode(obj, fallback):
+    """Preserve STRICT_CROP on generated Trim frames when caller did not explicitly override remainder_mode."""
+    if obj is None or not obj.get("tss_frame_recipe"):
+        return fallback
+    fit_attr = obj.data.attributes.get(ATTR_FACE_FIT_MODE) if getattr(obj, "data", None) else None
+    if fit_attr is None:
+        return "STRICT_CROP"
+    strict_val = FIT_MODE_TO_INT["STRICT_CROP"]
+    vals = {int(item.value) for item in fit_attr.data if int(item.value) > 0}
+    if not vals or strict_val in vals:
+        return "STRICT_CROP"
+    if len(vals) == 1:
+        return INT_TO_FIT_MODE.get(next(iter(vals)), fallback)
+    return fallback
 
 
 class TSS_OT_apply_trim_sync(bpy.types.Operator):
@@ -46,7 +63,13 @@ class TSS_OT_apply_trim_sync(bpy.types.Operator):
 
     def invoke(self, context, event):
         props = context.scene.tss_settings
-        self.remainder_mode = props.remainder_mode
+        obj = context.active_object
+        default_rem = (
+            _default_frame_remainder_mode(obj, props.remainder_mode)
+            if props.remainder_mode == "FIT_NEAREST"
+            else props.remainder_mode
+        )
+        self.remainder_mode = default_rem
         self.repeat_mode = props.repeat_mode
         self.anchor_mode = props.anchor_mode
         return self.execute(context)
@@ -66,9 +89,14 @@ class TSS_OT_apply_trim_sync(bpy.types.Operator):
             return {"CANCELLED"}
 
         props = context.scene.tss_settings
+        rem_explicit = self.properties.is_property_set("remainder_mode")
         # Persist only explicitly chosen options without clobbering scene defaults on direct script calls
-        if self.properties.is_property_set("remainder_mode"):
-            props.remainder_mode = self.remainder_mode
+        if rem_explicit:
+            eff_remainder = self.remainder_mode
+            if not (obj.get("tss_frame_recipe") and props.remainder_mode == "FIT_NEAREST" and eff_remainder == "STRICT_CROP"):
+                props.remainder_mode = eff_remainder
+        else:
+            eff_remainder = _default_frame_remainder_mode(obj, self.remainder_mode)
         if self.properties.is_property_set("repeat_mode"):
             props.repeat_mode = self.repeat_mode
         if self.properties.is_property_set("anchor_mode") and props.anchor_mode != self.anchor_mode:
@@ -97,7 +125,7 @@ class TSS_OT_apply_trim_sync(bpy.types.Operator):
             face_indices=face_indices,
             selected_only=self.selected_only and obj.mode == "EDIT",
             confirm_pending=True,
-            remainder_mode=self.remainder_mode,
+            remainder_mode=eff_remainder,
             repeat_mode=self.repeat_mode,
             anchor_mode=self.anchor_mode,
             uv_layer_name=props.target_uv_layer,

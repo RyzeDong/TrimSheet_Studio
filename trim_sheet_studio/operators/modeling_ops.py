@@ -84,7 +84,13 @@ class TSS_OT_create_trim_frame(bpy.types.Operator):
         ],
         default="BOTTOM_LEFT",
     )
-    region_id: IntProperty(name="区块 ID", default=0, min=0)
+    region_id: IntProperty(name="主区块 ID", default=0, min=0)
+    side_region_id: IntProperty(
+        name="进深侧面区块 ID",
+        description="为 0 时侧面与主区块一致；指定区块 ID 时将进深侧面单独分配到该窄带（适合浅窗框零拉伸）",
+        default=0,
+        min=0,
+    )
 
     def execute(self, context):
         props = context.scene.tss_settings
@@ -99,6 +105,7 @@ class TSS_OT_create_trim_frame(bpy.types.Operator):
             context,
             layout,
             region_id=rid,
+            side_region_id=int(self.side_region_id),
             frame_type=self.frame_type,
             corner_style=self.corner_style,
             width_m=self.width_m,
@@ -126,9 +133,14 @@ class TSS_OT_create_trim_frame(bpy.types.Operator):
         tag_redraw_all(context)
         style_txt = "正交对接" if self.corner_style == "BUTT_JOINT" else "45°斜接"
         kind_txt = "窗框" if self.frame_type == "WINDOW_4" else "门框"
+        side_part = (
+            f"，侧面分区 #{res['side_region_id']}"
+            if res.get("side_region_id") and res["side_region_id"] != res["region_id"]
+            else ""
+        )
         self.report(
             {"INFO"},
-            f"已生成{kind_txt} {res['object_name']}（{style_txt}，带宽 {res['bar_width_m']*100:g}cm，分区 #{res['region_id']}）",
+            f"已生成{kind_txt} {res['object_name']}（{style_txt}，带宽 {res['bar_width_m']*100:g}cm，分区 #{res['region_id']}{side_part}）",
         )
         return {"FINISHED"}
 
@@ -136,12 +148,12 @@ class TSS_OT_create_trim_frame(bpy.types.Operator):
 class TSS_OT_trim_bevel(bpy.types.Operator):
     bl_idname = "tss.trim_bevel"
     bl_label = "Trim 倒角"
-    bl_description = "在编辑模式下对选中边执行倒角：宽度可自动吸附当前区块带宽，新倒角面自动赋该区块与 UV，不污染原相邻面"
+    bl_description = "在编辑模式下对选中边执行世界空间精确倒角：宽度可自动吸附当前区块带宽，新倒角面自动赋该区块与 UV，不污染原相邻面"
     bl_options = {"REGISTER", "UNDO"}
 
     snap_to_region_width: BoolProperty(
         name="宽度吸附区块",
-        description="按当前选中 Trim 区块的物理带宽作为倒角面真实宽度",
+        description="按当前选中 Trim 区块的物理带宽作为倒角面真实世界宽度",
         default=True,
     )
     width_m: FloatProperty(
@@ -189,10 +201,17 @@ class TSS_OT_trim_bevel(bpy.types.Operator):
 
         mark_dirty(immediate=True)
         tag_redraw_all(context)
-        self.report(
-            {"INFO"},
-            f"已完成 Trim 倒角：新增 {res['bevel_faces']} 个面（宽 {res['width_m']*100:g}cm，分区 #{res['region_id']}）",
-        )
+        if res.get("clamped"):
+            lo, hi = res.get("actual_width_range_m", [res["width_m"], res["width_m"]])
+            self.report(
+                {"WARNING"},
+                f"已完成 Trim 倒角：新增 {res['bevel_faces']} 面（目标 {res['width_m']*100:g}cm，受相邻几何限制已夹紧至 {lo*100:g}~{hi*100:g}cm，分区 #{res['region_id']}）",
+            )
+        else:
+            self.report(
+                {"INFO"},
+                f"已完成 Trim 倒角：新增 {res['bevel_faces']} 个面（宽 {res['width_m']*100:g}cm，分区 #{res['region_id']}）",
+            )
         return {"FINISHED"}
 
 

@@ -482,6 +482,102 @@ class TestGapSolverAndPeriodMath(unittest.TestCase):
             self.assertTrue(all(cnt == 1 for cnt in half_edges.values()))
             self.assertTrue(all((b, a) in half_edges for (a, b) in half_edges))
 
+    def test_v0610_strict_json_validation_ai_meta_preservation_and_dynamic_presets(self):
+        # 1) Strict external JSON rejects unrelated dicts, arrays, nulls, non-dict regions, and bad rect_uv
+        for bad_json in (
+            '{"project": "demo"}',
+            "[]",
+            "null",
+            '{"regions": [42]}',
+            '{"regions": [{}]}',
+            '{"regions": [{"id": 1, "rect_uv": [0, 0, "x", 1]}]}',
+            '{"regions": [{"id": 1, "rect_uv": [0, 0, 1, 0.25], "ai_meta": "not-a-dict"}]}',
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_json}"):
+                schema_mod.layout_from_json(bad_json, strict=True)
+
+        # Non-dict ai_meta also fails cleanly (ValueError, never unhandled AttributeError) in non-strict normalize_layout
+        with self.assertRaises(ValueError):
+            schema_mod.normalize_layout({"regions": [{"id": 1, "rect_uv": [0, 0, 1, 0.25], "ai_meta": "bad"}]})
+
+        # 2) Unknown ai_meta extension keys survive normalization & JSON round-trip
+        lay_ext = schema_mod.normalize_layout(
+            {
+                "resolution": [2048, 2048],
+                "texel_density_px_per_m": 512.0,
+                "regions": [
+                    {
+                        "id": 1,
+                        "rect_uv": [0.0, 0.0, 1.0, 0.0625],
+                        "padding_px": 2,
+                        "tile_mode": "TILE_U",
+                        "ai_meta": {
+                            "semantic_role": "frame",
+                            "bevel_edges": ["TOP", "BOTTOM"],
+                            "edge_extra": {"normal_handedness": "RIGHT", "tag": "custom_v2"},
+                        },
+                    }
+                ],
+            },
+            strict=True,
+        )
+        rt = schema_mod.layout_from_json(schema_mod.layout_to_json(lay_ext, normalized=True), strict=True)
+        self.assertEqual(rt["regions"][0]["ai_meta"]["edge_extra"], {"normal_handedness": "RIGHT", "tag": "custom_v2"})
+
+        # 3) Effective pixel size helper vs raw pixels (full-span U unpadded, non-full-span V inset by 2px top/bottom)
+        raw_w, raw_h, eff_w, eff_h = schema_mod.compute_effective_pixel_size(rt["regions"][0], [2048, 2048])
+        self.assertEqual((raw_w, raw_h, eff_w, eff_h), (2048.0, 128.0, 2048.0, 124.0))
+
+        # 4) Dynamic preset names accurately reflect 2K vs 4K physical widths at 512 px/m
+        p2k = presets_mod.get_preset_layout("ULTIMATE_TRIM", resolution=(2048, 2048), texel_density=512.0)
+        p4k = presets_mod.get_preset_layout("ULTIMATE_TRIM", resolution=(4096, 4096), texel_density=512.0)
+        r4_2k = schema_mod.get_region_by_id(p2k, 4)
+        r4_4k = schema_mod.get_region_by_id(p4k, 4)
+        self.assertIn("(0.25m)", r4_2k["name"])
+        self.assertAlmostEqual(r4_2k["physical_size_m"][1], 0.25, places=4)
+        self.assertIn("(0.5m)", r4_4k["name"])
+        self.assertAlmostEqual(r4_4k["physical_size_m"][1], 0.5, places=4)
+
+    def test_v0610_frame_recipe_face_surfaces_and_cross_widths(self):
+        # Shallow 7-bar BUTT_JOINT window (1.6x1.8m, bar=0.25m, depth=0.125m): 14 FRONT_BACK, 14 DEPTH_SIDE, 14 END_CAP
+        r_win = modeling_math_mod.build_trim_frame_recipe(
+            width_m=1.6,
+            height_m=1.8,
+            depth_m=0.125,
+            bar_width_m=0.25,
+            frame_type="WINDOW_4",
+            corner_style="BUTT_JOINT",
+            mullion_v=1,
+            mullion_h=1,
+            pivot="BOTTOM_CENTER",
+        )
+        surfs = r_win["face_surfaces"]
+        cws = r_win["face_cross_widths_m"]
+        self.assertEqual(len(surfs), 42)
+        self.assertEqual(surfs.count("FRONT_BACK"), 14)
+        self.assertEqual(surfs.count("DEPTH_SIDE"), 14)
+        self.assertEqual(surfs.count("END_CAP"), 14)
+        for s, cw in zip(surfs, cws):
+            if s == "DEPTH_SIDE":
+                self.assertAlmostEqual(cw, 0.125, places=5)
+            else:
+                self.assertAlmostEqual(cw, 0.25, places=5)
+
+        # MITER_45 4-sided window with mullions
+        r_miter = modeling_math_mod.build_trim_frame_recipe(
+            width_m=1.6,
+            height_m=1.8,
+            depth_m=0.125,
+            bar_width_m=0.25,
+            frame_type="WINDOW_4",
+            corner_style="MITER_45",
+            mullion_v=1,
+            mullion_h=1,
+        )
+        self.assertEqual(r_miter["face_surfaces"].count("DEPTH_SIDE"), 14)
+        self.assertEqual(r_miter["face_surfaces"].count("FRONT_BACK"), 14)
+        self.assertEqual(r_miter["face_surfaces"].count("END_CAP"), 6)  # 3 mullion boxes * 2 end caps each
+
     def test_calibration_paint_region_clamped(self):
         try:
             import numpy as np

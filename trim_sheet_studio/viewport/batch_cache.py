@@ -241,19 +241,28 @@ def rebuild_cache_safe(context=None):
         )
         issue_set = set(health.get("issue_face_indices", [])) if (health and health.get("ok")) else set()
 
-        # 2. Cut preview segments (pure read-only, multi-sheet aware)
+        # 2. Cut preview segments (pure read-only, multi-sheet aware, matching apply_trim_sync)
         if props.show_cut_preview:
             from ..schema.rules import resize_mode_from_settings
+            from ..operators.sync_ops import _default_frame_remainder_mode
 
+            eff_rem = (
+                _default_frame_remainder_mode(obj, props.remainder_mode)
+                if props.remainder_mode == "FIT_NEAREST"
+                else props.remainder_mode
+            )
             prev = preview_trim_cuts_for_object(
                 obj,
                 layout,
-                remainder_mode=props.remainder_mode,
+                remainder_mode=eff_rem,
+                repeat_mode=props.repeat_mode,
                 anchor_mode=props.anchor_mode,
+                uv_layer_name=props.target_uv_layer,
                 keep_uv_in_01=props.keep_uv_in_01,
                 strip_scale_mode=props.strip_scale_mode,
                 sheet_layouts=sheet_layouts,
                 resize_mode=resize_mode_from_settings(props),
+                selected_only=(obj.mode == "EDIT"),
             )
             if prev.get("ok"):
                 for a, b in prev.get("segments", []):

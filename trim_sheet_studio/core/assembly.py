@@ -32,7 +32,13 @@ from .transaction import (
     commit_group,
     metric_matrix,
 )
-from .quad_slicer import stage_sync, dissolve_autocut_edges_in_bm, check_quads, recover_fit_zones
+from .quad_slicer import (
+    stage_sync,
+    dissolve_autocut_edges_in_bm,
+    check_quads,
+    recover_fit_zones,
+    non_quad_guard_map,
+)
 from .layout_service import build_sheet_layout_map
 
 EPS = 0.0001
@@ -515,7 +521,6 @@ def sync_groups(sid, layout, changed, preview=False, restrict=None, *, local=Non
                         continue
                     seen[obj.data] = obj
                     bm = group[obj]
-                    before = {f: set(f.verts) for f in bm.faces if len(f.verts) != 4}
                     layers = ensure_bmesh_layers(bm)
                     m_obj = metric_matrix(obj)
                     for r in rows:
@@ -535,6 +540,7 @@ def sync_groups(sid, layout, changed, preview=False, restrict=None, *, local=Non
                                         selected[obj].add(adj)
                                         queue.append(adj)
                     recover_fit_zones(obj, bm, layers, selected[obj], sheets)
+                    before = non_quad_guard_map(bm, layers, allow_autocut_tris=True, target_faces=selected[obj])
                     _, scope = dissolve_autocut_edges_in_bm(bm, layers, selected[obj])
                     selected[obj] = {f for f in scope if f[region_layer]}
                     check_quads(bm, before)

@@ -328,37 +328,58 @@ def transform_face_orientation(
 
 def select_faces_in_edit_mode(obj, predicate):
     """
-    Select faces matching `predicate(face_idx, face, bm)` reliably across Vertex, Edge,
-    and Face select modes in Edit Mode (clearing all stale vert/edge/face selection first).
+    Select exact visible faces matching `predicate(face_idx, face, bm)` without upward
+    vertex/edge selection leakage (e.g. opposite faces of a rectangular bar sharing all 8 verts).
+    Switches Edit Mode explicitly to Face selection mode and verifies the final selected face set.
     """
     if obj is None or obj.type != "MESH" or obj.mode != "EDIT":
         return {"ok": False, "error": "请在编辑模式下选择面"}
 
     bm = bmesh.from_edit_mesh(obj.data)
-    # Clear all element selections first so Vertex/Edge select modes never drop or leak selection
+    ts = getattr(bpy.context, "tool_settings", None)
+    if ts is not None and hasattr(ts, "mesh_select_mode"):
+        try:
+            ts.mesh_select_mode = (False, False, True)
+        except (AttributeError, RuntimeError):
+            pass
+    bm.select_mode = {"FACE"}
+
     for v in bm.verts:
         v.select_set(False)
     for e in bm.edges:
         e.select_set(False)
     for f in bm.faces:
         f.select_set(False)
+    bm.select_history.clear()
 
-    count = 0
+    matched_indices = []
+    hidden_indices = []
     for f_idx, f in enumerate(bm.faces):
         if predicate(f_idx, f, bm):
-            f.select_set(True)
-            for v in f.verts:
-                v.select_set(True)
-            for e in f.edges:
-                e.select_set(True)
-            count += 1
-    bm.select_flush(True)
+            matched_indices.append(f_idx)
+            if f.hide:
+                hidden_indices.append(f_idx)
+            else:
+                f.select = True
+
+    # Flush strictly downward from FACE mode (never upward via select_flush(True))
+    bm.select_flush_mode()
     bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
-    return {"ok": True, "selected_faces": count}
+
+    actual_indices = [f_idx for f_idx, f in enumerate(bm.faces) if f.select]
+    return {
+        "ok": True,
+        "selected_faces": len(actual_indices),
+        "matched_faces": len(matched_indices),
+        "hidden_faces": len(hidden_indices),
+        "selected_indices": actual_indices,
+        "matched_indices": matched_indices,
+        "mismatch": actual_indices != matched_indices,
+    }
 
 
 def select_faces_by_indices(obj, face_indices):
-    """Select exact face indices in Edit Mode across any selection mode."""
+    """Select exact face indices in Edit Mode without upward selection propagation."""
     idx_set = set(face_indices)
     return select_faces_in_edit_mode(obj, lambda f_idx, _f, _bm: f_idx in idx_set)
 

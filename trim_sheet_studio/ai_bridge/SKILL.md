@@ -10,15 +10,16 @@ mesh dimensions. Automatic panel resizing runs on `apply_trim_sync` (and `set_re
 sync / `tss.fix_issues`) across ALL four `tile_mode`s via `resize_mode` (or the mutually
 exclusive scene toggles `适配单块尺寸` / `适配连续尺寸`, both off by default):
 - `"NONE"` (default): preserve mesh geometry and report target `density_errors` when off-density.
-- `"SINGLE"`: resize eligible independent rectangular faces about their centres to 1x
-  region `physical_size_m` (`W × H`, 0 cuts) regardless of `tile_mode`.
-- `"CONTINUOUS"`: resize eligible independent rectangular faces to exact region size on
-  non-tiling axes and integer tile periods on tiling axes (`TILE_U` -> `k·W × H`,
-  `TILE_V` -> `W × m·H`, `TILE_UV` -> `k·W × m·H`, `FIT_LOCKED` -> `W × H`) and slice
-  cleanly along period lines.
-Ineligible faces (welded neighbors, non-rectangles, locked/structural edges, active links,
-or shared meshes) safely skip resizing with `resize_skipped` / `warnings` while still
-slicing and updating UVs.
+- `"SINGLE"`: resize eligible independent rectangular panels or coplanar welded `R × C`
+  rectangular grids (anchored to Object Origin / pivot without drifting!) to 1x region
+  `physical_size_m` (`W × H`, 0 cuts) regardless of `tile_mode`.
+- `"CONTINUOUS"`: resize eligible independent panels or coplanar welded `R × C` grids
+  (pivot-anchored) to exact region size on non-tiling axes and integer tile periods on
+  tiling axes (`TILE_U` -> `k·W × H`, `TILE_V` -> `W × m·H`, `TILE_UV` -> `k·W × m·H`,
+  `FIT_LOCKED` -> `W × H`) and slice cleanly along period lines.
+Ineligible faces (non-coplanar / non-grid welded shapes, non-rectangles, locked/structural
+edges, active links, or shared meshes) safely skip resizing with `resize_skipped` /
+`warnings` while still slicing and updating UVs.
 Set `fixed_height=true` on `TILE_U` for a height-constrained band. Set `stretch=true`
 on `TILE_UV` for vertical redistribution. Use `repeat` for orientation and `crop` for
 partial cycles. Asset names alone cannot distinguish a single carving from a repeated

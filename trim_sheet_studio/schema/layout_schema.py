@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """Trim Sheet Layout Schema: data classes, validation, and JSON serialization."""
 
+import copy
 import json
+import math
 import uuid
 from .rules import normalize_rules, TILES
 
@@ -27,7 +29,13 @@ DEFAULT_PALETTE = [
 ]
 
 
+def _is_finite_number(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
 def _clamp01(v):
+    if not _is_finite_number(v):
+        raise ValueError(f"无效的 UV 坐标值: {v!r}")
     return max(0.0, min(1.0, float(v)))
 
 
@@ -75,14 +83,33 @@ def compute_padded_rect_uv(region, resolution):
     return (u0, v0, u1, v1)
 
 
-def normalize_region(raw, resolution, texel_density, fallback_id=1, default_padding_px=2):
+def compute_effective_pixel_size(region, resolution):
+    """
+    Return (raw_w_px, raw_h_px, eff_w_px, eff_h_px) for a region:
+    total pixel dimensions vs actually sampleable inner pixels after padding inset.
+    """
+    res_w = max(1.0, float(resolution[0]))
+    res_h = max(1.0, float(resolution[1]))
+    u0, v0, u1, v1 = [float(x) for x in region["rect_uv"]]
+    pu0, pv0, pu1, pv1 = compute_padded_rect_uv(region, resolution)
+    raw_w = round(abs(u1 - u0) * res_w, 2)
+    raw_h = round(abs(v1 - v0) * res_h, 2)
+    eff_w = round(abs(pu1 - pu0) * res_w, 2)
+    eff_h = round(abs(pv1 - pv0) * res_h, 2)
+    return raw_w, raw_h, eff_w, eff_h
+
+
+def normalize_region(raw, resolution, texel_density, fallback_id=1, default_padding_px=2, *, strict=False):
     """Validate and normalize a single trim region dictionary."""
+    if not isinstance(raw, dict):
+        raise ValueError("区块条目必须为字典对象")
+
     rid = int(raw.get("id", fallback_id))
     ruuid = str(raw.get("uuid") or f"rgn_{uuid.uuid4().hex[:8]}")
     name = str(raw.get("name") or f"分区 {rid}")
 
     color = raw.get("color")
-    if not color or len(color) < 3:
+    if not color or not isinstance(color, (list, tuple)) or len(color) < 3:
         color = list(DEFAULT_PALETTE[(rid - 1) % len(DEFAULT_PALETTE)])
     else:
         c = [float(x) for x in color[:4]]
@@ -90,9 +117,17 @@ def normalize_region(raw, resolution, texel_density, fallback_id=1, default_padd
             c.append(0.40)
         color = c
 
-    rect = raw.get("rect_uv") or [0.0, 0.0, 0.5, 0.25]
-    if len(rect) < 4:
-        rect = [0.0, 0.0, 0.5, 0.25]
+    raw_rect = raw.get("rect_uv")
+    if strict:
+        if (
+            not isinstance(raw_rect, (list, tuple))
+            or len(raw_rect) != 4
+            or not all(_is_finite_number(x) for x in raw_rect)
+        ):
+            raise ValueError(f"区块 #{rid} 缺少有效的 4 元数值 rect_uv")
+        rect = raw_rect
+    else:
+        rect = raw_rect if isinstance(raw_rect, (list, tuple)) and len(raw_rect) >= 4 else [0.0, 0.0, 0.5, 0.25]
     u0, v0, u1, v1 = [_clamp01(x) for x in rect[:4]]
     if u1 < u0:
         u0, u1 = u1, u0
@@ -131,7 +166,14 @@ def normalize_region(raw, resolution, texel_density, fallback_id=1, default_padd
     pad_px = max(0, int(default_padding_px if raw_pad is None else raw_pad))
     phys = compute_physical_size_m(rect_uv, resolution, texel_density)
 
-    ai_meta_in = raw.get("ai_meta") or {}
+    raw_ai_meta = raw.get("ai_meta")
+    if raw_ai_meta is None:
+        ai_meta_in = {}
+    elif isinstance(raw_ai_meta, dict):
+        ai_meta_in = raw_ai_meta
+    else:
+        raise ValueError(f"区块 #{rid} 的 ai_meta 必须为字典对象")
+
     valid_bevel_edges = ("TOP", "BOTTOM", "LEFT", "RIGHT")
     raw_bevels = ai_meta_in.get("bevel_edges") or ()
     bevel_edges = []
@@ -144,23 +186,47 @@ def normalize_region(raw, resolution, texel_density, fallback_id=1, default_padd
     if raw_angle is None:
         bevel_angle_deg = 45.0 if bevel_edges else 0.0
     else:
+        if not _is_finite_number(raw_angle):
+            raise ValueError(f"区块 #{rid} 的 bevel_angle_deg 必须为数值")
         bevel_angle_deg = max(0.0, min(89.0, float(raw_angle)))
     raw_bwidth = ai_meta_in.get("bevel_width_px")
-    bevel_width_px = max(0, int(raw_bwidth)) if raw_bwidth is not None else 0
-    ai_meta = {
-        "semantic_role": str(ai_meta_in.get("semantic_role", "generic_trim")),
-        "material_tag": str(ai_meta_in.get("material_tag", "generic")),
-        "preferred_normal": str(ai_meta_in.get("preferred_normal", "ANY")),
-        "height_range_m": list(ai_meta_in.get("height_range_m") or [0.05, 4.0]),
-        "notes": str(ai_meta_in.get("notes", "")),
-        "bevel_edges": bevel_edges,
-        "bevel_angle_deg": bevel_angle_deg,
-        "bevel_width_px": bevel_width_px,
-    }
+    if raw_bwidth is None:
+        bevel_width_px = 0
+    else:
+        if not _is_finite_number(raw_bwidth):
+            raise ValueError(f"区块 #{rid} 的 bevel_width_px 必须为数值")
+        bevel_width_px = max(0, int(raw_bwidth))
+
+    raw_hr = ai_meta_in.get("height_range_m")
+    if raw_hr is None:
+        height_range_m = [0.05, 4.0]
+    elif isinstance(raw_hr, (list, tuple)) and len(raw_hr) >= 2 and all(_is_finite_number(x) for x in raw_hr[:2]):
+        height_range_m = [float(raw_hr[0]), float(raw_hr[1])]
+    else:
+        height_range_m = [0.05, 4.0]
+
+    # Preserve unknown extension keys in ai_meta for forward-compatible schema evolution
+    ai_meta = copy.deepcopy(ai_meta_in)
+    ai_meta.update(
+        {
+            "semantic_role": str(ai_meta_in.get("semantic_role", "generic_trim")),
+            "material_tag": str(ai_meta_in.get("material_tag", "generic")),
+            "preferred_normal": str(ai_meta_in.get("preferred_normal", "ANY")),
+            "height_range_m": height_range_m,
+            "notes": str(ai_meta_in.get("notes", "")),
+            "bevel_edges": bevel_edges,
+            "bevel_angle_deg": bevel_angle_deg,
+            "bevel_width_px": bevel_width_px,
+        }
+    )
 
     raw_rules = raw.get("rules")
+    if raw_rules is not None and not isinstance(raw_rules, dict):
+        raise ValueError(f"区块 #{rid} 的 rules 必须为字典对象")
     rules = normalize_rules({} if raw_rules is None else raw_rules)
     raw_locks = raw.get("locks")
+    if raw_locks is not None and not isinstance(raw_locks, (list, tuple, set)):
+        raise ValueError(f"区块 #{rid} 的 locks 必须为列表")
     locks = set(() if raw_locks is None else raw_locks)
     if (raw_rules or {}).get("role") in ("SKIRT", "PANEL", "FIXED_U") and "role" in locks:
         locks.add("fixed_height")
@@ -184,14 +250,35 @@ def normalize_region(raw, resolution, texel_density, fallback_id=1, default_padd
     }
 
 
-def normalize_layout(raw):
+def normalize_layout(raw, *, strict=False):
     """Validate and normalize a full Trim Sheet Layout dictionary."""
     if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("布局 JSON 根节点必须为对象")
         raw = {}
 
     if str(raw.get("schema_version") or "1.0") not in ("1.0", "1.1", "1.2", SCHEMA_VERSION):
         raise ValueError("布局版本不受支持，已保留原数据")
+
+    if strict:
+        if "regions" not in raw or not isinstance(raw.get("regions"), list):
+            raise ValueError("无效的 Trim 布局文件：缺少 regions 列表")
+        if "resolution" in raw:
+            r_in = raw["resolution"]
+            if (
+                not isinstance(r_in, (list, tuple))
+                or len(r_in) != 2
+                or not all(_is_finite_number(v) and float(v) > 0 for v in r_in)
+            ):
+                raise ValueError("无效的 Trim 布局文件：resolution 必须为两个正数")
+        if "texel_density_px_per_m" in raw:
+            td_in = raw["texel_density_px_per_m"]
+            if not _is_finite_number(td_in) or float(td_in) <= 0:
+                raise ValueError("无效的 Trim 布局文件：texel_density_px_per_m 必须为正数")
+
     res = raw.get("resolution") or [2048, 2048]
+    if not isinstance(res, (list, tuple)):
+        raise ValueError("resolution 必须为二元列表")
     res_w = max(64, int(res[0])) if len(res) >= 1 else 2048
     res_h = max(64, int(res[1])) if len(res) >= 2 else 2048
     resolution = [res_w, res_h]
@@ -203,14 +290,24 @@ def normalize_layout(raw):
     raw_snap = raw.get("grid_snap_px")
     grid_snap = max(1, int(32 if raw_snap is None else raw_snap))
 
-    regions_in = raw.get("regions") or []
+    regions_in = raw.get("regions")
+    if regions_in is None:
+        regions_in = []
+    elif not isinstance(regions_in, list):
+        raise ValueError("regions 必须为列表")
+
     regions = []
     used_ids = set()
     next_id = 1
     for item in regions_in:
         if not isinstance(item, dict):
+            if strict:
+                raise ValueError("无效的 Trim 布局文件：regions 中存在非对象条目")
             continue
         raw_id = item.get("id")
+        if raw_id is not None and (isinstance(raw_id, bool) or not isinstance(raw_id, int)):
+            if strict:
+                raise ValueError(f"无效的区块 ID: {raw_id!r}")
         req_id = int(next_id if raw_id is None else raw_id)
         while req_id <= 0 or req_id in used_ids:
             req_id = next_id
@@ -220,7 +317,14 @@ def normalize_layout(raw):
         item_copy = dict(item)
         item_copy["id"] = req_id
         regions.append(
-            normalize_region(item_copy, resolution, td, fallback_id=req_id, default_padding_px=def_pad)
+            normalize_region(
+                item_copy,
+                resolution,
+                td,
+                fallback_id=req_id,
+                default_padding_px=def_pad,
+                strict=strict,
+            )
         )
 
     raw_next = raw.get("next_region_id")
@@ -242,15 +346,23 @@ def layout_to_json(layout_dict, *, normalized=False):
     return json.dumps(clean, ensure_ascii=False, indent=2)
 
 
-def layout_from_json(json_str):
+def layout_from_json(json_str, *, strict=False):
     """Parse JSON string into normalized layout dictionary."""
     if not json_str:
+        if strict:
+            raise ValueError("布局 JSON 内容为空")
         return None
     try:
         data = json.loads(json_str)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError) as exc:
+        if strict:
+            raise ValueError(f"JSON 格式错误: {exc}") from exc
         return None
-    return normalize_layout(data)
+    if not isinstance(data, dict):
+        if strict:
+            raise ValueError("布局 JSON 根节点必须为对象")
+        return None
+    return normalize_layout(data, strict=strict)
 
 
 def index_regions_by_id(layout_dict):

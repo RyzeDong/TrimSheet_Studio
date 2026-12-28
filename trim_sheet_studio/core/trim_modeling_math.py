@@ -118,16 +118,20 @@ def build_trim_frame_recipe(
     faces = []
     face_orients = []
     face_roles = []
+    face_surfaces = []
+    face_cross_widths_m = []
 
     def _pt(x, y, z):
         idx = len(verts)
         verts.append((round(x + ox, 6), round(y, 6), round(z, 6)))
         return idx
 
-    def _add_face(v_ids, axis_long, role):
+    def _add_face(v_ids, axis_long, role, surface="FRONT_BACK", cross_w=None):
         faces.append(tuple(v_ids))
         face_orients.append(_orient_for_axis(axis_long, tile_mode))
         face_roles.append(role)
+        face_surfaces.append(surface)
+        face_cross_widths_m.append(round(float(bw if cross_w is None else cross_w), 6))
 
     def _add_box(x0, x1, y0, y1, z0, z1, axis_long, role):
         if x1 - x0 <= 1e-6 or y1 - y0 <= 1e-6 or z1 - z0 <= 1e-6:
@@ -141,19 +145,26 @@ def build_trim_frame_recipe(
         v111 = _pt(x1, y1, z1)
         v011 = _pt(x0, y1, z1)
 
+        bar_cross = (z1 - z0) if axis_long == "H" else (x1 - x0)
+        depth_cross = y1 - y0
+
         # Front (-Y) and Back (+Y)
-        _add_face((v000, v100, v101, v001), axis_long, role)
-        _add_face((v110, v010, v011, v111), axis_long, role)
+        _add_face((v000, v100, v101, v001), axis_long, role, "FRONT_BACK", bar_cross)
+        _add_face((v110, v010, v011, v111), axis_long, role, "FRONT_BACK", bar_cross)
         # Top (+Z) and Bottom (-Z)
         cap_z = "CAP" if axis_long == "V" else axis_long
         role_z = "CAP" if axis_long == "V" else role
-        _add_face((v001, v101, v111, v011), cap_z, role_z)
-        _add_face((v010, v110, v100, v000), cap_z, role_z)
+        surf_z = "END_CAP" if axis_long == "V" else "DEPTH_SIDE"
+        cw_z = bar_cross if axis_long == "V" else depth_cross
+        _add_face((v001, v101, v111, v011), cap_z, role_z, surf_z, cw_z)
+        _add_face((v010, v110, v100, v000), cap_z, role_z, surf_z, cw_z)
         # Left (-X) and Right (+X)
         cap_x = "CAP" if axis_long == "H" else axis_long
         role_x = "CAP" if axis_long == "H" else role
-        _add_face((v010, v000, v001, v011), cap_x, role_x)
-        _add_face((v100, v110, v111, v101), cap_x, role_x)
+        surf_x = "END_CAP" if axis_long == "H" else "DEPTH_SIDE"
+        cw_x = bar_cross if axis_long == "H" else depth_cross
+        _add_face((v010, v000, v001, v011), cap_x, role_x, surf_x, cw_x)
+        _add_face((v100, v110, v111, v101), cap_x, role_x, surf_x, cw_x)
 
     z_inner_lo = bw if ft == "WINDOW_4" else 0.0
     z_inner_hi = h - bw
@@ -190,36 +201,36 @@ def build_trim_frame_recipe(
         ib3 = _pt(bw, d, z_inner_hi)
 
         # Front 45-degree miter faces (-Y)
-        _add_face((of0, if0, if3, of3), "V", "FRAME_V")
-        _add_face((if3, if2, of2, of3), "H", "FRAME_H")
-        _add_face((if1, of1, of2, if2), "V", "FRAME_V")
+        _add_face((of0, if0, if3, of3), "V", "FRAME_V", "FRONT_BACK", bw)
+        _add_face((if3, if2, of2, of3), "H", "FRAME_H", "FRONT_BACK", bw)
+        _add_face((if1, of1, of2, if2), "V", "FRAME_V", "FRONT_BACK", bw)
         if ft == "WINDOW_4":
-            _add_face((of0, of1, if1, if0), "H", "FRAME_H")
+            _add_face((of0, of1, if1, if0), "H", "FRAME_H", "FRONT_BACK", bw)
 
         # Back 45-degree miter faces (+Y)
-        _add_face((ib0, ob0, ob3, ib3), "V", "FRAME_V")
-        _add_face((ib2, ib3, ob3, ob2), "H", "FRAME_H")
-        _add_face((ob1, ib1, ib2, ob2), "V", "FRAME_V")
+        _add_face((ib0, ob0, ob3, ib3), "V", "FRAME_V", "FRONT_BACK", bw)
+        _add_face((ib2, ib3, ob3, ob2), "H", "FRAME_H", "FRONT_BACK", bw)
+        _add_face((ob1, ib1, ib2, ob2), "V", "FRAME_V", "FRONT_BACK", bw)
         if ft == "WINDOW_4":
-            _add_face((ob1, ob0, ib0, ib1), "H", "FRAME_H")
+            _add_face((ob1, ob0, ib0, ib1), "H", "FRAME_H", "FRONT_BACK", bw)
 
         # Outer side faces (-X, +Z, +X, and -Z for WINDOW_4)
-        _add_face((ob0, of0, of3, ob3), "V", "FRAME_V")
-        _add_face((of3, of2, ob2, ob3), "H", "FRAME_H")
-        _add_face((of1, ob1, ob2, of2), "V", "FRAME_V")
+        _add_face((ob0, of0, of3, ob3), "V", "FRAME_V", "DEPTH_SIDE", d)
+        _add_face((of3, of2, ob2, ob3), "H", "FRAME_H", "DEPTH_SIDE", d)
+        _add_face((of1, ob1, ob2, of2), "V", "FRAME_V", "DEPTH_SIDE", d)
         if ft == "WINDOW_4":
-            _add_face((ob0, ob1, of1, of0), "H", "FRAME_H")
+            _add_face((ob0, ob1, of1, of0), "H", "FRAME_H", "DEPTH_SIDE", d)
         else:
             # Bottom foot caps (-Z) for 3-sided U-shaped door frame
-            _add_face((ob0, ib0, if0, of0), "CAP", "CAP")
-            _add_face((ib1, ob1, of1, if1), "CAP", "CAP")
+            _add_face((ob0, ib0, if0, of0), "CAP", "CAP", "END_CAP", bw)
+            _add_face((ib1, ob1, of1, if1), "CAP", "CAP", "END_CAP", bw)
 
         # Inner opening reveal faces (+X, -Z, -X, and +Z for WINDOW_4)
-        _add_face((if0, ib0, ib3, if3), "V", "FRAME_V")
-        _add_face((ib3, ib2, if2, if3), "H", "FRAME_H")
-        _add_face((ib1, if1, if2, ib2), "V", "FRAME_V")
+        _add_face((if0, ib0, ib3, if3), "V", "FRAME_V", "DEPTH_SIDE", d)
+        _add_face((ib3, ib2, if2, if3), "H", "FRAME_H", "DEPTH_SIDE", d)
+        _add_face((ib1, if1, if2, ib2), "V", "FRAME_V", "DEPTH_SIDE", d)
         if ft == "WINDOW_4":
-            _add_face((if0, if1, ib1, ib0), "H", "FRAME_H")
+            _add_face((if0, if1, ib1, ib0), "H", "FRAME_H", "DEPTH_SIDE", d)
 
     # Optional orthogonal inner mullions (cleanly segmented so zero overlap / z-fighting)
     inner_w = x_inner_hi - x_inner_lo
@@ -262,6 +273,8 @@ def build_trim_frame_recipe(
         "faces": faces,
         "face_orients": face_orients,
         "face_roles": face_roles,
+        "face_surfaces": face_surfaces,
+        "face_cross_widths_m": face_cross_widths_m,
         "meta": {
             "frame_type": ft,
             "corner_style": cs,

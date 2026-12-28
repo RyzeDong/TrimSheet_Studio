@@ -170,12 +170,8 @@ def recover_fit_zones(obj, bm, layers, targets, sheets):
             f[zone] = shared
 
 
-def dissolve_autocut_edges_in_bm(bm, layers, target_faces=None):
-    """
-    Dissolve internal edges tagged `tss_autocut == 1`, preserving all TSS face attributes
-    (region_id, orient, fit_mode) across newly merged faces in O(F) time.
-    Returns (dissolved_count, surviving_target_faces_set).
-    """
+def _find_dissolvable_autocut_edges(bm, layers, target_faces=None):
+    """Find internal `tss_autocut == 1` edges eligible for dissolution within `target_faces` scope."""
     autocut_layer = layers[ATTR_EDGE_AUTOCUT]
     sheet_layer = layers[ATTR_FACE_SHEET_ID]
     region_layer = layers[ATTR_FACE_REGION_ID]
@@ -188,7 +184,6 @@ def dissolve_autocut_edges_in_bm(bm, layers, target_faces=None):
         scope_faces = set(bm.faces)
 
     edges_to_dissolve = []
-    dissolve_edge_set = set()
     for e in bm.edges:
         if int(e[autocut_layer]) != 1:
             continue
@@ -213,7 +208,17 @@ def dissolve_autocut_edges_in_bm(bm, layers, target_faces=None):
         ):
             continue
         edges_to_dissolve.append(e)
-        dissolve_edge_set.add(e)
+    return edges_to_dissolve, scope_faces
+
+
+def dissolve_autocut_edges_in_bm(bm, layers, target_faces=None):
+    """
+    Dissolve internal edges tagged `tss_autocut == 1`, preserving all TSS face attributes
+    (region_id, orient, fit_mode) across newly merged faces in O(F) time.
+    Returns (dissolved_count, surviving_target_faces_set).
+    """
+    edges_to_dissolve, scope_faces = _find_dissolvable_autocut_edges(bm, layers, target_faces)
+    dissolve_edge_set = set(edges_to_dissolve)
 
     if not edges_to_dissolve:
         return 0, scope_faces
@@ -510,14 +515,20 @@ def _build_continuous_strips(
                 round(float(period), 4),
             )
 
-        def _step(cur, cur_fr, cur_key, forward, blocked, allow_seed=None):
+        def _step(cur, cur_fr, cur_key, forward, seen, active_chain, allow_seed=None):
             out_side = "exit" if forward else "entry"
             in_side = "entry" if forward else "exit"
             e_shared, v_a, v_b = _edge_spec(cur_fr, out_side)
             if len(e_shared.link_faces) != 2 or e_shared[lock_layer]:
                 return None
             nf = e_shared.link_faces[0] if e_shared.link_faces[1] == cur else e_shared.link_faces[1]
-            if nf in blocked or nf not in scope or nf not in cells or nf[zone_layer] in offset_zones:
+            if (
+                nf in seen
+                or (nf in active_chain and nf != allow_seed)
+                or nf not in scope
+                or nf not in cells
+                or nf[zone_layer] in offset_zones
+            ):
                 return None
             nf_fr = get_quad_frame(nf, mw, nf[orient_layer])
             if nf_fr is not None:
@@ -558,8 +569,7 @@ def _build_continuous_strips(
             closed = False
             cur, cur_fr = seed, seed_fr
             while True:
-                blocked = visited | (chain_set - {seed})
-                nxt = _step(cur, cur_fr, seed_key, True, blocked, allow_seed=seed)
+                nxt = _step(cur, cur_fr, seed_key, True, visited, chain_set, allow_seed=seed)
                 if nxt is None:
                     break
                 nf, nf_fr = nxt
@@ -574,8 +584,7 @@ def _build_continuous_strips(
             if not closed:
                 cur, cur_fr = seed, seed_fr
                 while True:
-                    blocked = visited | chain_set
-                    nxt = _step(cur, cur_fr, seed_key, False, blocked)
+                    nxt = _step(cur, cur_fr, seed_key, False, visited, chain_set)
                     if nxt is None:
                         break
                     nf, nf_fr = nxt
@@ -625,7 +634,7 @@ def _build_continuous_strips(
 
 
 def _normalize_miter_span_if_straddling(span_val, a, b, eps=1e-5):
-    """Keep a snapped 45-degree corner cap strictly inside a single 0..1 cycle at native density."""
+    """Keep a snapped 45-degree corner cap (3-vert or companion 4-vert) strictly inside a single 0..1 cycle at native density."""
     start, count = float(span_val[0]), float(span_val[1])
     lo, hi = sorted((start, start + count))
     if math.floor(lo + eps) == math.floor(hi - eps):
@@ -723,12 +732,11 @@ def _slice_axis(
         if cuts and has_miter_cut:
             cuts, edge_cuts_t, _inner_idxs = resolve_miter_cut_positions(cuts, bounds, eps=epsilon)
             if not cuts:
-                # Stubby miter with no rectangular body (inner edge collapsed): normalize straddling span safely
+                # Stubby miter with no rectangular body (inner edge collapsed): normalize straddling spans safely
                 for orig, (_fi, dim, _fwd, tile) in parts.items():
-                    if orig in miter_axes_by_face:
-                        sp_list = list(tile[-1])
-                        sp_list[dim] = _normalize_miter_span_if_straddling(sp_list[dim], 0.0, 1.0)
-                        cells[orig] = (*tile[:-1], sp_list)
+                    sp_list = list(tile[-1])
+                    sp_list[dim] = _normalize_miter_span_if_straddling(sp_list[dim], 0.0, 1.0)
+                    cells[orig] = (*tile[:-1], sp_list)
         if not cuts:
             continue
         if len(cuts) > 8192 or len(bm.faces) + len(cuts) * len(parts) > 1000000:
@@ -758,10 +766,10 @@ def _slice_axis(
                     a, b = 1.0 - b, 1.0 - a
                 spans = list(tile[-1])
                 child_span = (start + count * a, count * (b - a))
-                if len(child.verts) == 3:
+                if has_miter_cut:
                     child_span = _normalize_miter_span_if_straddling(child_span, a, b)
-                    if miter_tri_frames is not None and orig_miter_axes is not None:
-                        miter_tri_frames[child] = orig_miter_axes
+                if len(child.verts) == 3 and miter_tri_frames is not None and orig_miter_axes is not None:
+                    miter_tri_frames[child] = orig_miter_axes
                 spans[dim] = child_span
                 cells[child] = (*tile[:-1], spans)
                 if orig_wrap is not None:
@@ -776,18 +784,24 @@ def _slice_axis(
         report["new_cut_edges"] += sum(max(0, len(entries) - 1) for entries in split_res.values())
 
 
-def non_quad_guard_map(bm, layers, allow_autocut_tris=True):
-    """Capture pre-existing non-quad faces that must remain untouched (excluding autocut miter triangles when dissolving)."""
-    autocut_layer = layers[ATTR_EDGE_AUTOCUT] if allow_autocut_tris else None
+def non_quad_guard_map(bm, layers, allow_autocut_tris=True, target_faces=None):
+    """
+    Capture pre-existing non-quad faces that must remain untouched.
+    When `allow_autocut_tris` is True, excludes ONLY 3-vert autocut miter corner caps
+    connected to edges actually eligible for dissolution within `target_faces` scope
+    (keeping untouched corner caps outside partial sync/clear scope safely protected).
+    """
+    dissolving_faces = set()
+    if allow_autocut_tris:
+        dissolve_edges, _scope = _find_dissolvable_autocut_edges(bm, layers, target_faces)
+        for e in dissolve_edges:
+            dissolving_faces.add(e.link_faces[0])
+            dissolving_faces.add(e.link_faces[1])
     result = {}
     for f in bm.faces:
         if len(f.verts) == 4:
             continue
-        if (
-            autocut_layer is not None
-            and len(f.verts) == 3
-            and any(int(e[autocut_layer]) == 1 for e in f.edges)
-        ):
+        if len(f.verts) == 3 and f in dissolving_faces:
             continue
         result[f] = set(f.verts)
     return result
@@ -1322,7 +1336,7 @@ def stage_sync(
 ):
     eff_resize_mode = normalize_resize_mode(resize_mode)
     layers = ensure_bmesh_layers(bm)
-    previous = non_quad_guard_map(bm, layers, allow_autocut_tris=dissolve)
+    previous = non_quad_guard_map(bm, layers, allow_autocut_tris=dissolve, target_faces=targets)
     if not targets or any(f in previous for f in targets):
         raise ValueError("请先选中已分配的四边面")
     mw = metric_matrix(obj)

@@ -94,7 +94,9 @@ def preview_trim_cuts_for_object(
     layout,
     face_indices=None,
     remainder_mode="FIT_NEAREST",
+    repeat_mode="REPEAT",
     anchor_mode="START",
+    uv_layer_name="",
     keep_uv_in_01=True,
     strip_scale_mode="KEEP_ASPECT",
     sheet_layouts=None,
@@ -107,7 +109,9 @@ def preview_trim_cuts_for_object(
         face_indices,
         True,
         remainder_mode=remainder_mode,
+        repeat_mode=repeat_mode,
         anchor_mode=anchor_mode,
+        uv_layer_name=uv_layer_name,
         keep_uv_in_01=keep_uv_in_01,
         strip_scale_mode=strip_scale_mode,
         sheet_layouts=sheet_layouts,
@@ -153,13 +157,13 @@ def clear_autocuts_on_object(obj, face_indices=None):
     try:
         with draft(obj) as bm:
             layers = ensure_bmesh_layers(bm)
-            previous = non_quad_guard_map(bm, layers, allow_autocut_tris=True)
             faces = None
             if face_indices is not None:
                 indices = set(face_indices)
                 faces = [f for i, f in enumerate(bm.faces) if i in indices]
             elif obj.mode == "EDIT":
                 faces = [f for f in bm.faces if f.select] or None
+            previous = non_quad_guard_map(bm, layers, allow_autocut_tris=True, target_faces=faces)
             count, surviving = dissolve_autocut_edges_in_bm(bm, layers, faces)
             check_quads(bm, previous)
             if count:

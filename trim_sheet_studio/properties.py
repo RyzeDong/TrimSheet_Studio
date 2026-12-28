@@ -14,7 +14,7 @@ from bpy.props import (
 
 from .schema.rules import CROP_ITEMS, REPEAT_ITEMS, TILE_MODE_ITEMS, ANCHOR_ITEMS
 from .schema.presets import PRESET_ITEMS
-from .schema.layout_schema import get_region_by_id
+from .schema.layout_schema import get_region_by_id, compute_effective_pixel_size
 from .core.layout_service import (
     get_layout,
     save_layout,
@@ -31,6 +31,7 @@ _SYNCING_TD = False
 _SYNCING_RESIZE_TOGGLES = False
 # Hold enum items reference in module scope to prevent Blender dynamic EnumProperty GC corruption
 _SHEET_ENUM_ITEMS_CACHE = [("__NONE__", "未创建图组（点右侧 +）", "点击右侧 + 导入贴图或新建测试图")]
+_SIDE_REGION_ENUM_ITEMS_CACHE = [("0", "跟随主区块", "进深侧面与正面共用主区块")]
 
 
 def _get_sheet_enum_items(self, context):
@@ -46,6 +47,31 @@ def _get_sheet_enum_items(self, context):
         items.append((img.name, f"{idx + 1}. {img.name}", f"切换到 {img.name} ({w}×{h})"))
     _SHEET_ENUM_ITEMS_CACHE = items
     return _SHEET_ENUM_ITEMS_CACHE
+
+
+def _get_side_region_enum_items(self, context):
+    global _SIDE_REGION_ENUM_ITEMS_CACHE
+    sc = getattr(context, "scene", None) if context else getattr(bpy.context, "scene", None)
+    items = [("0", "跟随主区块", "进深侧面与正面共用当前选中的主区块")]
+    try:
+        lay = get_layout(scene=sc) if sc is not None else None
+    except ValueError:
+        lay = None
+    if lay and lay.get("regions"):
+        res = lay.get("resolution", [2048, 2048])
+        for r in lay["regions"]:
+            rid = int(r["id"])
+            pw, ph = r.get("physical_size_m", [0.0, 0.0])
+            raw_w, raw_h, eff_w, eff_h = compute_effective_pixel_size(r, res)
+            items.append(
+                (
+                    str(rid),
+                    f"#{rid} {r['name']} ({pw:g}×{ph:g}m)",
+                    f"将进深侧面单独分配到 #{rid}（实宽 {pw:g}×{ph:g}m | {raw_w:g}×{raw_h:g}px，有效 {eff_w:g}×{eff_h:g}px）",
+                )
+            )
+    _SIDE_REGION_ENUM_ITEMS_CACHE = items
+    return _SIDE_REGION_ENUM_ITEMS_CACHE
 
 
 def _on_sheet_enum_update(self, context):
@@ -433,6 +459,7 @@ class TSS_Settings(bpy.types.PropertyGroup):
         description="长度放不下整块图案时，选择裁切或调整图案大小",
         items=CROP_ITEMS,
         default="FIT_NEAREST",
+        update=_on_overlay_update,
     )
 
     repeat_mode: EnumProperty(
@@ -440,6 +467,7 @@ class TSS_Settings(bpy.types.PropertyGroup):
         description="控制相邻图案的方向，不改变模型尺寸",
         items=REPEAT_ITEMS,
         default="REPEAT",
+        update=_on_overlay_update,
     )
 
     anchor_mode: EnumProperty(
@@ -636,6 +664,7 @@ class TSS_Settings(bpy.types.PropertyGroup):
         default=0.25,
         min=0.02,
         max=5.0,
+        precision=3,
         subtype="DISTANCE",
         unit="LENGTH",
     )
@@ -652,6 +681,7 @@ class TSS_Settings(bpy.types.PropertyGroup):
         default=0.25,
         min=0.02,
         max=2.0,
+        precision=3,
         subtype="DISTANCE",
         unit="LENGTH",
     )
@@ -682,18 +712,25 @@ class TSS_Settings(bpy.types.PropertyGroup):
         default="BOTTOM_LEFT",
     )
 
+    frame_side_region_enum: EnumProperty(
+        name="进深侧面区块",
+        description="选择门窗框进深侧面（DEPTH_SIDE）使用的区块；选“跟随主区块”时全框共用主区块，浅窗框可选窄带实现全零拉伸",
+        items=_get_side_region_enum_items,
+    )
+
     bevel_snap_width: BoolProperty(
         name="宽度吸附区块",
-        description="开启后按当前选中 Trim 区块的物理带宽作为倒角面真实宽度",
+        description="开启后按当前选中 Trim 区块的物理带宽作为倒角面真实世界宽度",
         default=True,
     )
 
     bevel_width_m: FloatProperty(
         name="倒角宽",
-        description="手动指定的倒角面真实宽度（关闭“宽度吸附区块”时生效）",
+        description="手动指定的倒角面真实世界宽度（关闭“宽度吸附区块”时生效）",
         default=0.05,
         min=0.002,
         max=1.0,
+        precision=3,
         subtype="DISTANCE",
         unit="LENGTH",
     )

@@ -477,15 +477,34 @@ def export_layout_file(filepath, layout_dict):
         return {"ok": False, "error": f"导出布局文件失败: {exc}"}
 
 
+def _merge_imported_layout_locks(current, parsed, settings=None):
+    """Preserve manual locks & UUID identity when importing a layout over an existing Trim Sheet."""
+    from ..schema.rules import merge
+
+    for old in current.get("regions", ()):
+        if not old.get("locks"):
+            continue
+        incoming = get_region_by_id(parsed, old["id"])
+        if not incoming or incoming["uuid"] != old["uuid"]:
+            raise ValueError("导入会覆盖已锁定区块，请新建独立图组")
+        changes = incoming["rules"]
+        locks = incoming["locks"]
+        incoming["rules"], incoming["locks"] = deepcopy(old["rules"]), list(old["locks"])
+        merge(incoming, changes, settings=settings)
+        incoming["locks"] = sorted(set(locks + old["locks"]) & incoming["rules"].keys())
+    parsed["next_region_id"] = max(current["next_region_id"], parsed["next_region_id"])
+    return parsed
+
+
 def import_layout_file(filepath, image=None, scene=None):
-    """Load layout JSON from disk, protect manual locks, and persist to Image/Scene."""
+    """Load layout JSON from disk with strict schema checks, protect manual locks, and persist to Image/Scene."""
     try:
         with open(filepath, "r", encoding="utf-8") as f:
             text = f.read()
     except OSError as exc:
         return {"ok": False, "error": f"读取布局文件失败: {exc}"}
     try:
-        parsed = layout_from_json(text)
+        parsed = layout_from_json(text, strict=True)
     except (TypeError, ValueError, IndexError) as exc:
         return {"ok": False, "error": str(exc)}
     if parsed is None:
@@ -495,23 +514,10 @@ def import_layout_file(filepath, image=None, scene=None):
     img = image or get_active_trim_image(sc)
     if img and img.get(IMAGE_PROP_KEY):
         current = get_layout(img, sc)
-        for old in current["regions"]:
-            if not old["locks"]:
-                continue
-            incoming = get_region_by_id(parsed, old["id"])
-            if not incoming or incoming["uuid"] != old["uuid"]:
-                return {"ok": False, "error": "导入会覆盖已锁定区块，请新建独立图组"}
-            from ..schema.rules import merge
-
-            changes = incoming["rules"]
-            locks = incoming["locks"]
-            incoming["rules"], incoming["locks"] = deepcopy(old["rules"]), list(old["locks"])
-            try:
-                merge(incoming, changes, settings=settings)
-            except ValueError as exc:
-                return {"ok": False, "error": str(exc)}
-            incoming["locks"] = sorted(set(locks + old["locks"]) & incoming["rules"].keys())
-        parsed["next_region_id"] = max(current["next_region_id"], parsed["next_region_id"])
+        try:
+            _merge_imported_layout_locks(current, parsed, settings=settings)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
     saved = save_layout(parsed, image=image, scene=sc)
     return {"ok": True, "layout": saved}
 
@@ -556,17 +562,26 @@ def import_trim_sheet_image_group(filepath, preset_key="ULTIMATE_TRIM", scene=No
     """
     Import a production Trim Sheet image from disk as a new Trim Sheet group:
     - Loads the image into Blender (reusing if already loaded)
-    - Automatically loads sidecar `<stem>.trim.json` if present next to the image,
+    - Automatically loads sidecar `<stem>.trim.json` if present next to the image
+      (protecting existing manual locks & UUID identity when reusing an existing sheet),
       otherwise initializes with `preset_key`
     - Creates/binds its corresponding material and sets it as the active Trim Sheet!
     """
     sc = scene or getattr(bpy.context, "scene", None)
+    settings = getattr(sc, "tss_settings", None) if sc else None
     try:
         img = bpy.data.images.load(filepath, check_existing=True)
     except RuntimeError as exc:
         return {"ok": False, "error": f"加载贴图失败: {exc}"}
     res = [int(img.size[0]), int(img.size[1])] if (img.size[0] > 0 and img.size[1] > 0) else [2048, 2048]
-    td = float(sc.tss_settings.texel_density) if (sc and hasattr(sc, "tss_settings")) else 512.0
+    td = float(settings.texel_density) if settings is not None else 512.0
+
+    current_layout = None
+    if img.get(IMAGE_PROP_KEY):
+        try:
+            current_layout = layout_from_json(img.get(IMAGE_PROP_KEY))
+        except (ValueError, TypeError, IndexError):
+            return {"ok": False, "error": "该图片内嵌的布局数据损坏或版本过新，已保留原数据"}
 
     stem, _ext = os.path.splitext(filepath)
     sidecar_candidates = (f"{stem}.trim.json", f"{filepath}.trim.json")
@@ -575,27 +590,28 @@ def import_trim_sheet_image_group(filepath, preset_key="ULTIMATE_TRIM", scene=No
         if os.path.isfile(cand):
             try:
                 with open(cand, "r", encoding="utf-8") as f:
-                    loaded_layout = layout_from_json(f.read())
-                if loaded_layout is not None:
-                    break
-            except (OSError, ValueError, TypeError, IndexError):
-                pass
+                    loaded_layout = layout_from_json(f.read(), strict=True)
+            except (OSError, ValueError, TypeError, IndexError) as exc:
+                return {"ok": False, "error": f"配套布局文件无效: {exc}"}
+            break
 
-    if loaded_layout is None:
-        if img.get(IMAGE_PROP_KEY):
+    if loaded_layout is not None:
+        if current_layout is not None:
             try:
-                loaded_layout = layout_from_json(img.get(IMAGE_PROP_KEY))
-            except (ValueError, TypeError, IndexError):
-                return {"ok": False, "error": "该图片内嵌的布局数据损坏或版本过新，已保留原数据"}
-        if loaded_layout is None:
-            loaded_layout = get_preset_layout(preset_key, image_name=img.name, resolution=res, texel_density=td)
+                _merge_imported_layout_locks(current_layout, loaded_layout, settings=settings)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+    elif current_layout is not None:
+        loaded_layout = current_layout
+    else:
+        loaded_layout = get_preset_layout(preset_key, image_name=img.name, resolution=res, texel_density=td)
 
     loaded_layout["image_name"] = img.name
     loaded_layout["resolution"] = res
     saved = save_layout(loaded_layout, image=img, scene=sc)
     mat = ensure_trim_material_for_image(img)
-    if sc and hasattr(sc, "tss_settings"):
-        sc.tss_settings.active_image = img
+    if settings is not None:
+        settings.active_image = img
     return {"ok": True, "image": img, "material": mat, "layout": saved}
 
 

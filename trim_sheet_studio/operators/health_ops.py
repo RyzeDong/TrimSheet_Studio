@@ -61,7 +61,20 @@ class TSS_OT_select_issues(bpy.types.Operator):
         if not issues:
             self.report({"INFO"}, "太棒了，当前模型没有任何异常面")
         else:
-            self.report({"WARNING"}, f"已选中 {len(issues)} 个异常面，可直接点击“一键修好”")
+            sel_cnt = int(sel_res.get("selected_faces", 0))
+            hid_cnt = int(sel_res.get("hidden_faces", 0))
+            if hid_cnt > 0:
+                self.report(
+                    {"WARNING"},
+                    f"检测到 {len(issues)} 个异常面，已选中 {sel_cnt} 个可见面（另有 {hid_cnt} 个已隐藏，请先 Alt+H 显示后再重选）",
+                )
+            elif sel_res.get("mismatch"):
+                self.report(
+                    {"WARNING"},
+                    f"检测到 {len(issues)} 个异常面，但实际选中 {sel_cnt} 个面，请先核对选区再批量换带",
+                )
+            else:
+                self.report({"WARNING"}, f"已精确选中 {sel_cnt} 个异常面，可直接点击“一键修好”或分配合适区块")
         return {"FINISHED"}
 
 
@@ -101,11 +114,18 @@ class TSS_OT_fix_issues(bpy.types.Operator):
             return {"FINISHED"}
 
         resize_mode = resize_mode_from_settings(props)
+        from .sync_ops import _default_frame_remainder_mode
+
+        eff_rem = (
+            _default_frame_remainder_mode(obj, props.remainder_mode)
+            if props.remainder_mode == "FIT_NEAREST"
+            else props.remainder_mode
+        )
         res = apply_trim_sync_to_object(
             obj,
             layout,
             face_indices=issues,
-            remainder_mode=props.remainder_mode,
+            remainder_mode=eff_rem,
             repeat_mode=props.repeat_mode,
             anchor_mode=props.anchor_mode,
             uv_layer_name=props.target_uv_layer,

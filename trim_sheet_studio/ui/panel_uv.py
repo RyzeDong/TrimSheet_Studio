@@ -4,7 +4,7 @@
 import bpy
 
 from ..core.layout_service import get_layout
-from ..schema.layout_schema import get_region_by_id
+from ..schema.layout_schema import get_region_by_id, compute_effective_pixel_size
 from ..viewport.uv_interact_state import UV_EDIT_STATE
 
 
@@ -90,9 +90,13 @@ class TSS_PT_layout_uv(bpy.types.Panel):
             row_wh.prop(props, "edit_h_px")
 
             pw, ph = active_reg.get("physical_size_m", [0.0, 0.0])
+            raw_w, raw_h, eff_w, eff_h = compute_effective_pixel_size(active_reg, (res_w, res_h))
             row_meta = box_ed.row(align=True)
-            row_meta.label(text=f"物理尺寸：{pw:g}m × {ph:g}m", icon="GRID")
+            row_meta.label(text=f"实际：{pw:g}×{ph:g}m", icon="GRID")
             row_meta.prop(props, "edit_padding_px", text="边距")
+            row_px = box_ed.row(align=True)
+            row_px.scale_y = 0.85
+            row_px.label(text=f"像素 {raw_w:g}×{raw_h:g} | 有效可采样 {eff_w:g}×{eff_h:g} px")
 
         # --- Region List (Click to Select) ---
         box_list = ui.box()

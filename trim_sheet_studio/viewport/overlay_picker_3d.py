@@ -210,7 +210,22 @@ def _ensure_dock_gpu_cache(
                 "TILE_V": "纵铺",
                 "TILE_UV": "四方",
             }.get(mode, "横铺")
-            choices = (f"#{rid} {tag} · {r['name']}", f"#{rid} {tag}", f"{rid}{tag}", f"#{rid}")
+            pw, ph = r.get("physical_size_m", [0.0, 0.0])
+            size_tag = f"{pw:g}×{ph:g}m"
+            name_str = r["name"]
+            already_matches = (
+                f"({ph:g}m)" in name_str
+                or f"({ph:.1f}m)" in name_str
+                or size_tag in name_str
+            )
+            full_label = f"#{rid} {tag} · {name_str}" if already_matches else f"#{rid} {tag} · {name_str} ({size_tag})"
+            choices = (
+                full_label,
+                f"#{rid} {tag} · {name_str}",
+                f"#{rid} {tag}",
+                f"{rid}{tag}",
+                f"#{rid}",
+            )
             txt = next((t for t in choices if blf.dimensions(0, t)[0] <= bw - 5), "")
             if txt and bh >= font_size + 2:
                 labels.append((bx0 + 3, by1 - font_size - 2, txt, is_act))

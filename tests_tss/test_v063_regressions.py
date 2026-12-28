@@ -1337,6 +1337,424 @@ class TestV063Regressions(unittest.TestCase):
         bm_chk.free()
         self.assertTrue(self.api.check_trim_health(door.name, image_name=img_ult.name)["healthy"])
 
+    # --- 0.6.10 Hardening & P0 Zero-Out Suite (focused per-feature regression tests) ---
+
+    def test_v0610_exact_face_selection_no_14_to_42_explosion(self):
+        """0.6.10 P0: tss.select_issues and select_faces_by_region never leak 14 opposite side faces to all 42 bar faces."""
+        import bmesh
+        from trim_sheet_studio.schema.presets import get_preset_layout
+        from trim_sheet_studio.core import layout_service as service
+        from trim_sheet_studio.core.region_assign import select_faces_by_region
+
+        props = bpy.context.scene.tss_settings
+        img = service.generate_blockout_image(get_preset_layout("ULTIMATE_TRIM"), image_name="V0610Sel")["image"]
+        props.active_image = img
+        props.active_region_id = 4  # 0.25m strip
+
+        # Shallow 1.6x1.8m window with depth=0.125m -> 42 total faces, exactly 14 narrow depth-side density issues
+        self.assertEqual(
+            bpy.ops.tss.create_trim_frame(
+                frame_type="WINDOW_4",
+                corner_style="BUTT_JOINT",
+                width_m=1.6,
+                height_m=1.8,
+                depth_m=0.125,
+                snap_bar_width=True,
+                mullion_v=1,
+                mullion_h=1,
+                pivot="BOTTOM_CENTER",
+                region_id=4,
+            ),
+            {"FINISHED"},
+        )
+        win = bpy.context.active_object
+        self.assertEqual(len(win.data.polygons), 42)
+        h0 = self.api.check_trim_health(win.name, image_name=img.name)
+        expected_issues = sorted(h0["issue_face_indices"])
+        self.assertEqual(len(expected_issues), 14, h0)
+
+        # Must select EXACTLY those 14 faces regardless of starting in VERTEX, EDGE, or FACE select mode!
+        bpy.ops.object.mode_set(mode="EDIT")
+        for start_mode in ((True, False, False), (False, True, False), (False, False, True)):
+            bpy.context.tool_settings.mesh_select_mode = start_mode
+            bpy.ops.mesh.select_all(action="SELECT")
+            self.assertEqual(bpy.ops.tss.select_issues(), {"FINISHED"})
+            bm = bmesh.from_edit_mesh(win.data)
+            actual = [i for i, f in enumerate(bm.faces) if f.select]
+            self.assertEqual(actual, expected_issues, f"Selection leaked from start_mode={start_mode}: {len(actual)}")
+
+        # Reassigning selected 14 faces to #6 (0.125m strip) must ONLY touch those 14 faces and bring issues to 0!
+        self.assertEqual(bpy.ops.tss.assign_region(region_id=6), {"FINISHED"})
+        self.assertEqual(bpy.ops.tss.apply_trim_sync(selected_only=False), {"FINISHED"})
+        bpy.ops.object.mode_set(mode="OBJECT")
+        rids = [d.value for d in win.data.attributes["tss_region_id"].data]
+        self.assertEqual(rids.count(6), 14, rids)
+        self.assertEqual(rids.count(4), 28, rids)
+        self.assertTrue(self.api.check_trim_health(win.name, image_name=img.name)["healthy"])
+
+        # select_faces_by_region on #6 must also select EXACTLY 14 faces (not 42!)
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.context.tool_settings.mesh_select_mode = (True, False, False)
+        sel_r = select_faces_by_region(win, 6)
+        self.assertTrue(sel_r["ok"] and not sel_r["mismatch"], sel_r)
+        self.assertEqual(sel_r["selected_faces"], 14, sel_r)
+        # Hidden face reporting: hide 1 face of #6 -> selected_faces == 13, hidden_faces == 1, mismatch == True
+        bm = bmesh.from_edit_mesh(win.data)
+        bm.faces.ensure_lookup_table()
+        bm.faces[expected_issues[0]].hide_set(True)
+        bmesh.update_edit_mesh(win.data)
+        sel_hid = select_faces_by_region(win, 6)
+        self.assertEqual(sel_hid["selected_faces"], 13, sel_hid)
+        self.assertEqual(sel_hid["hidden_faces"], 1, sel_hid)
+        self.assertTrue(sel_hid["mismatch"])
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+    def test_v0610_five_scale_metric_bevel_and_cm_scene(self):
+        """0.6.10 P0: World-space metric bevel matches exact 250mm across non-uniform scales, cm scene, singular guard, and clamp warning."""
+        import bmesh
+        from trim_sheet_studio.schema.presets import get_preset_layout
+        from trim_sheet_studio.core import layout_service as service
+        from trim_sheet_studio.core.trim_modeling import bevel_trim_edges
+
+        scene = bpy.context.scene
+        props = scene.tss_settings
+        img = service.generate_blockout_image(get_preset_layout("ULTIMATE_TRIM"), image_name="V0610Bevel")["image"]
+        props.active_image = img
+        layout = service.get_layout(img)
+
+        def _run_box_bevel(scale, units, box_xy=2.0, box_z=1.0, target_rid=5):
+            scene.unit_settings.system = "METRIC"
+            scene.unit_settings.scale_length = units
+            sx, sy, sz = scale
+            lx, ly, lz = box_xy / (units * sx), box_xy / (units * sy), box_z / (units * sz)
+            obj = _make_mesh_obj(
+                f"Box_{sx}_{sy}_{sz}_{units}",
+                [
+                    (0, 0, 0), (lx, 0, 0), (lx, ly, 0), (0, ly, 0),
+                    (0, 0, lz), (lx, 0, lz), (lx, ly, lz), (0, ly, lz),
+                ],
+                [
+                    (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7),
+                    (4, 5, 6, 7), (3, 2, 1, 0),
+                ],
+            )
+            obj.scale = scale
+            bpy.context.view_layer.update()
+            self.assertTrue(self.api.assign_faces_region(obj.name, list(range(6)), 1, image_name=img.name)["ok"])
+            bpy.ops.object.mode_set(mode="EDIT")
+            try:
+                bm = bmesh.from_edit_mesh(obj.data)
+                for f in bm.faces:
+                    f.select = False
+                for v in bm.verts:
+                    v.select = False
+                for e in bm.edges:
+                    e.select = abs(e.verts[0].co.z - e.verts[1].co.z) > 0.5 * lz
+                bmesh.update_edit_mesh(obj.data)
+                res = bevel_trim_edges(obj, layout, region_id=target_rid, segments=1, image=img)
+            finally:
+                bpy.ops.object.mode_set(mode="OBJECT")
+            widths = []
+            rids = [d.value for d in obj.data.attributes["tss_region_id"].data]
+            for f, rid in zip(obj.data.polygons, rids):
+                if rid != target_rid:
+                    continue
+                pts = [obj.matrix_world @ obj.data.vertices[i].co for i in f.vertices]
+                for a, b in zip(pts, pts[1:] + pts[:1]):
+                    if abs(a.z - b.z) < 1e-5:
+                        widths.append((a - b).length * units)
+            return obj, res, widths
+
+        try:
+            # All 5 scale groups from Field Notes 05 + (1,1,4) + cm unit_scale=0.01: error <= 0.1 mm!
+            for scale, units in (
+                ((1, 1, 1), 1.0),
+                ((1, 1, 2), 1.0),
+                ((2, 1, 1), 1.0),
+                ((1, 1, 3), 1.0),
+                ((1, 1, 4), 1.0),
+                ((2, 2, 2), 1.0),
+                ((1, 1, 1), 0.01),
+            ):
+                obj, res, widths = _run_box_bevel(scale, units)
+                self.assertTrue(res["ok"] and not res["clamped"], (scale, units, res))
+                self.assertEqual(len(widths), 8, (scale, units, widths))  # 4 bevel faces * 2 horizontal cross edges
+                for w in widths:
+                    self.assertLessEqual(abs(w - 0.25), 1e-4, f"scale={scale} units={units} width={w}")
+                self.assertTrue(self.api.check_trim_health(obj.name, image_name=img.name)["healthy"])
+                # Bevel faces must receive valid non-zero tss_zone
+                zones = [
+                    z.value
+                    for z, r in zip(obj.data.attributes["tss_zone"].data, obj.data.attributes["tss_region_id"].data)
+                    if r.value == 5
+                ]
+                self.assertTrue(all(z > 0 for z in zones), zones)
+
+            # Oversized bevel (0.25m on 0.20m box) would collapse adjacent walls -> cleanly rejected with 0 mesh mutation!
+            small_box, res_clamp, _ws = _run_box_bevel((1, 1, 1), 1.0, box_xy=0.20, box_z=1.0, target_rid=5)
+            self.assertFalse(res_clamp["ok"], res_clamp)
+            self.assertIn("退化为零面积", res_clamp["error"])
+            self.assertEqual(len(small_box.data.polygons), 6)
+
+            # Singular zero-scale matrix rejected cleanly with zero mutation
+            sing = _make_mesh_obj("SingularBox", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [(0, 1, 2, 3)])
+            sing.scale = (1.0, 0.0, 1.0)
+            bpy.context.view_layer.update()
+            bpy.ops.object.mode_set(mode="EDIT")
+            res_sing = bevel_trim_edges(sing, layout, region_id=5, image=img)
+            bpy.ops.object.mode_set(mode="OBJECT")
+            self.assertFalse(res_sing["ok"])
+            self.assertEqual(len(sing.data.polygons), 1)
+        finally:
+            scene.unit_settings.scale_length = 1.0
+
+    def test_v0610_shallow_frame_side_region_and_atomicity(self):
+        """0.6.10: Optional side_region_id fixes shallow window depth sides (BUTT_JOINT & MITER_45), honors unit_scale, creates named UV, and rejects invalid region_id atomically."""
+        from trim_sheet_studio.schema.presets import get_preset_layout
+        from trim_sheet_studio.core import layout_service as service
+        from trim_sheet_studio.core.trim_modeling import create_trim_frame_object
+
+        scene = bpy.context.scene
+        props = scene.tss_settings
+        img = service.generate_blockout_image(get_preset_layout("ULTIMATE_TRIM"), image_name="V0610Frame")["image"]
+        props.active_image = img
+        layout = service.get_layout(img)
+
+        # 1) Shallow 0.125m windows with main=#4 (0.25m) + side=#6 (0.125m): 0 density issues on BOTH BUTT_JOINT & MITER_45!
+        # Note: MITER_45 outer (6.8m) & inner (4.8m) welded reveal loops legitimately add 2 Follow Strip 4m cuts -> 16 side faces.
+        for cs, exp_faces, exp_side in (("BUTT_JOINT", 42, 14), ("MITER_45", 38, 16)):
+            r = create_trim_frame_object(
+                bpy.context,
+                layout,
+                region_id=4,
+                side_region_id=6,
+                image=img,
+                frame_type="WINDOW_4",
+                corner_style=cs,
+                width_m=1.6,
+                height_m=1.8,
+                depth_m=0.125,
+                snap_bar_width=True,
+                mullion_v=1,
+                mullion_h=1,
+                pivot="BOTTOM_CENTER",
+            )
+            self.assertTrue(r["ok"], r)
+            obj = r["object"]
+            self.assertEqual(len(obj.data.polygons), exp_faces, (cs, len(obj.data.polygons)))
+            rids = [d.value for d in obj.data.attributes["tss_region_id"].data]
+            self.assertEqual(rids.count(6), exp_side, (cs, rids))
+            zones = [d.value for d in obj.data.attributes["tss_zone"].data]
+            self.assertTrue(all(z > 0 for z in zones), (cs, zones))
+            self.assertTrue(self.api.check_trim_health(obj.name, image_name=img.name)["healthy"])
+
+        # 2) Explicit invalid region_id=999 rejected without creating orphan objects or exiting Edit Mode!
+        carrier = _make_mesh_obj("EditCarrier", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [(0, 1, 2, 3)])
+        bpy.ops.object.mode_set(mode="EDIT")
+        objs_before = set(bpy.data.objects.keys())
+        meshes_before = set(bpy.data.meshes.keys())
+        bad_r = create_trim_frame_object(bpy.context, layout, region_id=999, image=img)
+        self.assertFalse(bad_r["ok"])
+        self.assertEqual(set(bpy.data.objects.keys()), objs_before)
+        self.assertEqual(set(bpy.data.meshes.keys()), meshes_before)
+        self.assertEqual(carrier.mode, "EDIT")
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+        # 3) Named uv_layer_name on brand-new frame creates the UV layer & binds material UV node cleanly
+        r_uv = create_trim_frame_object(bpy.context, layout, region_id=4, image=img, uv_layer_name="TrimUV")
+        self.assertTrue(r_uv["ok"], r_uv)
+        self.assertIn("TrimUV", r_uv["object"].data.uv_layers.keys())
+        self.assertTrue(self.api.check_trim_health(r_uv["object"].name, image_name=img.name, uv_layer="TrimUV")["healthy"])
+
+        # 4) Centimeter scene (unit_scale=0.01): generated 1.2m x 2.2m frame has exact 1.2m x 2.2m world physical extent!
+        try:
+            scene.unit_settings.system = "METRIC"
+            scene.unit_settings.scale_length = 0.01
+            r_cm = create_trim_frame_object(bpy.context, layout, region_id=4, image=img, width_m=1.2, height_m=2.2)
+            self.assertTrue(r_cm["ok"], r_cm)
+            obj_cm = r_cm["object"]
+            xs = [v.co.x * 0.01 for v in obj_cm.data.vertices]
+            zs = [v.co.z * 0.01 for v in obj_cm.data.vertices]
+            self.assertAlmostEqual(max(xs) - min(xs), 1.2, places=4)
+            self.assertAlmostEqual(max(zs) - min(zs), 2.2, places=4)
+            self.assertTrue(self.api.check_trim_health(obj_cm.name, image_name=img.name)["healthy"])
+        finally:
+            scene.unit_settings.scale_length = 1.0
+
+    def test_v0610_miter_window_matrix_and_scope_aware_caps(self):
+        """0.6.10: 4-sided MITER_45 windows across boundary widths/heights/anchors, scope-aware corner caps, and triangle density/shear health."""
+        from trim_sheet_studio.schema.presets import get_preset_layout
+        from trim_sheet_studio.core import layout_service as service
+        from trim_sheet_studio.core.trim_modeling import create_trim_frame_object
+
+        props = bpy.context.scene.tss_settings
+        img = service.generate_blockout_image(get_preset_layout("ULTIMATE_TRIM"), image_name="V0610Miter")["image"]
+        props.active_image = img
+        layout = service.get_layout(img)
+
+        # 1) 4-sided MITER_45 window matrix (including 4.10m width, 4.10m height, and START/CENTER/END anchors!)
+        for w, h, anc in (
+            (3.99, 2.2, "START"),
+            (4.00, 2.2, "START"),
+            (4.01, 2.2, "START"),
+            (4.10, 2.2, "START"),
+            (4.10, 2.2, "CENTER"),
+            (4.10, 2.2, "END"),
+            (4.25, 2.2, "START"),
+            (4.60, 2.2, "CENTER"),
+            (8.10, 2.2, "START"),
+            (2.2, 4.10, "START"),
+        ):
+            r = create_trim_frame_object(
+                bpy.context,
+                layout,
+                region_id=4,
+                image=img,
+                frame_type="WINDOW_4",
+                corner_style="MITER_45",
+                width_m=w,
+                height_m=h,
+                depth_m=0.25,
+                anchor_mode=anc,
+            )
+            self.assertTrue(r["ok"], (w, h, anc, r))
+            hlth = self.api.check_trim_health(r["object"].name, image_name=img.name)
+            self.assertTrue(hlth["healthy"], (w, h, anc, hlth))
+
+        # 2) Scope-aware corner caps: partial sync, partial clear_autocuts, batch rule publish, and triangle density detection
+        l_obj = _make_mesh_obj(
+            "V0610CornerL",
+            [(0, 0, 0), (3.8, 0, 0), (4.3, 0.5, 0), (0, 0.5, 0), (3.8, -1.5, 0), (4.3, -1.5, 0)],
+            [(0, 1, 2, 3), (4, 5, 2, 1)],
+        )
+        self.assertTrue(self.api.assign_faces_region(l_obj.name, [0], 3, image_name=img.name)["ok"])
+        self.assertTrue(self.api.assign_faces_region(l_obj.name, [1], 3, image_name=img.name, orient=1)["ok"])
+        self.assertTrue(self.api.apply_trim_sync(l_obj.name, image_name=img.name, remainder_mode="STRICT_CROP")["ok"])
+
+        vert_idx = [f.index for f in l_obj.data.polygons if f.center.y < 0]
+        self.assertTrue(self.api.apply_trim_sync(l_obj.name, vert_idx, image_name=img.name, remainder_mode="STRICT_CROP")["ok"])
+        self.assertTrue(self.api.clear_autocuts(l_obj.name, vert_idx)["ok"])
+        # Batch set_region_rules preview must include CornerL without skipping it!
+        r_pub = self.api.set_region_rules(3, {"crop": "STRICT_CROP", "repeat": "MIRROR"}, img.name, preview=True)
+        self.assertTrue(r_pub["ok"] and not r_pub["skipped"] and l_obj.name in r_pub["updated"], r_pub)
+
+        # Shrinking 3-vert corner cap UV to 10% must be caught by health checker!
+        tri = next(f for f in l_obj.data.polygons if len(f.vertices) == 3)
+        uv_l = l_obj.data.uv_layers.active
+        pts = [uv_l.data[i].uv.copy() for i in tri.loop_indices]
+        for i, pt in zip(tri.loop_indices, pts):
+            uv_l.data[i].uv = pts[0] + 0.1 * (pt - pts[0])
+        h_tri = self.api.check_trim_health(l_obj.name, image_name=img.name)
+        self.assertFalse(h_tri["healthy"])
+        self.assertIn(tri.index, h_tri["issue_face_indices"])
+        self.assertIn(tri.index, h_tri["density_errors"])
+
+    def test_v0610_lightmap_rigid_rotate_preview_import_and_perf(self):
+        """0.6.10: Lightmap UV protection, atomic mirror failure, rigid 90deg rotate, default frame update, green preview parity, strict JSON/sidecar import, and O(N) Follow Strip."""
+        import json
+        import tempfile
+        import time
+        from pathlib import Path
+        from trim_sheet_studio.schema.presets import get_preset_layout
+        from trim_sheet_studio.core import layout_service as service, policy
+        from trim_sheet_studio.viewport import batch_cache
+
+        props = bpy.context.scene.tss_settings
+        img = service.generate_blockout_image(get_preset_layout("ULTIMATE_TRIM"), image_name="V0610Safety")["image"]
+        props.active_image = img
+        props.active_region_id = 4
+
+        # 1) Lightmap UV protection + corner cap U-scale preservation on mirror
+        l_obj = _make_mesh_obj(
+            "V0610LightmapL",
+            [(0, 0, 0), (3.8, 0, 0), (4.3, 0.5, 0), (0, 0.5, 0), (3.8, -1.5, 0), (4.3, -1.5, 0)],
+            [(0, 1, 2, 3), (4, 5, 2, 1)],
+        )
+        self.assertTrue(self.api.assign_faces_region(l_obj.name, [0], 3, image_name=img.name)["ok"])
+        self.assertTrue(self.api.assign_faces_region(l_obj.name, [1], 3, image_name=img.name, orient=1)["ok"])
+        self.assertTrue(self.api.apply_trim_sync(l_obj.name, image_name=img.name, remainder_mode="STRICT_CROP")["ok"])
+        lm = l_obj.data.uv_layers.new(name="Lightmap")
+        for i, item in enumerate(lm.data):
+            item.uv = (0.02 + i * 0.003, 0.01 + (i % 3) * 0.01)
+        l_obj.data.uv_layers.active = lm
+        lm_before = sorted(tuple(round(x, 6) for x in p.uv) for p in l_obj.data.uv_layers["Lightmap"].data)
+        keys_before = {d.value for d in l_obj.data.attributes["tss_uv_key"].data}
+        tri0 = next(f for f in l_obj.data.polygons if len(f.vertices) == 3)
+        trim_uv0 = l_obj.data.uv_layers["UVMap"]
+        u_before = max(trim_uv0.data[i].uv.x for i in tri0.loop_indices) - min(trim_uv0.data[i].uv.x for i in tri0.loop_indices)
+
+        self.assertEqual(bpy.ops.tss.mirror_trim(axis="X"), {"FINISHED"})
+        lm_after = sorted(tuple(round(x, 6) for x in p.uv) for p in l_obj.data.uv_layers["Lightmap"].data)
+        keys_after = {d.value for d in l_obj.data.attributes["tss_uv_key"].data}
+        self.assertEqual(lm_before, lm_after)
+        self.assertEqual(keys_before, keys_after)
+        tri1 = next(f for f in l_obj.data.polygons if len(f.vertices) == 3)
+        trim_uv1 = l_obj.data.uv_layers["UVMap"]
+        u_after = max(trim_uv1.data[i].uv.x for i in tri1.loop_indices) - min(trim_uv1.data[i].uv.x for i in tri1.loop_indices)
+        self.assertAlmostEqual(u_before, u_after, places=4)
+        self.assertTrue(self.api.apply_trim_sync(l_obj.name, list(range(len(l_obj.data.polygons))), image_name=img.name, remainder_mode="STRICT_CROP")["ok"])
+
+        # 2) Atomic rollback when bound UV layer was renamed
+        plane = _make_mesh_obj("V0610Atomic", [(0, 0, 0), (1, 0, 0), (1, 0, 0.5), (0, 0, 0.5)], [(0, 1, 2, 3)])
+        plane.data.uv_layers.new(name="Trim")
+        self.assertTrue(self.api.assign_faces_region(plane.name, [0], 3, image_name=img.name, uv_layer="Trim")["ok"])
+        plane.data.uv_layers["Trim"].name = "Color"
+        pts_before = [tuple(v.co) for v in plane.data.vertices]
+        self.assertEqual(bpy.ops.tss.mirror_trim(axis="X"), {"CANCELLED"})
+        self.assertEqual([tuple(v.co) for v in plane.data.vertices], pts_before)
+
+        # 3) Rigid 90deg Y rotation + default apply_trim_sync on generated frame
+        self.assertEqual(bpy.ops.tss.create_trim_frame(region_id=4), {"FINISHED"})
+        df = bpy.context.active_object
+        self.assertEqual(bpy.ops.tss.apply_trim_sync(), {"FINISHED"})
+        self.assertTrue(self.api.check_trim_health(df.name, image_name=img.name)["healthy"])
+        self.assertEqual(bpy.ops.tss.snap_rotate(axis="Y", angle_deg=90.0), {"FINISHED"})
+        self.assertTrue(self.api.check_trim_health(df.name, image_name=img.name)["healthy"])
+        self.assertEqual(bpy.ops.tss.apply_trim_sync(), {"FINISHED"})
+        self.assertTrue(self.api.check_trim_health(df.name, image_name=img.name)["healthy"])
+
+        # 4) Green preview parity with repeat_mode="MIRROR" & keep_uv_in_01=False
+        long_p = _make_mesh_obj("V0610MirrorPrev", [(0, 0, 0), (10, 0, 0), (10, 0, 0.5), (0, 0, 0.5)], [(0, 1, 2, 3)])
+        self.assertTrue(self.api.assign_faces_region(long_p.name, [0], 3, image_name=img.name)["ok"])
+        props.keep_uv_in_01 = False
+        props.repeat_mode = "MIRROR"
+        props.remainder_mode = "STRICT_CROP"
+        props.show_cut_preview = True
+        batch_cache.rebuild_cache_safe(bpy.context)
+        self.assertGreater(len(batch_cache.get_draw_cache()["cut_dashes"]), 0)
+        props.keep_uv_in_01 = True
+        props.repeat_mode = "REPEAT"
+
+        # 5) Strict JSON import & sidecar manual lock protection
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_f = Path(tmpdir) / "other.json"
+            bad_f.write_text('{"project":"demo"}', encoding="utf-8")
+            before_lay = service.get_layout(img)
+            self.assertFalse(service.import_layout_file(str(bad_f), image=img)["ok"])
+            self.assertEqual(service.get_layout(img), before_lay)
+
+            png_f = Path(tmpdir) / "sample.png"
+            img.save_render(str(png_f))
+            dest = service.import_trim_sheet_image_group(str(png_f))["image"]
+            old_lay = service.get_layout(dest)
+            policy.apply_rules(dest, 3, {"repeat": "MIRROR"}, manual=True)
+            rules_before = self.api.get_region_rules(3, dest.name)
+            png_f.with_suffix(".trim.json").write_text(json.dumps(old_lay), encoding="utf-8")
+            self.assertTrue(service.import_trim_sheet_image_group(str(png_f))["ok"])
+            self.assertEqual(self.api.get_region_rules(3, dest.name), rules_before)
+
+        # 6) O(N) Follow Strip linear-time check on 512-face welded strip
+        n_segs = 512
+        verts_s = [(i * 0.25, 0.0, 0.0) for i in range(n_segs + 1)] + [(i * 0.25, 0.0, 0.25) for i in range(n_segs + 1)]
+        faces_s = [(i, i + 1, n_segs + 1 + i + 1, n_segs + 1 + i) for i in range(n_segs)]
+        strip_obj = _make_mesh_obj("V0610Strip512", verts_s, faces_s)
+        self.assertTrue(self.api.assign_faces_region(strip_obj.name, list(range(n_segs)), 4, image_name=img.name)["ok"])
+        t0 = time.perf_counter()
+        r_s = self.api.apply_trim_sync(strip_obj.name, image_name=img.name, remainder_mode="STRICT_CROP")
+        elapsed = time.perf_counter() - t0
+        self.assertTrue(r_s["ok"], r_s)
+        self.assertLess(elapsed, 2.0, f"512-face Follow Strip too slow: {elapsed:.3f}s")
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestV063Regressions)

@@ -17,16 +17,18 @@ TrimSheet_Studio/
 │   ├── schema/                      # 纯 Python：规则、布局 Schema (1.3)、属性名、预设
 │   ├── core/                        # 核心业务层（严禁循环导入）
 │   │   ├── gap_solver.py            # 纯 Python：空白矩形求解与磁吸对齐
-│   │   ├── period_math.py           # 纯 Python：周期取样与切分点计算
+│   │   ├── period_math.py           # 纯 Python：周期取样、零漂移锚定与斜接断点计算
+│   │   ├── trim_modeling_math.py    # 纯 Python：正交/45° 门窗框配方、面角色与角度吸附
 │   │   ├── calibration.py           # 纯 Python + NumPy：标定贴图绘制
-│   │   ├── quad_slicer.py           # 底层四边面环带切分与安全拆线
+│   │   ├── quad_slicer.py           # 底层四边面环带切分、Follow Strip 与安全拆线
 │   │   ├── slice_engine.py          # 高层切分/同步协调器（重导出 quad_slicer）
+│   │   ├── trim_modeling.py         # BMesh 门窗框生成、公制世界倒角、对齐旋转与安全镜像
 │   │   ├── assembly.py              # 跨物体高度关联 / RUN 连续铺设 / BFS 锁传播
 │   │   ├── policy.py                # 无头规则发布层（禁止 import ui/viewport/properties）
 │   │   └── ...                      # transaction, placement, layout_service, health_checker 等
 │   ├── viewport/                    # 3D/UV/底图叠加绘制（dock_layout 负责纯几何布局）
 │   ├── operators/                   # Blender Operators（含 Ctrl+Z 撤销栈保护）
-│   ├── ui/                          # 3D / UV 侧边栏面板与菜单
+│   ├── ui/                          # 3D 主面板、独立建模子面板（停靠图下方）与 UV 面板
 │   ├── ai_bridge/                   # 17 个纯 JSON API（api.py ↔ mcp_tools.json 双向同步）
 │   └── registration.py              # 集中注册、快捷键、@persistent load_pre 与 policy 钩子
 ├── tests_tss/                       # 纯 Python 单元测试 + Blender 自动化回归套件
@@ -37,7 +39,7 @@ TrimSheet_Studio/
 ```
 
 ### 硬性架构约束（由 `tests_tss/test_unit_pure.py` 自动守护）
-- **纯 Python 模块隔离**：`schema/*`、`core/gap_solver.py`、`core/period_math.py`、`core/calibration.py` 禁止导入 `bpy`、`bmesh`、`gpu`、`blf`、`mathutils`。
+- **纯 Python 模块隔离**：`schema/*`、`core/gap_solver.py`、`core/period_math.py`、`core/trim_modeling_math.py`、`core/calibration.py` 禁止导入 `bpy`、`bmesh`、`gpu`、`blf`、`mathutils`。
 - **无头核心层**：`core/policy.py` 禁止导入 `properties`、`viewport`、`ui`；发布后的 UI/视口刷新一律通过 `registration.py` 中的 `register_post_publish_hook` 挂载。
 - **单向依赖 DAG**：底层切分留在 `core/quad_slicer.py`，禁止重新引入 `slice_engine ↔ assembly` 循环导入。
 - **AI Bridge 双向契约**：增删改 `ai_bridge/api.py` 的公开函数名、参数列表、必填项或默认值时，必须同步更新 `ai_bridge/mcp_tools.json`（保留 `additionalProperties: false`）与 `ai_bridge/SKILL.md`。
