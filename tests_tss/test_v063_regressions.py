@@ -1914,7 +1914,7 @@ class TestV063Regressions(unittest.TestCase):
         pipe = _make_flat("V070Pipe12", 2.0, 0.25, rid=4)
         bpy.context.view_layer.objects.active = pipe
         self.assertEqual(
-            bpy.ops.tss.strip_to_tube(segments=12, roll_axis="WIDTH", circumference_repeats=1.0, smooth_shading=True, cap_ends=False),
+            bpy.ops.tss.strip_to_tube(segments=12, roll_axis="WIDTH", circumference_repeats=1, smooth_shading=True, cap_ends=False),
             {"FINISHED"},
         )
         self.assertEqual(len(pipe.data.polygons), 12)
@@ -1952,7 +1952,7 @@ class TestV063Regressions(unittest.TestCase):
         pipe2x = _make_flat("V070Pipe2x", 2.0, 0.25, rid=4)
         bpy.context.view_layer.objects.active = pipe2x
         self.assertEqual(
-            bpy.ops.tss.strip_to_tube(segments=12, roll_axis="WIDTH", circumference_repeats=2.0),
+            bpy.ops.tss.strip_to_tube(segments=12, roll_axis="WIDTH", circumference_repeats=2),
             {"FINISHED"},
         )
         self.assertEqual(len(pipe2x.data.polygons), 12)

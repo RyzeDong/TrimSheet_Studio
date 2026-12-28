@@ -36,6 +36,19 @@ from .layout_service import (
     get_image_sheet_id,
     resolve_layout_for_face,
 )
+from .modeling_preflight import (
+    analyze_island_planarity,
+    analyze_strip_island_for_tube,
+    check_non_singular_metric_matrix,
+    count_non_manifold_edges,
+    extract_island_boundary_loops,
+    find_external_shared_boundary_edges,
+    metric_face_area,
+    metric_face_normal,
+    split_face_islands,
+    validate_faces_layouts,
+    verify_post_build_integrity,
+)
 from .quad_slicer import stage_sync, _find_dissolvable_autocut_edges
 from .ring_topology import get_quad_frame
 from .transaction import draft, commit_group, material_slot, metric_matrix, unit_scale
@@ -913,24 +926,161 @@ def _pick_orient_for_world_axis(face, mw, desired_dir, tile_mode="TILE_U", match
     return encode_orient(best_rot, 0, 0)
 
 
-def _metric_face_world_normal(face, mw):
-    """Compute outward metric world unit normal for any face (quad or polygon)."""
-    verts = list(face.verts)
-    if len(verts) < 3:
-        return Vector((0.0, 0.0, 1.0))
-    pts = [mw @ v.co for v in verts]
-    n = Vector((0.0, 0.0, 0.0))
-    cnt = len(pts)
-    for i in range(cnt):
-        a = pts[i]
-        b = pts[(i + 1) % cnt]
-        n.x += (a.y - b.y) * (a.z + b.z)
-        n.y += (a.z - b.z) * (a.x + b.x)
-        n.z += (a.x - b.x) * (a.y + b.y)
-    if n.length < 1e-12:
-        return Vector((0.0, 0.0, 1.0))
-    n.normalize()
-    return n
+def _select_turn_boundary_edge(bm):
+    """Resolve the single boundary end edge of a quad strip in Edit Mode."""
+    sel_edges = [e for e in bm.edges if e.select]
+    if not sel_edges:
+        return None, None, "请在编辑模式下选中条带末端的一条端边"
+    boundary_sel = [e for e in sel_edges if len(e.link_faces) == 1]
+    if len(sel_edges) == 1:
+        if not boundary_sel:
+            return None, None, "选中的边不是条带末端开口边，请选中条带一端的边界边"
+        e_end = sel_edges[0]
+    elif len(boundary_sel) == 1:
+        e_end = boundary_sel[0]
+    else:
+        return None, None, "请每次只选中条带末端的一条端边进行转折"
+    src_face = e_end.link_faces[0]
+    if len(src_face.verts) != 4:
+        return None, None, "仅支持从四边面条带端边执行转折"
+    return e_end, src_face, ""
+
+
+def _resolve_turn_inheritance(src_face, layers, layout, sheets, fallback_sid, fallback_reg, fallback_mat_idx):
+    """Resolve inherited Trim region, sheet, material, and tile_mode for turned strip faces."""
+    src_sid = int(src_face[layers[ATTR_FACE_SHEET_ID]])
+    src_rid = int(src_face[layers[ATTR_FACE_REGION_ID]])
+    eff_sid, eff_rid, eff_mat_idx = src_sid, src_rid, src_face.material_index
+    used_fallback_mat = False
+    if eff_rid <= 0 and fallback_reg is not None:
+        eff_sid = fallback_sid
+        eff_rid = int(fallback_reg["id"])
+        if fallback_mat_idx is not None:
+            eff_mat_idx = fallback_mat_idx
+            used_fallback_mat = True
+    eff_reg = None
+    if layout is not None and eff_rid > 0:
+        f_lay = resolve_layout_for_face(eff_sid, layout, sheets)
+        eff_reg = index_regions_by_id(f_lay).get(eff_rid)
+    tile_mode = str(eff_reg.get("tile_mode") or "TILE_U") if eff_reg is not None else "TILE_U"
+    return eff_sid, eff_rid, eff_mat_idx, used_fallback_mat, tile_mode
+
+
+def _build_turn_inset_square(
+    bm,
+    src_face,
+    v_p0_c,
+    v_p1_c,
+    e_side_p0,
+    e_side_p1,
+    len_p0,
+    len_p1,
+    plan,
+    layers,
+    mw_inv,
+):
+    """
+    Execute SQUARE_CORNER + INSET safely:
+    - Rejects welded side edges (prevents 5-gons & 3-face non-manifold edges).
+    - If `src_face` is already a W x W square, attaches directly off its free side edge without re-cutting.
+    - Otherwise splits `src_face` at distance W from the end edge so total outer width stays exact!
+    """
+    width_m = float(plan["width_m"])
+    min_src_len = min(len_p0, len_p1)
+    if min_src_len < width_m - 1e-3:
+        return {
+            "ok": False,
+            "error": f"原条带长度（{min_src_len*100:.1f}cm）小于带宽（{width_m*100:.1f}cm），无法内切等宽拐角；请先加长条带或在浮窗切换“外延拐角”",
+        }
+
+    already_square = abs(len_p0 - width_m) <= 1e-3 and abs(len_p1 - width_m) <= 1e-3
+    target_side = e_side_p0 if plan["turn_direction"] == "RIGHT" else e_side_p1
+    if already_square:
+        if len(target_side.link_faces) > 1:
+            return {
+                "ok": False,
+                "conflict_edge_indices": [target_side.index],
+                "error": "目标拐角侧边已与其他面焊接共用，直接转折会产生三面共边；请改用“外延拐角”或先分离该条带",
+            }
+        v_end_side = v_p0_c if plan["turn_direction"] == "RIGHT" else v_p1_c
+        v_back_side = target_side.other_vert(v_end_side)
+        base_pair = [v_back_side, v_end_side]
+        modified = []
+    else:
+        welded_sides = [e for e in (e_side_p0, e_side_p1) if len(e.link_faces) > 1]
+        if welded_sides:
+            return {
+                "ok": False,
+                "conflict_edge_indices": [e.index for e in welded_sides],
+                "error": "末端侧边与其他面焊接共用，内切转折会把邻面切坏成五边面或产生三面共边；请改用“外延拐角”或先分离该条带",
+            }
+        fac0 = max(1e-5, min(1.0 - 1e-5, width_m / max(len_p0, 1e-6)))
+        fac1 = max(1e-5, min(1.0 - 1e-5, width_m / max(len_p1, 1e-6)))
+        _ne0, v_cut0 = bmesh.utils.edge_split(e_side_p0, v_p0_c, fac0)
+        _ne1, v_cut1 = bmesh.utils.edge_split(e_side_p1, v_p1_c, fac1)
+        split_f, _nl = bmesh.utils.face_split(src_face, v_cut0, v_cut1)
+        copy_face_tss_attrs(src_face, split_f, layers)
+        split_f.material_index = src_face.material_index
+        split_f.smooth = src_face.smooth
+        if v_p0_c in src_face.verts and v_p1_c in src_face.verts:
+            corner_f, body_f = src_face, split_f
+        else:
+            corner_f, body_f = split_f, src_face
+        base_pair = [v_cut0, v_p0_c] if plan["turn_direction"] == "RIGHT" else [v_cut1, v_p1_c]
+        modified = [body_f, corner_f]
+
+    bm_verts = list(base_pair) + [bm.verts.new(mw_inv @ Vector(pt)) for pt in plan["new_verts"]]
+    created = [bm.faces.new([bm_verts[idx] for idx in f_ids]) for f_ids in plan["faces"]]
+    end_v0 = bm_verts[plan["end_edge"][0]]
+    end_v1 = bm_verts[plan["end_edge"][1]]
+    return {
+        "ok": True,
+        "created_faces": created,
+        "created_kinds": list(plan["face_kinds"]),
+        "modified_faces": modified,
+        "end_verts": (end_v0, end_v1),
+    }
+
+
+def _build_turn_direct(bm, src_face, v_p0_c, v_p1_c, e_side_p0, e_side_p1, min_src_len, plan, mw_inv):
+    """Execute EXTEND / MITER_45 / FOLD_OUT turns while guarding welded neighbor vertices."""
+    width_m = float(plan["width_m"])
+    if plan["turn_style"] == "MITER_45" and plan["corner_placement"] == "INSET":
+        if min_src_len <= width_m + 1e-3:
+            return {
+                "ok": False,
+                "error": f"原条带长度（{min_src_len*100:.1f}cm）不足以向内斜切 {width_m*100:.1f}cm，请改用“外延拐角”或先加长原条带",
+            }
+
+    bm_verts = [v_p0_c, v_p1_c]
+    if plan["move_verts"]:
+        conflict_edges = []
+        for v_idx in plan["move_verts"]:
+            v_mv = bm_verts[v_idx]
+            if len(v_mv.link_faces) > 1:
+                side_e = e_side_p0 if v_idx == 0 else e_side_p1
+                if len(side_e.link_faces) > 1:
+                    conflict_edges.append(side_e.index)
+        if conflict_edges:
+            return {
+                "ok": False,
+                "conflict_edge_indices": conflict_edges,
+                "error": "斜接端点与相邻面焊接共用，直接移动会拉坏邻面几何；请改用正交外延或先分离该条带",
+            }
+        for v_idx, new_pos in plan["move_verts"].items():
+            bm_verts[v_idx].co = mw_inv @ Vector(new_pos)
+
+    bm_verts.extend(bm.verts.new(mw_inv @ Vector(pt)) for pt in plan["new_verts"])
+    created = [bm.faces.new([bm_verts[idx] for idx in f_ids]) for f_ids in plan["faces"]]
+    end_v0 = bm_verts[plan["end_edge"][0]]
+    end_v1 = bm_verts[plan["end_edge"][1]]
+    return {
+        "ok": True,
+        "created_faces": created,
+        "created_kinds": list(plan["face_kinds"]),
+        "modified_faces": [src_face] if plan["move_verts"] else [],
+        "end_verts": (end_v0, end_v1),
+    }
 
 
 def turn_trim_strip(
@@ -940,7 +1090,7 @@ def turn_trim_strip(
     length_m=1.0,
     turn_direction="RIGHT",
     turn_style="SQUARE_CORNER",
-    corner_placement="EXTEND",
+    corner_placement="INSET",
     fold_angle_deg=90.0,
     region_id=0,
     image=None,
@@ -953,21 +1103,20 @@ def turn_trim_strip(
 ):
     """
     Turn an existing Trim strip cleanly from its selected boundary end edge in Edit Mode:
-    - Default `SQUARE_CORNER`: creates an equal-width W x W corner quad + turned bar (zero T-junctions)
-    - Optional `MITER_45`: 45-degree mitered trapezoid turn (native to 0.6.8/0.6.9 miter UV & slicing)
-    - Optional `FOLD_OUT`: out-of-plane fold by `fold_angle_deg` along the strip normal
-    Automatically inherits region/material, rotates UV orientation along the new bar, syncs 1:1 Trim UVs,
-    and selects the new far end edge for rapid sequential chaining.
+    - Default `SQUARE_CORNER` + `INSET`: carves the W x W corner inside the strip's end segment
+      so outer model dimensions NEVER widen unexpectedly (handles L == W squares directly too).
+    - Optional `EXTEND`, `MITER_45`, and `FOLD_OUT` styles.
+    - Guards welded neighbor edges against 5-gons & 3-face non-manifold edges, validates layouts/UVs
+      before commit, assigns independent zones per new face, and selects the new far end edge.
     """
     if obj is None or obj.type != "MESH":
         return {"ok": False, "error": "请先选中一个网格模型"}
     if obj.mode != "EDIT":
         return {"ok": False, "error": "请在编辑模式下选中条带末端的一条端边后再执行转折"}
 
-    mw = metric_matrix(obj)
-    if abs(mw.to_3x3().determinant()) < 1e-12:
-        return {"ok": False, "error": "物体世界变换矩阵奇异（存在零缩放），无法计算真实世界尺寸"}
-    mw_inv = mw.inverted()
+    mw, mw_inv, mat_err = check_non_singular_metric_matrix(obj, "条带转折")
+    if mat_err:
+        return {"ok": False, "error": mat_err}
 
     sheets = build_sheet_layout_map()
     fallback_img, fallback_sid, fallback_reg = (
@@ -983,51 +1132,32 @@ def turn_trim_strip(
     try:
         with draft(obj) as bm:
             layers = ensure_bmesh_layers(bm)
-            sheet_layer = layers[ATTR_FACE_SHEET_ID]
-            region_layer = layers[ATTR_FACE_REGION_ID]
-            orient_layer = layers[ATTR_FACE_ORIENT]
-            zone_layer = layers[ATTR_FACE_ZONE]
-            uv_key_layer = layers[ATTR_FACE_UV]
+            bm.edges.index_update()
+            prev_triple = count_non_manifold_edges(bm)
 
-            sel_edges = [e for e in bm.edges if e.select]
-            if not sel_edges:
-                return {"ok": False, "error": "请在编辑模式下选中条带末端的一条端边"}
-            boundary_sel = [e for e in sel_edges if len(e.link_faces) == 1]
-            if len(sel_edges) == 1:
-                if not boundary_sel:
-                    return {"ok": False, "error": "选中的边不是条带末端开口边，请选中条带一端的边界边"}
-                e_end = sel_edges[0]
-            elif len(boundary_sel) == 1:
-                e_end = boundary_sel[0]
-            else:
-                return {"ok": False, "error": "请每次只选中条带末端的一条端边进行转折"}
+            e_end, src_face, sel_err = _select_turn_boundary_edge(bm)
+            if sel_err:
+                return {"ok": False, "error": sel_err}
+            lay_err = validate_faces_layouts([src_face], layers, layout, sheets)
+            if lay_err:
+                return {"ok": False, "error": lay_err}
 
-            src_face = e_end.link_faces[0]
-            if len(src_face.verts) != 4:
-                return {"ok": False, "error": "仅支持从四边面条带端边执行转折"}
-
-            # Determine source strip outward forward direction and width in 1:1 metric world space
             v0, v1 = e_end.verts[0], e_end.verts[1]
             opp_verts = [v for v in src_face.verts if v not in (v0, v1)]
             if len(opp_verts) != 2:
                 return {"ok": False, "error": "无法识别源四边面条带的对边"}
-            p0_w = mw @ v0.co
-            p1_w = mw @ v1.co
-            mid_end = 0.5 * (p0_w + p1_w)
-            mid_opp = 0.5 * ((mw @ opp_verts[0].co) + (mw @ opp_verts[1].co))
-            fwd_w = mid_end - mid_opp
+            p0_w, p1_w = mw @ v0.co, mw @ v1.co
+            fwd_w = 0.5 * (p0_w + p1_w) - 0.5 * ((mw @ opp_verts[0].co) + (mw @ opp_verts[1].co))
             if fwd_w.length < 1e-6:
                 return {"ok": False, "error": "源条带长度过短，无法确定延伸方向"}
-            norm_w = _metric_face_world_normal(src_face, mw)
+            norm_w = metric_face_normal(src_face, mw)
 
-            # Side edges of src_face perpendicular to e_end
             side_e0 = next((e for e in src_face.edges if e != e_end and v0 in e.verts), None)
             side_e1 = next((e for e in src_face.edges if e != e_end and v1 in e.verts), None)
             if side_e0 is None or side_e1 is None:
                 return {"ok": False, "error": "无法识别源条带侧边"}
             src_len_0 = ((mw @ side_e0.verts[0].co) - (mw @ side_e0.verts[1].co)).length
             src_len_1 = ((mw @ side_e1.verts[0].co) - (mw @ side_e1.verts[1].co)).length
-            min_src_len = min(src_len_0, src_len_1)
 
             plan = compute_strip_turn_geometry(
                 tuple(p0_w),
@@ -1040,9 +1170,6 @@ def turn_trim_strip(
                 corner_placement=corner_placement,
                 fold_angle_deg=fold_angle_deg,
             )
-            width_m = float(plan["width_m"])
-
-            # Canonical endpoint order (v_p0_c, v_p1_c) matching plan indices (0, 1)
             if plan["swapped"]:
                 v_p0_c, v_p1_c = v1, v0
                 e_side_p0, e_side_p1 = side_e1, side_e0
@@ -1052,106 +1179,50 @@ def turn_trim_strip(
                 e_side_p0, e_side_p1 = side_e0, side_e1
                 len_p0, len_p1 = src_len_0, src_len_1
 
-            # Resolve Trim region & material inheritance
-            src_sid = int(src_face[sheet_layer])
-            src_rid = int(src_face[region_layer])
-            src_mat_idx = src_face.material_index
-            src_uv_key = int(src_face[uv_key_layer])
+            eff_sid, eff_rid, eff_mat_idx, used_fallback_mat, tile_mode = _resolve_turn_inheritance(
+                src_face, layers, layout, sheets, fallback_sid, fallback_reg, fallback_mat_idx
+            )
+            src_uv_key = int(src_face[layers[ATTR_FACE_UV]])
             src_smooth = bool(src_face.smooth)
-            next_zone = max((int(f[zone_layer]) for f in bm.faces), default=0) + 1
-
-            eff_sid = src_sid
-            eff_rid = src_rid
-            eff_mat_idx = src_mat_idx
-            used_fallback_mat = False
-            if eff_rid <= 0 and fallback_reg is not None:
-                eff_sid = fallback_sid
-                eff_rid = int(fallback_reg["id"])
-                if fallback_mat_idx is not None:
-                    eff_mat_idx = fallback_mat_idx
-                    used_fallback_mat = True
-
-            eff_reg = None
-            if layout is not None and eff_rid > 0:
-                f_lay = resolve_layout_for_face(eff_sid, layout, sheets)
-                eff_reg = index_regions_by_id(f_lay).get(eff_rid)
-            tile_mode = str(eff_reg.get("tile_mode") or "TILE_U") if eff_reg is not None else "TILE_U"
-
-            created_faces = []
-            created_kinds = []
-            modified_src_faces = []
 
             if plan["turn_style"] == "SQUARE_CORNER" and plan["requires_inset_cut"]:
-                if min_src_len <= width_m + 1e-3:
-                    return {
-                        "ok": False,
-                        "error": f"原条带长度（{min_src_len*100:.1f}cm）不足以向内切出 {width_m*100:.1f}cm 拐角，请改用“外延拐角”或先加长原条带",
-                    }
-                fac0 = max(1e-5, min(1.0 - 1e-5, width_m / max(len_p0, 1e-6)))
-                fac1 = max(1e-5, min(1.0 - 1e-5, width_m / max(len_p1, 1e-6)))
-                _ne0, v_cut0 = bmesh.utils.edge_split(e_side_p0, v_p0_c, fac0)
-                _ne1, v_cut1 = bmesh.utils.edge_split(e_side_p1, v_p1_c, fac1)
-                split_f, _nl = bmesh.utils.face_split(src_face, v_cut0, v_cut1)
-                copy_face_tss_attrs(src_face, split_f, layers)
-                split_f.material_index = src_mat_idx
-                split_f.smooth = src_smooth
-                if v_p0_c in src_face.verts and v_p1_c in src_face.verts:
-                    corner_f, body_f = src_face, split_f
-                else:
-                    corner_f, body_f = split_f, src_face
-                modified_src_faces.extend([body_f, corner_f])
-
-                base_pair = [v_cut0, v_p0_c] if plan["turn_direction"] == "RIGHT" else [v_cut1, v_p1_c]
-                bm_verts = list(base_pair)
-                for pt in plan["new_verts"]:
-                    bm_verts.append(bm.verts.new(mw_inv @ Vector(pt)))
-                for f_ids, kind in zip(plan["faces"], plan["face_kinds"]):
-                    nf = bm.faces.new([bm_verts[idx] for idx in f_ids])
-                    created_faces.append(nf)
-                    created_kinds.append(kind)
-                end_v0 = bm_verts[plan["end_edge"][0]]
-                end_v1 = bm_verts[plan["end_edge"][1]]
+                built = _build_turn_inset_square(
+                    bm, src_face, v_p0_c, v_p1_c, e_side_p0, e_side_p1, len_p0, len_p1, plan, layers, mw_inv
+                )
             else:
-                if plan["turn_style"] == "MITER_45" and plan["corner_placement"] == "INSET":
-                    if min_src_len <= width_m + 1e-3:
-                        return {
-                            "ok": False,
-                            "error": f"原条带长度（{min_src_len*100:.1f}cm）不足以向内斜切 {width_m*100:.1f}cm，请改用“外延拐角”或先加长原条带",
-                        }
-                bm_verts = [v_p0_c, v_p1_c]
-                for v_idx, new_pos in plan["move_verts"].items():
-                    bm_verts[v_idx].co = mw_inv @ Vector(new_pos)
-                if plan["move_verts"]:
-                    modified_src_faces.append(src_face)
-                for pt in plan["new_verts"]:
-                    bm_verts.append(bm.verts.new(mw_inv @ Vector(pt)))
-                for f_ids, kind in zip(plan["faces"], plan["face_kinds"]):
-                    nf = bm.faces.new([bm_verts[idx] for idx in f_ids])
-                    created_faces.append(nf)
-                    created_kinds.append(kind)
-                end_v0 = bm_verts[plan["end_edge"][0]]
-                end_v1 = bm_verts[plan["end_edge"][1]]
+                built = _build_turn_direct(
+                    bm, src_face, v_p0_c, v_p1_c, e_side_p0, e_side_p1, min(len_p0, len_p1), plan, mw_inv
+                )
+            if not built.get("ok"):
+                return built
 
             bm.normal_update()
+            created_faces = built["created_faces"]
+            created_kinds = built["created_kinds"]
+            modified_faces = built["modified_faces"]
+            end_v0, end_v1 = built["end_verts"]
 
+            zone_layer = layers[ATTR_FACE_ZONE]
+            next_zone = max((int(f[zone_layer]) for f in bm.faces), default=0) + 1
             bar_dir = Vector(plan["bar_axis_long"])
             corner_dir = Vector(plan["corner_axis_long"])
+
             for nf, kind in zip(created_faces, created_kinds):
-                nf[sheet_layer] = eff_sid
-                nf[region_layer] = eff_rid
+                nf[layers[ATTR_FACE_SHEET_ID]] = eff_sid
+                nf[layers[ATTR_FACE_REGION_ID]] = eff_rid
                 nf[zone_layer] = next_zone
+                next_zone += 1  # Independent zone per face avoids false FIT_LOCKED grouping
                 if src_uv_key and not uv_layer_name:
-                    nf[uv_key_layer] = src_uv_key
+                    nf[layers[ATTR_FACE_UV]] = src_uv_key
                 nf.material_index = eff_mat_idx
                 nf.smooth = src_smooth
                 axis_target = corner_dir if kind == "CORNER" else bar_dir
-                nf[orient_layer] = _pick_orient_for_world_axis(nf, mw, axis_target, tile_mode=tile_mode)
+                nf[layers[ATTR_FACE_ORIENT]] = _pick_orient_for_world_axis(nf, mw, axis_target, tile_mode=tile_mode)
 
-            # Sync newly created faces (and any reshaped source face) while leaving other faces untouched
             sync_targets = []
             seen_sync = set()
-            for f in list(modified_src_faces) + list(created_faces):
-                if f.is_valid and int(f[region_layer]) > 0 and f not in seen_sync:
+            for f in list(modified_faces) + list(created_faces):
+                if f.is_valid and int(f[layers[ATTR_FACE_REGION_ID]]) > 0 and f not in seen_sync:
                     seen_sync.add(f)
                     sync_targets.append(f)
 
@@ -1176,7 +1247,9 @@ def turn_trim_strip(
                     sheet_layouts=sheets,
                 )
 
-            # Select ONLY the new far end edge so artist can immediately chain the next turn!
+            verify_post_build_integrity(bm, prev_triple, sync_targets, layers, layout, uv_layer_name=uv_layer_name)
+
+            # Select ONLY the new far end edge so artist can immediately chain the next turn
             for v in bm.verts:
                 v.select = False
             for e in bm.edges:
@@ -1194,7 +1267,8 @@ def turn_trim_strip(
                 "ok": True,
                 "created_faces": len(created_faces),
                 "mapped_faces": mapped,
-                "width_m": round(width_m, 6),
+                "mapped_uv": bool(layout is not None and mapped > 0),
+                "width_m": round(float(plan["width_m"]), 6),
                 "length_m": round(max(0.01, float(length_m)), 6),
                 "turn_style": plan["turn_style"],
                 "turn_direction": plan["turn_direction"],
@@ -1205,13 +1279,139 @@ def turn_trim_strip(
         return {"ok": False, "error": str(exc)}
 
 
+def _build_tube_for_island(
+    bm,
+    island,
+    info,
+    layers,
+    layout,
+    sheets,
+    mw,
+    mw_inv,
+    *,
+    segments,
+    roll_mode,
+    int_repeats,
+    invert_normals,
+    smooth_shading,
+    cap_ends,
+    fallback_sid,
+    fallback_reg,
+    fallback_mat_idx,
+    uv_layer_name,
+    next_zone,
+):
+    """Replace one validated planar rectangular strip island in-place with an exact-TD tube."""
+    src_face = info["src_face"]
+    eff_sid, eff_rid, eff_mat_idx, used_fallback_mat, tile_mode = _resolve_turn_inheritance(
+        src_face, layers, layout, sheets, fallback_sid, fallback_reg, fallback_mat_idx
+    )
+    src_uv_key = int(src_face[layers[ATTR_FACE_UV]])
+
+    axis_u_w, axis_v_w = info["axis_u_w"], info["axis_v_w"]
+    span_u, span_v = info["span_u"], info["span_v"]
+    if tile_mode == "TILE_U":
+        len_is_u = (roll_mode == "WIDTH")
+    elif tile_mode == "TILE_V":
+        len_is_u = (roll_mode == "LENGTH")
+    else:
+        long_is_u = span_u >= span_v
+        len_is_u = long_is_u if roll_mode == "WIDTH" else (not long_is_u)
+
+    axis_len_w = axis_u_w if len_is_u else axis_v_w
+    axis_wrap_w = axis_v_w if len_is_u else axis_u_w
+    wrap_width_m = span_v if len_is_u else span_u
+    match_axis = "U" if len_is_u else "V"
+
+    pts_w = info["pts_w"]
+    n0 = info["normal"]
+    mid_u = 0.5 * (info["u_min"] + info["u_max"])
+    mid_v = 0.5 * (info["v_min"] + info["v_max"])
+    mid_n = sum(p.dot(n0) for p in pts_w) / float(len(pts_w))
+    origin_w = axis_u_w * mid_u + axis_v_w * mid_v + n0 * mid_n
+
+    raw_stations = sorted((p - origin_w).dot(axis_len_w) for p in pts_w)
+    axial_positions = [raw_stations[0]]
+    for s in raw_stations[1:]:
+        if s - axial_positions[-1] > 1e-3:
+            axial_positions.append(s)
+    if len(axial_positions) < 2:
+        half_l = 0.5 * (span_u if len_is_u else span_v)
+        axial_positions = [-half_l, half_l]
+
+    recipe = compute_strip_to_tube_geometry(
+        tuple(origin_w),
+        tuple(axis_len_w),
+        tuple(axis_wrap_w),
+        axial_positions,
+        wrap_width_m,
+        segments=segments,
+        circumference_repeats=float(int_repeats),
+        invert_normals=invert_normals,
+        cap_ends=cap_ends,
+    )
+
+    # Remove ONLY this island's faces and its own orphaned edges/verts
+    old_edges = {e for f in island for e in f.edges}
+    bmesh.ops.delete(bm, geom=list(island), context="FACES_ONLY")
+    orphan_edges = [e for e in old_edges if e.is_valid and not e.link_faces]
+    if orphan_edges:
+        bmesh.ops.delete(bm, geom=orphan_edges, context="EDGES")
+    orphan_verts = [v for v in info["all_verts"] if v.is_valid and not v.link_edges and not v.link_faces]
+    if orphan_verts:
+        bmesh.ops.delete(bm, geom=orphan_verts, context="VERTS")
+
+    bm_verts = [bm.verts.new(mw_inv @ Vector(pt)) for pt in recipe["verts"]]
+    barrel_faces = []
+    for f_ids in recipe["barrel_faces"]:
+        bf = bm.faces.new([bm_verts[idx] for idx in f_ids])
+        bf.smooth = bool(smooth_shading)
+        bf[layers[ATTR_FACE_SHEET_ID]] = eff_sid
+        bf[layers[ATTR_FACE_REGION_ID]] = eff_rid
+        bf[layers[ATTR_FACE_ZONE]] = next_zone
+        if src_uv_key and not uv_layer_name:
+            bf[layers[ATTR_FACE_UV]] = src_uv_key
+        bf.material_index = eff_mat_idx
+        barrel_faces.append(bf)
+
+    cap_faces = []
+    for c_ids in recipe["cap_faces"]:
+        cf = bm.faces.new([bm_verts[idx] for idx in c_ids])
+        cf.smooth = False
+        cf[layers[ATTR_FACE_SHEET_ID]] = eff_sid
+        cf[layers[ATTR_FACE_REGION_ID]] = eff_rid
+        cf[layers[ATTR_FACE_ZONE]] = next_zone + 1
+        if src_uv_key and not uv_layer_name:
+            cf[layers[ATTR_FACE_UV]] = src_uv_key
+        cf.material_index = eff_mat_idx
+        cap_faces.append(cf)
+
+    bm.normal_update()
+    for va_i, vb_i in recipe["seam_edge_vert_pairs"]:
+        se = bm.edges.get((bm_verts[va_i], bm_verts[vb_i]))
+        if se is not None:
+            se.seam = True
+    for bf in barrel_faces:
+        bf[layers[ATTR_FACE_ORIENT]] = _pick_orient_for_world_axis(
+            bf, mw, axis_len_w, tile_mode=tile_mode, match_axis=match_axis, exact_sign=True
+        )
+
+    return {
+        "barrel_faces": barrel_faces,
+        "cap_faces": cap_faces,
+        "recipe": recipe,
+        "region_id": eff_rid,
+        "used_fallback_mat": used_fallback_mat,
+    }
+
+
 def wrap_strip_to_tube(
     obj,
     layout=None,
     *,
     segments=12,
     roll_axis="WIDTH",
-    circumference_repeats=1.0,
+    circumference_repeats=1,
     invert_normals=False,
     smooth_shading=True,
     cap_ends=False,
@@ -1225,23 +1425,28 @@ def wrap_strip_to_tube(
     auto_assign_material=True,
 ):
     """
-    Roll a flat quad Trim strip (single or multi-segment planar strip) into a closed, welded,
-    exact-texel-density cylinder/tube centered on the strip's centerline.
-    Marks the longitudinal UV seam, aligns consistent per-face `tss_orient` around 360 degrees,
-    and runs `stage_sync` (with `_build_tube_cross_rings`) so both initial wrap and future length
-    extensions preserve exact 1:1 texel density with zero health errors.
+    Roll one or more independent flat rectangular quad Trim strips into separate closed, welded,
+    exact-texel-density tubes centered on each strip's own centerline (NEVER merges gaps across
+    disjoint or parallel strips). Enforces integer circumference repeats (1..8) for exact 1:1 TD.
     """
     if obj is None or obj.type != "MESH":
         return {"ok": False, "error": "请先选中一个网格模型"}
 
-    mw = metric_matrix(obj)
-    if abs(mw.to_3x3().determinant()) < 1e-12:
-        return {"ok": False, "error": "物体世界变换矩阵奇异（存在零缩放），无法卷成圆管"}
-    mw_inv = mw.inverted()
+    mw, mw_inv, mat_err = check_non_singular_metric_matrix(obj, "卷成圆管")
+    if mat_err:
+        return {"ok": False, "error": mat_err}
 
     roll_mode = str(roll_axis or "WIDTH").upper()
     if roll_mode not in ("WIDTH", "LENGTH"):
         return {"ok": False, "error": f"不支持的卷绕方向: {roll_axis}"}
+
+    raw_rep = float(circumference_repeats)
+    int_repeats = int(round(raw_rep))
+    if abs(raw_rep - int_repeats) > 1e-4 or int_repeats < 1 or int_repeats > 8:
+        return {
+            "ok": False,
+            "error": "整圈接花仅支持整数周向圈数（1~8 圈），以保证接缝严密与 1:1 像素密度",
+        }
 
     sheets = build_sheet_layout_map()
     fallback_img, fallback_sid, fallback_reg = (
@@ -1257,172 +1462,76 @@ def wrap_strip_to_tube(
     try:
         with draft(obj) as bm:
             layers = ensure_bmesh_layers(bm)
-            sheet_layer = layers[ATTR_FACE_SHEET_ID]
-            region_layer = layers[ATTR_FACE_REGION_ID]
-            orient_layer = layers[ATTR_FACE_ORIENT]
-            zone_layer = layers[ATTR_FACE_ZONE]
-            uv_key_layer = layers[ATTR_FACE_UV]
+            prev_triple = count_non_manifold_edges(bm)
 
             is_edit = obj.mode == "EDIT"
-            if is_edit:
-                target_faces = [f for f in bm.faces if f.select]
-                if not target_faces:
-                    return {"ok": False, "error": "请在编辑模式下先选中要卷成圆管的平面条带面"}
-            else:
-                target_faces = list(bm.faces)
-                if not target_faces:
-                    return {"ok": False, "error": "当前网格没有任何面"}
+            target_faces = [f for f in bm.faces if f.select] if is_edit else list(bm.faces)
+            if not target_faces:
+                return {
+                    "ok": False,
+                    "error": "请在编辑模式下先选中要卷成圆管的平面条带面" if is_edit else "当前网格没有任何面",
+                }
 
-            if any(len(f.verts) != 4 for f in target_faces):
-                return {"ok": False, "error": "仅支持将四边面平面条带卷成圆管"}
+            lay_err = validate_faces_layouts(target_faces, layers, layout, sheets)
+            if lay_err:
+                return {"ok": False, "error": lay_err}
 
-            # Verify coplanarity of selected faces
-            n0 = _metric_face_world_normal(target_faces[0], mw)
-            for f in target_faces[1:]:
-                nf = _metric_face_world_normal(f, mw)
-                if abs(n0.dot(nf)) < 0.98:
-                    return {"ok": False, "error": "仅支持将共面平面条带卷成圆管，请勿同时选中弯折或立体面"}
+            # Validate EVERY connected island up front before mutating anything in bm
+            islands = split_face_islands(target_faces, by_verts=True)
+            validated = []
+            for island in islands:
+                info = analyze_strip_island_for_tube(island, layers, mw)
+                if not info.get("ok"):
+                    return {"ok": False, "error": info["error"]}
+                validated.append((island, info))
 
-            # Pick reference assigned face (or first face) for region/material/orientation
-            src_face = next((f for f in target_faces if int(f[region_layer]) > 0), target_faces[0])
-            src_sid = int(src_face[sheet_layer])
-            src_rid = int(src_face[region_layer])
-            src_mat_idx = src_face.material_index
-            src_uv_key = int(src_face[uv_key_layer])
-            next_zone = max((int(f[zone_layer]) for f in bm.faces), default=0) + 1
-
-            eff_sid = src_sid
-            eff_rid = src_rid
-            eff_mat_idx = src_mat_idx
+            next_zone = max((int(f[layers[ATTR_FACE_ZONE]]) for f in bm.faces), default=0) + 1
+            all_barrel = []
+            all_caps = []
+            recipes = []
             used_fallback_mat = False
-            if eff_rid <= 0 and fallback_reg is not None:
-                eff_sid = fallback_sid
-                eff_rid = int(fallback_reg["id"])
-                if fallback_mat_idx is not None:
-                    eff_mat_idx = fallback_mat_idx
-                    used_fallback_mat = True
+            last_rid = 0
 
-            eff_reg = None
-            if layout is not None and eff_rid > 0:
-                f_lay = resolve_layout_for_face(eff_sid, layout, sheets)
-                eff_reg = index_regions_by_id(f_lay).get(eff_rid)
-            tile_mode = str(eff_reg.get("tile_mode") or "TILE_U") if eff_reg is not None else "TILE_U"
-
-            fr0 = get_quad_frame(src_face, mw, int(src_face[orient_layer]))
-            if fr0 is None:
-                return {"ok": False, "error": "无法识别平面条带的方向坐标系"}
-            c0 = fr0["corners"]
-            axis_u_w = ((mw @ c0[1].co) - (mw @ c0[0].co)).normalized()
-            axis_v_w = ((mw @ c0[3].co) - (mw @ c0[0].co)).normalized()
-
-            all_verts = {v for f in target_faces for v in f.verts}
-            pts_w = [mw @ v.co for v in all_verts]
-            u_vals = [p.dot(axis_u_w) for p in pts_w]
-            v_vals = [p.dot(axis_v_w) for p in pts_w]
-            span_u = max(u_vals) - min(u_vals)
-            span_v = max(v_vals) - min(v_vals)
-            if span_u <= 1e-5 or span_v <= 1e-5:
-                return {"ok": False, "error": "选中面片尺寸退化，无法卷成圆管"}
-
-            # Decide which strip axis runs along the tube length vs wraps around the circle
-            if tile_mode == "TILE_U":
-                len_is_u = (roll_mode == "WIDTH")
-            elif tile_mode == "TILE_V":
-                len_is_u = (roll_mode == "LENGTH")
-            else:
-                long_is_u = span_u >= span_v
-                len_is_u = long_is_u if roll_mode == "WIDTH" else (not long_is_u)
-
-            axis_len_w = axis_u_w if len_is_u else axis_v_w
-            axis_wrap_w = axis_v_w if len_is_u else axis_u_w
-            wrap_width_m = span_v if len_is_u else span_u
-            match_axis = "U" if len_is_u else "V"
-
-            # Centerline origin of the flat strip in metric world space
-            mid_u = 0.5 * (min(u_vals) + max(u_vals))
-            mid_v = 0.5 * (min(v_vals) + max(v_vals))
-            mid_n = sum(p.dot(n0) for p in pts_w) / float(len(pts_w))
-            origin_w = axis_u_w * mid_u + axis_v_w * mid_v + n0 * mid_n
-
-            # Collect unique sorted axial stations (preserves multi-segment strip cuts along length)
-            raw_stations = sorted((p - origin_w).dot(axis_len_w) for p in pts_w)
-            axial_positions = [raw_stations[0]]
-            for s in raw_stations[1:]:
-                if s - axial_positions[-1] > 1e-3:
-                    axial_positions.append(s)
-            if len(axial_positions) < 2:
-                axial_positions = [-0.5 * (span_u if len_is_u else span_v), 0.5 * (span_u if len_is_u else span_v)]
-
-            recipe = compute_strip_to_tube_geometry(
-                tuple(origin_w),
-                tuple(axis_len_w),
-                tuple(axis_wrap_w),
-                axial_positions,
-                wrap_width_m,
-                segments=segments,
-                circumference_repeats=circumference_repeats,
-                invert_normals=invert_normals,
-                cap_ends=cap_ends,
-            )
-
-            # Remove only the target strip faces and their own orphaned edges/verts
-            old_edges = {e for f in target_faces for e in f.edges}
-            bmesh.ops.delete(bm, geom=target_faces, context="FACES_ONLY")
-            orphan_edges = [e for e in old_edges if e.is_valid and not e.link_faces]
-            if orphan_edges:
-                bmesh.ops.delete(bm, geom=orphan_edges, context="EDGES")
-            orphan_verts = [v for v in all_verts if v.is_valid and not v.link_edges and not v.link_faces]
-            if orphan_verts:
-                bmesh.ops.delete(bm, geom=orphan_verts, context="VERTS")
-
-            bm_verts = [bm.verts.new(mw_inv @ Vector(pt)) for pt in recipe["verts"]]
-            barrel_faces = []
-            for f_ids in recipe["barrel_faces"]:
-                bf = bm.faces.new([bm_verts[idx] for idx in f_ids])
-                bf.smooth = bool(smooth_shading)
-                bf[sheet_layer] = eff_sid
-                bf[region_layer] = eff_rid
-                bf[zone_layer] = next_zone
-                if src_uv_key and not uv_layer_name:
-                    bf[uv_key_layer] = src_uv_key
-                bf.material_index = eff_mat_idx
-                barrel_faces.append(bf)
-
-            cap_faces = []
-            for c_ids in recipe["cap_faces"]:
-                cf = bm.faces.new([bm_verts[idx] for idx in c_ids])
-                cf.smooth = False
-                cf[sheet_layer] = eff_sid
-                cf[region_layer] = eff_rid
-                cf[zone_layer] = next_zone + 1
-                if src_uv_key and not uv_layer_name:
-                    cf[uv_key_layer] = src_uv_key
-                cf.material_index = eff_mat_idx
-                cap_faces.append(cf)
-
-            bm.normal_update()
-
-            # Mark longitudinal UV seam cleanly along ring index 0
-            for va_i, vb_i in recipe["seam_edge_vert_pairs"]:
-                se = bm.edges.get((bm_verts[va_i], bm_verts[vb_i]))
-                if se is not None:
-                    se.seam = True
-
-            # Lock consistent 360-degree orientation around the cylinder so zero gimbal flips occur
-            for bf in barrel_faces:
-                bf[orient_layer] = _pick_orient_for_world_axis(
-                    bf, mw, axis_len_w, tile_mode=tile_mode, match_axis=match_axis, exact_sign=True
+            for island, info in validated:
+                built = _build_tube_for_island(
+                    bm,
+                    island,
+                    info,
+                    layers,
+                    layout,
+                    sheets,
+                    mw,
+                    mw_inv,
+                    segments=segments,
+                    roll_mode=roll_mode,
+                    int_repeats=int_repeats,
+                    invert_normals=invert_normals,
+                    smooth_shading=smooth_shading,
+                    cap_ends=cap_ends,
+                    fallback_sid=fallback_sid,
+                    fallback_reg=fallback_reg,
+                    fallback_mat_idx=fallback_mat_idx,
+                    uv_layer_name=uv_layer_name,
+                    next_zone=next_zone,
                 )
+                next_zone += 2
+                all_barrel.extend(built["barrel_faces"])
+                all_caps.extend(built["cap_faces"])
+                recipes.append(built["recipe"])
+                used_fallback_mat = used_fallback_mat or built["used_fallback_mat"]
+                last_rid = built["region_id"]
 
             mapped = 0
-            if layout is not None and eff_rid > 0:
+            assigned_barrel = [f for f in all_barrel if f.is_valid and int(f[layers[ATTR_FACE_REGION_ID]]) > 0]
+            assigned_caps = [f for f in all_caps if f.is_valid and int(f[layers[ATTR_FACE_REGION_ID]]) > 0]
+            if layout is not None and (assigned_barrel or assigned_caps):
                 mapped = _sync_or_fallback_uv(
                     obj,
                     bm,
                     layers,
                     layout,
-                    barrel_faces,
-                    cap_faces,
+                    assigned_barrel,
+                    assigned_caps,
                     uv_layer_name=uv_layer_name,
                     remainder_mode="STRICT_CROP",
                     repeat_mode=repeat_mode,
@@ -1433,7 +1542,10 @@ def wrap_strip_to_tube(
                     sheet_layouts=sheets,
                 )
 
-            # Select new tube cleanly in Edit Mode
+            verify_post_build_integrity(
+                bm, prev_triple, assigned_barrel + assigned_caps, layers, layout, uv_layer_name=uv_layer_name
+            )
+
             if is_edit:
                 for v in bm.verts:
                     v.select = False
@@ -1442,84 +1554,318 @@ def wrap_strip_to_tube(
                 for f in bm.faces:
                     f.select = False
                 bm.select_mode = {"FACE"}
-                for f in barrel_faces + cap_faces:
+                for f in all_barrel + all_caps:
                     if f.is_valid:
                         f.select = True
                 bm.select_flush_mode()
 
             commit_group([(obj, bm, mats_to_append if used_fallback_mat else ())])
+            first_r = recipes[0]
             return {
                 "ok": True,
-                "barrel_faces": len(barrel_faces),
-                "cap_faces": len(cap_faces),
+                "tube_count": len(recipes),
+                "barrel_faces": len(all_barrel),
+                "cap_faces": len(all_caps),
                 "mapped_faces": mapped,
-                "segments": int(recipe["segments"]),
-                "radius_m": round(float(recipe["radius_m"]), 6),
-                "diameter_m": round(2.0 * float(recipe["radius_m"]), 6),
-                "circumference_m": round(float(recipe["circumference_m"]), 6),
-                "axial_length_m": round(float(recipe["axial_length_m"]), 6),
-                "region_id": eff_rid,
+                "mapped_uv": bool(layout is not None and mapped > 0),
+                "segments": int(first_r["segments"]),
+                "radius_m": round(float(first_r["radius_m"]), 6),
+                "diameter_m": round(2.0 * float(first_r["radius_m"]), 6),
+                "circumference_m": round(float(first_r["circumference_m"]), 6),
+                "axial_length_m": round(float(first_r["axial_length_m"]), 6),
+                "region_id": last_rid,
             }
     except (ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
-def _extract_island_boundary_loops(island_set):
+def _compute_even_thickness_offset_vec(vert, island_set, mw, thickness_m, flip_direction):
     """
-    Chain boundary edges of a single edge-connected face island into ordered vertex loops.
-    Returns list of `(vert_list, edge_list)` tuples.
+    Compute exact Even-Thickness metric world offset vector for a vertex on a non-planar folded shell
+    so every incident face receives true perpendicular thickness `thickness_m`.
     """
-    # Map directed front-face perimeter edges: v0 -> (v1, edge, face)
-    outgoing = {}
-    boundary_edges = []
-    for f in island_set:
+    sign = 1.0 if flip_direction else -1.0
+    unique_normals = []
+    for lf in vert.link_faces:
+        if lf not in island_set:
+            continue
+        nf = metric_face_normal(lf, mw)
+        if all(nf.dot(ex) < 0.999 for ex in unique_normals):
+            unique_normals.append(nf)
+    if not unique_normals:
+        return Vector((0.0, 0.0, sign * thickness_m)), ""
+    if len(unique_normals) == 1:
+        return unique_normals[0] * (sign * thickness_m), ""
+
+    if len(unique_normals) == 2:
+        n0, n1 = unique_normals[0], unique_normals[1]
+        bis = n0 + n1
+        if bis.length < 0.35:
+            return None, "折弯夹角过锐，等厚实体化会产生尖角过度伸长或自交，请先放缓折角或拆分处理"
+        bis.normalize()
+        cos_half = max(0.35, bis.dot(n0))
+        return bis * (sign * thickness_m / cos_half), ""
+
+    # 3+ planes meeting at a corner: solve exact 3x3 linear system n_i . x = sign * d, clamped safely
+    n0, n1, n2 = unique_normals[0], unique_normals[1], unique_normals[2]
+    mat_n = Matrix((n0, n1, n2))
+    if abs(mat_n.determinant()) > 1e-4:
+        rhs = Vector((sign * thickness_m, sign * thickness_m, sign * thickness_m))
+        sol = mat_n.inverted() @ rhs
+        if sol.length <= 2.8 * thickness_m:
+            return sol, ""
+    bis = Vector((0.0, 0.0, 0.0))
+    for nf in unique_normals:
+        bis += nf
+    if bis.length < 0.35:
+        return None, "折弯角点夹角过锐，无法安全计算等厚实体化偏移"
+    bis.normalize()
+    cos_min = max(0.4, min(bis.dot(nf) for nf in unique_normals))
+    return bis * (sign * thickness_m / cos_min), ""
+
+
+def _compute_island_solidify_offsets(
+    island,
+    loops,
+    planarity,
+    mw,
+    *,
+    d_out,
+    d_in,
+    split_outer_inner,
+    fill_back,
+    flip_direction,
+):
+    """
+    Classify boundary loops (`OUTER` vs `INNER`) and compute exact 1:1 metric offset vectors
+    for only the vertices required (omits interior verts when `fill_back=False` -> 0 isolated verts).
+    """
+    island_set = set(island)
+    n_avg = planarity["normal"]
+    ref = Vector((0.0, 0.0, 1.0)) if abs(n_avg.z) < 0.9 else Vector((1.0, 0.0, 0.0))
+    bx = n_avg.cross(ref).normalized()
+    by = n_avg.cross(bx).normalized()
+    loops_2d = [[((mw @ v.co).dot(bx), (mw @ v.co).dot(by)) for v in vlist] for vlist, _ in loops]
+    loop_classes = classify_boundary_loops_2d(loops_2d)
+
+    outer_verts, inner_verts, edge_roles = set(), set(), {}
+    has_inner = False
+    for (vlist, elist), info in zip(loops, loop_classes):
+        role = info["role"]
+        if role == "OUTER":
+            outer_verts.update(vlist)
+        else:
+            has_inner = True
+            inner_verts.update(vlist)
+        for e_b in elist:
+            edge_roles[e_b] = role
+
+    if fill_back:
+        needed_verts = list({v for f in island for v in f.verts})
+    else:
+        needed_verts = list(outer_verts | inner_verts)
+
+    vert_offsets = {}
+    if planarity["is_planar"]:
+        dir_vec = n_avg if flip_direction else -n_avg
+        outer_pts = [mw @ v.co for v in outer_verts]
+        inner_pts = [mw @ v.co for v in inner_verts]
+        for v in needed_verts:
+            if v in outer_verts and v in inner_verts:
+                dv = 0.5 * (d_out + d_in)
+            elif v in outer_verts:
+                dv = d_out
+            elif v in inner_verts:
+                dv = d_in
+            elif (not split_outer_inner) or (not inner_pts) or abs(d_out - d_in) <= 1e-6:
+                dv = d_out
+            else:
+                pw = mw @ v.co
+                dist_o = min((pw - op).length for op in outer_pts) if outer_pts else 1.0
+                dist_i = min((pw - ip).length for ip in inner_pts) if inner_pts else 1.0
+                tot = dist_o + dist_i
+                w_in = dist_o / tot if tot > 1e-8 else 0.5
+                dv = d_out * (1.0 - w_in) + d_in * w_in
+            vert_offsets[v] = dir_vec * dv if dv > 1e-5 else None
+    else:
+        if split_outer_inner and abs(d_out - d_in) > 1e-5:
+            return {
+                "ok": False,
+                "error": "检测到非共面折弯网格，内外圈分开调厚仅支持平面框体；请关闭“分开调节外/内圈”使用等厚实体化",
+            }
+        for v in needed_verts:
+            vec, err = _compute_even_thickness_offset_vec(v, island_set, mw, d_out, flip_direction)
+            if err:
+                return {"ok": False, "error": err}
+            vert_offsets[v] = vec if (vec is not None and vec.length > 1e-5) else None
+
+    return {
+        "ok": True,
+        "edge_roles": edge_roles,
+        "vert_offsets": vert_offsets,
+        "has_inner": has_inner,
+    }
+
+
+def _build_island_solidify_geometry(
+    bm,
+    island,
+    offset_info,
+    planarity,
+    layers,
+    layout,
+    sheets,
+    mw,
+    mw_inv,
+    *,
+    fill_back,
+    flip_direction,
+    side_reg,
+    side_sid,
+    side_mat_idx,
+    fallback_reg,
+    fallback_sid,
+    fallback_mat_idx,
+    uv_layer_name,
+    next_zone,
+):
+    """Create back vertices (only for needed_verts), manifold rim quads, and optional back caps for one island."""
+    sheet_layer = layers[ATTR_FACE_SHEET_ID]
+    region_layer = layers[ATTR_FACE_REGION_ID]
+    orient_layer = layers[ATTR_FACE_ORIENT]
+    zone_layer = layers[ATTR_FACE_ZONE]
+    uv_key_layer = layers[ATTR_FACE_UV]
+
+    front_u_dirs = {}
+    front_normals = {}
+    newly_assigned_front = []
+    used_fallback_mat = False
+    for f in island:
+        front_normals[f] = metric_face_normal(f, mw)
+        if len(f.verts) == 4:
+            fr = get_quad_frame(f, mw, int(f[orient_layer]))
+            if fr is not None:
+                front_u_dirs[f] = ((mw @ fr["corners"][1].co) - (mw @ fr["corners"][0].co)).normalized()
+        if int(f[region_layer]) <= 0 and fallback_reg is not None:
+            f[sheet_layer] = fallback_sid
+            f[region_layer] = int(fallback_reg["id"])
+            f[zone_layer] = next_zone
+            if fallback_mat_idx is not None:
+                f.material_index = fallback_mat_idx
+                used_fallback_mat = True
+            newly_assigned_front.append(f)
+
+    back_map = {}
+    for v, off_vec in offset_info["vert_offsets"].items():
+        if off_vec is not None:
+            back_map[v] = bm.verts.new(mw_inv @ ((mw @ v.co) + off_vec))
+        else:
+            back_map[v] = v
+
+    rim_zone = next_zone + 1
+    back_zone = next_zone + 2
+    edge_roles = offset_info["edge_roles"]
+    rim_faces, back_faces = [], []
+    outer_cnt, inner_cnt = 0, 0
+
+    for f in island:
+        f_sid, f_rid = int(f[sheet_layer]), int(f[region_layer])
+        f_uv_key, f_mat, f_smooth = int(f[uv_key_layer]), f.material_index, bool(f.smooth)
         for lp in f.loops:
             e = lp.edge
-            in_cnt = sum(1 for lf in e.link_faces if lf in island_set)
-            if in_cnt == 1:
-                v0 = lp.vert
-                v1 = lp.link_loop_next.vert
-                outgoing.setdefault(v0, []).append((v1, e, f))
-                boundary_edges.append(e)
+            if e not in edge_roles:
+                continue
+            v0, v1 = lp.vert, lp.link_loop_next.vert
+            b0, b1 = back_map.get(v0, v0), back_map.get(v1, v1)
+            if b0 == v0 and b1 == v1:
+                continue
+            if b0 != v0 and b1 != v1:
+                rverts = (v0, v1, b1, b0) if flip_direction else (v1, v0, b0, b1)
+            elif b0 != v0:
+                rverts = (v0, v1, b0) if flip_direction else (v1, v0, b0)
+            else:
+                rverts = (v0, v1, b1) if flip_direction else (v1, v0, b1)
+            try:
+                rf = bm.faces.new(rverts)
+            except ValueError:
+                continue
 
-    visited_edges = set()
-    loops = []
-    for e_seed in boundary_edges:
-        if e_seed in visited_edges:
-            continue
-        # Find starting directed step for e_seed
-        start_v = None
-        for v_a, items in outgoing.items():
-            for v_b, e_i, _f_i in items:
-                if e_i == e_seed:
-                    start_v = v_a
-                    break
-            if start_v is not None:
-                break
-        if start_v is None:
-            continue
+            if side_reg is not None:
+                rf[sheet_layer] = side_sid
+                rf[region_layer] = int(side_reg["id"])
+                if side_mat_idx is not None:
+                    rf.material_index = side_mat_idx
+                    used_fallback_mat = True
+                else:
+                    rf.material_index = f_mat
+                rim_tile_mode = str(side_reg.get("tile_mode") or "TILE_U")
+            else:
+                rf[sheet_layer] = f_sid
+                rf[region_layer] = f_rid
+                rf.material_index = f_mat
+                rim_reg = None
+                if layout is not None and f_rid > 0:
+                    r_lay = resolve_layout_for_face(f_sid, layout, sheets)
+                    rim_reg = index_regions_by_id(r_lay).get(f_rid)
+                rim_tile_mode = str(rim_reg.get("tile_mode") or "TILE_U") if rim_reg else "TILE_U"
 
-        verts_loop = []
-        edges_loop = []
-        cur_v = start_v
-        while True:
-            nxt = None
-            for cand in outgoing.get(cur_v, ()):
-                if cand[1] not in visited_edges:
-                    nxt = cand
-                    break
-            if nxt is None:
-                break
-            v_next, e_cur, _f_cur = nxt
-            visited_edges.add(e_cur)
-            verts_loop.append(cur_v)
-            edges_loop.append(e_cur)
-            cur_v = v_next
-            if cur_v == start_v:
-                break
-        if verts_loop:
-            loops.append((verts_loop, edges_loop))
-    return loops
+            rf[zone_layer] = rim_zone
+            if f_uv_key and not uv_layer_name:
+                rf[uv_key_layer] = f_uv_key
+            rf.smooth = f_smooth
+            if len(rf.verts) == 4:
+                rf[orient_layer] = _pick_orient_for_world_axis(
+                    rf, mw, (mw @ v1.co) - (mw @ v0.co), tile_mode=rim_tile_mode
+                )
+            rim_faces.append(rf)
+            if edge_roles[e] == "OUTER":
+                outer_cnt += 1
+            else:
+                inner_cnt += 1
+
+    if fill_back:
+        for f in island:
+            bverts = []
+            for v in f.verts:
+                bv = back_map.get(v, v)
+                if not bverts or bverts[-1] != bv:
+                    bverts.append(bv)
+            if len(bverts) > 1 and bverts[0] == bverts[-1]:
+                bverts.pop()
+            if len(bverts) < 3:
+                continue
+            ordered_bv = bverts if flip_direction else list(reversed(bverts))
+            try:
+                bf = bm.faces.new(ordered_bv)
+            except ValueError:
+                continue
+            # Self-intersection / fold inversion guard on non-planar shells
+            if not planarity["is_planar"]:
+                expected_n = front_normals[f] if flip_direction else -front_normals[f]
+                if metric_face_area(bf, mw) < 1e-8 or metric_face_normal(bf, mw).dot(expected_n) < 0.2:
+                    return {"ok": False, "error": "厚度过大导致折弯内角自交反转，请适当减小厚度"}
+            copy_face_tss_attrs(f, bf, layers)
+            bf[zone_layer] = back_zone
+            bf.material_index = f.material_index
+            bf.smooth = bool(f.smooth)
+            if len(bf.verts) == 4 and f in front_u_dirs:
+                bf[orient_layer] = _pick_orient_for_world_axis(
+                    bf, mw, front_u_dirs[f], match_axis="U", exact_sign=False
+                )
+            back_faces.append(bf)
+
+    if flip_direction:
+        bmesh.ops.reverse_faces(bm, faces=list(island))
+
+    return {
+        "ok": True,
+        "rim_faces": rim_faces,
+        "back_faces": back_faces,
+        "newly_assigned_front": newly_assigned_front,
+        "outer_cnt": outer_cnt,
+        "inner_cnt": inner_cnt,
+        "used_fallback_mat": used_fallback_mat,
+    }
 
 
 def solidify_trim_faces(
@@ -1531,6 +1877,7 @@ def solidify_trim_faces(
     inner_thickness_m=0.10,
     fill_back=True,
     flip_direction=False,
+    detach_selection=False,
     side_region_id=0,
     region_id=0,
     image=None,
@@ -1542,13 +1889,12 @@ def solidify_trim_faces(
     auto_assign_material=True,
 ):
     """
-    Trim-aware Solidify (Figure 4):
-    - Uniform thickness by default (`outer == inner == thickness_m`), with optional `split_outer_inner`
-      to control outer perimeter rim depth and inner opening rim depth independently.
-    - Back cap enabled by default (`fill_back=True`), toggleable off for open-back wall moldings.
-    - Runs in exact 1:1 metric world space across non-uniform scales and cm scenes.
-    - Automatically orients rim walls lengthwise along perimeter edges, preserves front faces & Lightmap UV2,
-      and syncs clean 1:1 Trim UVs (`STRICT_CROP`) on all newly generated rim & back faces.
+    Trim-aware Solidify (Figure 4, hardened in 0.7.1):
+    - Uniform thickness by default (`outer == inner`), with optional `split_outer_inner` on planar frames.
+    - Back cap enabled by default (`fill_back=True`); when OFF, creates zero isolated interior vertices.
+    - Skips already-closed 3D solids per-island inside mixed meshes instead of doubling their faces.
+    - Computes exact Even-Thickness bisector offsets on folded 90-degree bends (with self-intersection guard).
+    - Protects welded Edit Mode boundaries against 3-face non-manifold edges (or duplicates cleanly when `detach_selection=True`).
     """
     if obj is None or obj.type != "MESH":
         return {"ok": False, "error": "请先选中一个网格模型"}
@@ -1558,18 +1904,16 @@ def solidify_trim_faces(
     if d_out <= 1e-5 and d_in <= 1e-5:
         return {"ok": False, "error": "厚度不能同时为 0，请设置大于 0 的厚度"}
 
-    mw = metric_matrix(obj)
-    if abs(mw.to_3x3().determinant()) < 1e-12:
-        return {"ok": False, "error": "物体世界变换矩阵奇异（存在零缩放），无法计算真实世界厚度"}
-    mw_inv = mw.inverted()
+    mw, mw_inv, mat_err = check_non_singular_metric_matrix(obj, "增加厚度")
+    if mat_err:
+        return {"ok": False, "error": mat_err}
 
     sheets = build_sheet_layout_map()
     fallback_img, fallback_sid, fallback_reg = (
         _resolve_sheet_and_region(layout, region_id, image=image) if layout else (image, 0, None)
     )
     req_side_rid = int(side_region_id) if side_region_id else 0
-    side_reg = None
-    side_sid = fallback_sid
+    side_reg, side_sid = None, fallback_sid
     if layout is not None and req_side_rid > 0:
         _s_img, side_sid, side_reg = _resolve_sheet_and_region(layout, req_side_rid, image=image)
         if side_reg is None:
@@ -1582,257 +1926,113 @@ def solidify_trim_faces(
         if mat is not None:
             fallback_mat_idx, extra_m = material_slot(obj, mat)
             mats_to_append_list.extend(extra_m)
-    side_mat_idx = fallback_mat_idx
 
     try:
         with draft(obj) as bm:
             layers = ensure_bmesh_layers(bm)
-            sheet_layer = layers[ATTR_FACE_SHEET_ID]
-            region_layer = layers[ATTR_FACE_REGION_ID]
-            orient_layer = layers[ATTR_FACE_ORIENT]
-            zone_layer = layers[ATTR_FACE_ZONE]
-            uv_key_layer = layers[ATTR_FACE_UV]
+            bm.edges.index_update()
+            prev_triple = count_non_manifold_edges(bm)
 
             is_edit = obj.mode == "EDIT"
-            if is_edit:
-                target_faces = [f for f in bm.faces if f.select]
-                if not target_faces:
-                    return {"ok": False, "error": "请在编辑模式下先选中要增加厚度的面"}
-            else:
-                target_faces = list(bm.faces)
-                if not target_faces:
-                    return {"ok": False, "error": "当前网格没有任何面"}
+            target_faces = [f for f in bm.faces if f.select] if is_edit else list(bm.faces)
+            if not target_faces:
+                return {
+                    "ok": False,
+                    "error": "请在编辑模式下先选中要增加厚度的面" if is_edit else "当前网格没有任何面",
+                }
 
-            target_set = set(target_faces)
-            # Group target faces into edge-connected islands
-            visited_f = set()
-            islands = []
-            for f in target_faces:
-                if f in visited_f:
+            lay_err = validate_faces_layouts(target_faces, layers, layout, sheets)
+            if lay_err:
+                return {"ok": False, "error": lay_err}
+
+            # P0-03: guard welded partial selection against 3-face non-manifold edges
+            conflict_edges = find_external_shared_boundary_edges(target_faces)
+            detached_copy = False
+            if conflict_edges:
+                if not detach_selection:
+                    return {
+                        "ok": False,
+                        "conflict_edge_indices": [e.index for e in conflict_edges],
+                        "error": f"选区边界有 {len(conflict_edges)} 条边与未选中面焊接共用，直接加厚会产生三面共边；请选中完整连通面，或在浮窗勾选“复制为独立饰条”",
+                    }
+                dup = bmesh.ops.duplicate(bm, geom=list(target_faces))
+                target_faces = [g for g in dup["geom"] if isinstance(g, bmesh.types.BMFace)]
+                detached_copy = True
+
+            # P1-06: filter out already-closed islands per component
+            open_islands = []
+            skipped_closed = 0
+            for island in split_face_islands(target_faces):
+                loops = extract_island_boundary_loops(set(island))
+                if not loops:
+                    skipped_closed += 1
                     continue
-                comp = []
-                stack = [f]
-                visited_f.add(f)
-                while stack:
-                    cur = stack.pop()
-                    comp.append(cur)
-                    for e in cur.edges:
-                        for nf in e.link_faces:
-                            if nf in target_set and nf not in visited_f:
-                                visited_f.add(nf)
-                                stack.append(nf)
-                islands.append(comp)
-
-            # Verify at least one island has boundary edges (cannot solidify an already closed watertight shell)
-            any_boundary = any(
-                sum(1 for lf in e.link_faces if lf in target_set) == 1
-                for f in target_faces
-                for e in f.edges
-            )
-            if not any_boundary:
+                open_islands.append((island, loops))
+            if not open_islands:
                 return {"ok": False, "error": "选中的网格已是封闭立体，无需再增加厚度"}
 
-            next_zone = max((int(f[zone_layer]) for f in bm.faces), default=0) + 1
-            new_rim_faces = []
-            new_back_faces = []
-            newly_assigned_front = []
-            outer_rim_count = 0
-            inner_rim_count = 0
-            has_inner_loops = False
-            used_fallback_mat = False
+            # Compute all island offsets first so any error aborts cleanly before geometry creation
+            prepared = []
+            for island, loops in open_islands:
+                planarity = analyze_island_planarity(island, mw, normal_dot_tol=0.99, plane_dist_tol_m=1e-3)
+                off_info = _compute_island_solidify_offsets(
+                    island,
+                    loops,
+                    planarity,
+                    mw,
+                    d_out=d_out,
+                    d_in=d_in,
+                    split_outer_inner=split_outer_inner,
+                    fill_back=fill_back,
+                    flip_direction=flip_direction,
+                )
+                if not off_info.get("ok"):
+                    return off_info
+                prepared.append((island, planarity, off_info))
 
-            for island in islands:
-                island_set = set(island)
-                # Area-weighted average metric normal for clean extrusion direction
-                n_sum = Vector((0.0, 0.0, 0.0))
-                for f in island:
-                    n_f = _metric_face_world_normal(f, mw)
-                    c_pts = [mw @ v.co for v in f.verts]
-                    area = 0.0
-                    for i in range(1, len(c_pts) - 1):
-                        area += 0.5 * (c_pts[i] - c_pts[0]).cross(c_pts[i + 1] - c_pts[0]).length
-                    n_sum += n_f * max(area, 1e-8)
-                n_avg = n_sum.normalized() if n_sum.length > 1e-12 else Vector((0.0, 0.0, 1.0))
-                dir_vec = n_avg if flip_direction else -n_avg
+            next_zone = max((int(f[layers[ATTR_FACE_ZONE]]) for f in bm.faces), default=0) + 1
+            new_rim_faces, new_back_faces, newly_assigned_front = [], [], []
+            outer_rim_count, inner_rim_count = 0, 0
+            has_inner_loops, used_fallback_mat = False, False
 
-                # Orthonormal 2D projection basis on island plane
-                ref = Vector((0.0, 0.0, 1.0)) if abs(n_avg.z) < 0.9 else Vector((1.0, 0.0, 0.0))
-                bx = n_avg.cross(ref).normalized()
-                by = n_avg.cross(bx).normalized()
-
-                loops = _extract_island_boundary_loops(island_set)
-                loops_2d = [
-                    [((mw @ v.co).dot(bx), (mw @ v.co).dot(by)) for v in vlist]
-                    for vlist, _elist in loops
-                ]
-                loop_classes = classify_boundary_loops_2d(loops_2d)
-
-                outer_verts = set()
-                inner_verts = set()
-                edge_roles = {}
-                for (vlist, elist), info in zip(loops, loop_classes):
-                    role = info["role"]
-                    if role == "OUTER":
-                        outer_verts.update(vlist)
-                    else:
-                        has_inner_loops = True
-                        inner_verts.update(vlist)
-                    for e_b in elist:
-                        edge_roles[e_b] = role
-
-                # Assign exact metric extrusion depth per vertex (outer vs inner vs interior)
-                island_verts = list({v for f in island for v in f.verts})
-                outer_pts = [mw @ v.co for v in outer_verts]
-                inner_pts = [mw @ v.co for v in inner_verts]
-                vert_depth = {}
-                for v in island_verts:
-                    if v in outer_verts and v in inner_verts:
-                        vert_depth[v] = 0.5 * (d_out + d_in)
-                    elif v in outer_verts:
-                        vert_depth[v] = d_out
-                    elif v in inner_verts:
-                        vert_depth[v] = d_in
-                    else:
-                        if (not split_outer_inner) or (not inner_pts) or abs(d_out - d_in) <= 1e-6:
-                            vert_depth[v] = d_out
-                        else:
-                            pw = mw @ v.co
-                            dist_o = min((pw - op).length for op in outer_pts) if outer_pts else 1.0
-                            dist_i = min((pw - ip).length for ip in inner_pts) if inner_pts else 1.0
-                            tot = dist_o + dist_i
-                            w_in = dist_o / tot if tot > 1e-8 else 0.5
-                            vert_depth[v] = d_out * (1.0 - w_in) + d_in * w_in
-
-                # Capture front face world U-axis before any flipping so back faces match Trim grain direction
-                front_u_dirs = {}
-                for f in island:
-                    if len(f.verts) == 4:
-                        fr = get_quad_frame(f, mw, int(f[orient_layer]))
-                        if fr is not None:
-                            front_u_dirs[f] = ((mw @ fr["corners"][1].co) - (mw @ fr["corners"][0].co)).normalized()
-                    # Assign fallback region to untextured front faces if active Trim layout exists
-                    if int(f[region_layer]) <= 0 and fallback_reg is not None:
-                        f[sheet_layer] = fallback_sid
-                        f[region_layer] = int(fallback_reg["id"])
-                        f[zone_layer] = next_zone
-                        if fallback_mat_idx is not None:
-                            f.material_index = fallback_mat_idx
-                            used_fallback_mat = True
-                        newly_assigned_front.append(f)
-
-                # Create back vertices in 1:1 metric world space, mapped cleanly back via mw_inv
-                back_map = {}
-                for v in island_verts:
-                    dv = vert_depth[v]
-                    if dv > 1e-5:
-                        back_map[v] = bm.verts.new(mw_inv @ ((mw @ v.co) + dir_vec * dv))
-                    else:
-                        back_map[v] = v
-
-                # Build manifold rim walls along every boundary edge of the island
-                rim_zone = next_zone + 1
-                back_zone = next_zone + 2
+            for island, planarity, off_info in prepared:
+                has_inner_loops = has_inner_loops or off_info["has_inner"]
+                built = _build_island_solidify_geometry(
+                    bm,
+                    island,
+                    off_info,
+                    planarity,
+                    layers,
+                    layout,
+                    sheets,
+                    mw,
+                    mw_inv,
+                    fill_back=fill_back,
+                    flip_direction=flip_direction,
+                    side_reg=side_reg,
+                    side_sid=side_sid,
+                    side_mat_idx=fallback_mat_idx,
+                    fallback_reg=fallback_reg,
+                    fallback_sid=fallback_sid,
+                    fallback_mat_idx=fallback_mat_idx,
+                    uv_layer_name=uv_layer_name,
+                    next_zone=next_zone,
+                )
+                if not built.get("ok"):
+                    return built
                 next_zone += 3
-
-                for f in island:
-                    f_sid = int(f[sheet_layer])
-                    f_rid = int(f[region_layer])
-                    f_uv_key = int(f[uv_key_layer])
-                    f_mat = f.material_index
-                    f_smooth = bool(f.smooth)
-
-                    for lp in f.loops:
-                        e = lp.edge
-                        if e not in edge_roles:
-                            continue
-                        v0 = lp.vert
-                        v1 = lp.link_loop_next.vert
-                        b0 = back_map[v0]
-                        b1 = back_map[v1]
-                        if b0 == v0 and b1 == v1:
-                            continue
-                        if b0 != v0 and b1 != v1:
-                            rverts = (v0, v1, b1, b0) if flip_direction else (v1, v0, b0, b1)
-                        elif b0 != v0:
-                            rverts = (v0, v1, b0) if flip_direction else (v1, v0, b0)
-                        else:
-                            rverts = (v0, v1, b1) if flip_direction else (v1, v0, b1)
-
-                        try:
-                            rf = bm.faces.new(rverts)
-                        except ValueError:
-                            continue
-
-                        if side_reg is not None:
-                            rf[sheet_layer] = side_sid
-                            rf[region_layer] = int(side_reg["id"])
-                            if side_mat_idx is not None:
-                                rf.material_index = side_mat_idx
-                                used_fallback_mat = True
-                            else:
-                                rf.material_index = f_mat
-                            rim_tile_mode = str(side_reg.get("tile_mode") or "TILE_U")
-                        else:
-                            rf[sheet_layer] = f_sid
-                            rf[region_layer] = f_rid
-                            rf.material_index = f_mat
-                            rim_reg = None
-                            if layout is not None and f_rid > 0:
-                                r_lay = resolve_layout_for_face(f_sid, layout, sheets)
-                                rim_reg = index_regions_by_id(r_lay).get(f_rid)
-                            rim_tile_mode = str(rim_reg.get("tile_mode") or "TILE_U") if rim_reg else "TILE_U"
-
-                        rf[zone_layer] = rim_zone
-                        if f_uv_key and not uv_layer_name:
-                            rf[uv_key_layer] = f_uv_key
-                        rf.smooth = f_smooth
-                        edge_dir_w = (mw @ v1.co) - (mw @ v0.co)
-                        if len(rf.verts) == 4:
-                            rf[orient_layer] = _pick_orient_for_world_axis(rf, mw, edge_dir_w, tile_mode=rim_tile_mode)
-                        new_rim_faces.append(rf)
-                        if edge_roles[e] == "OUTER":
-                            outer_rim_count += 1
-                        else:
-                            inner_rim_count += 1
-
-                # Build optional back cap faces (default ON) with outward normals
-                if fill_back:
-                    for f in island:
-                        raw_bv = [back_map[v] for v in f.verts]
-                        # Deduplicate consecutive identical vertices if any ring had zero depth
-                        bverts = []
-                        for bv in raw_bv:
-                            if not bverts or bverts[-1] != bv:
-                                bverts.append(bv)
-                        if len(bverts) > 1 and bverts[0] == bverts[-1]:
-                            bverts.pop()
-                        if len(bverts) < 3:
-                            continue
-                        ordered_bv = bverts if flip_direction else list(reversed(bverts))
-                        try:
-                            bf = bm.faces.new(ordered_bv)
-                        except ValueError:
-                            continue
-                        copy_face_tss_attrs(f, bf, layers)
-                        bf[zone_layer] = back_zone
-                        bf.material_index = f.material_index
-                        bf.smooth = bool(f.smooth)
-                        if len(bf.verts) == 4 and f in front_u_dirs:
-                            bf[orient_layer] = _pick_orient_for_world_axis(
-                                bf, mw, front_u_dirs[f], match_axis="U", exact_sign=False
-                            )
-                        new_back_faces.append(bf)
-
-                # If extruding forward (+normal), flip original front faces so solid normals point outward
-                if flip_direction:
-                    bmesh.ops.reverse_faces(bm, faces=island)
+                new_rim_faces.extend(built["rim_faces"])
+                new_back_faces.extend(built["back_faces"])
+                newly_assigned_front.extend(built["newly_assigned_front"])
+                outer_rim_count += built["outer_cnt"]
+                inner_rim_count += built["inner_cnt"]
+                used_fallback_mat = used_fallback_mat or built["used_fallback_mat"]
 
             bm.normal_update()
-
             sync_targets = []
             seen_s = set()
             for f in newly_assigned_front + new_rim_faces + new_back_faces:
-                if f.is_valid and int(f[region_layer]) > 0 and f not in seen_s:
+                if f.is_valid and int(f[layers[ATTR_FACE_REGION_ID]]) > 0 and f not in seen_s:
                     seen_s.add(f)
                     sync_targets.append(f)
 
@@ -1857,9 +2057,18 @@ def solidify_trim_faces(
                     sheet_layouts=sheets,
                 )
 
+            verify_post_build_integrity(bm, prev_triple, sync_targets, layers, layout, uv_layer_name=uv_layer_name)
+
             if is_edit:
+                if detached_copy:
+                    for v in bm.verts:
+                        v.select = False
+                    for e in bm.edges:
+                        e.select = False
+                    for f in bm.faces:
+                        f.select = False
                 bm.select_mode = {"FACE"}
-                for f in new_rim_faces + new_back_faces:
+                for f in (target_faces if detached_copy else []) + new_rim_faces + new_back_faces:
                     if f.is_valid:
                         f.select = True
                 bm.select_flush_mode()
@@ -1872,11 +2081,15 @@ def solidify_trim_faces(
                 "inner_rim_faces": inner_rim_count,
                 "back_faces": len(new_back_faces),
                 "mapped_faces": mapped,
+                "mapped_uv": bool(layout is not None and mapped > 0),
                 "outer_thickness_m": round(d_out, 6),
                 "inner_thickness_m": round(d_in, 6),
                 "fill_back": bool(fill_back),
                 "has_inner_loops": bool(has_inner_loops),
+                "skipped_closed_islands": skipped_closed,
+                "detached_copy": detached_copy,
             }
     except (ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
+
 

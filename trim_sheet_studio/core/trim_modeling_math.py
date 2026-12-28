@@ -336,7 +336,7 @@ def compute_strip_turn_geometry(
     length_m=1.0,
     turn_direction="RIGHT",
     turn_style="SQUARE_CORNER",
-    corner_placement="EXTEND",
+    corner_placement="INSET",
     fold_angle_deg=90.0,
 ):
     """
@@ -365,7 +365,7 @@ def compute_strip_turn_geometry(
     ts = str(turn_style or "SQUARE_CORNER").upper()
     if ts not in VALID_TURN_STYLES:
         raise ValueError(f"不支持的转折样式: {turn_style}")
-    cp = str(corner_placement or "EXTEND").upper()
+    cp = str(corner_placement or "INSET").upper()
     if cp not in VALID_CORNER_PLACEMENTS:
         raise ValueError(f"不支持的拐角定位: {corner_placement}")
 

@@ -24,6 +24,11 @@ parser.add_argument(
     choices=("opengl", "vulkan"),
     help="Optional Blender --gpu-backend override for GUI runs (e.g. opengl under Xvfb)",
 )
+parser.add_argument(
+    "--strict-screenshots",
+    action="store_true",
+    help="Fail when saved GUI PNG screenshots in --report are blank/single-color or byte-identical duplicates",
+)
 args = parser.parse_args()
 exe = args.blender.resolve(strict=True)
 manifest = (ROOT / "trim_sheet_studio" / "blender_manifest.toml").read_text(encoding="utf-8")
@@ -31,6 +36,59 @@ version = re.search(r'^version\s*=\s*"([^"]+)"', manifest, re.MULTILINE).group(1
 package = (ROOT / "dist" / f"trim_sheet_studio-{version}.zip").resolve(strict=True)
 if args.report:
     args.report.mkdir(parents=True, exist_ok=True)
+
+
+def _check_saved_screenshots(report_dir, strict=False):
+    """Detect tiny/blank single-color PNGs or identical duplicate screenshots in --report."""
+    import hashlib
+    import struct
+    import zlib
+
+    pngs = sorted(report_dir.glob("*.png"))
+    if not pngs:
+        return
+    issues = []
+    seen_hashes = {}
+    for p in pngs:
+        raw = p.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest in seen_hashes:
+            issues.append(f"duplicate PNG {p.name} == {seen_hashes[digest]}")
+        else:
+            seen_hashes[digest] = p.name
+        # Decode PNG IDAT scanlines cleanly with pure stdlib to detect 1-color blank frames
+        if len(raw) < 24 or raw[:8] != b"\x89PNG\r\n\x1a\n":
+            issues.append(f"invalid PNG header: {p.name}")
+            continue
+        pos = 8
+        width = height = 0
+        idat = bytearray()
+        while pos + 8 <= len(raw):
+            clen = struct.unpack(">I", raw[pos : pos + 4])[0]
+            ctype = raw[pos + 4 : pos + 8]
+            cdata = raw[pos + 8 : pos + 8 + clen]
+            if ctype == b"IHDR" and len(cdata) >= 8:
+                width, height = struct.unpack(">II", cdata[:8])
+            elif ctype == b"IDAT":
+                idat.extend(cdata)
+            pos += 12 + clen
+        if width < 64 or height < 64:
+            issues.append(f"tiny screenshot {p.name} ({width}x{height})")
+            continue
+        try:
+            decomp = zlib.decompress(bytes(idat))
+            # Check raw decompressed byte entropy (single-color PNG has tiny unique byte count per row)
+            stride = len(decomp) // max(1, height)
+            sample = set(decomp[1 : min(len(decomp), stride * 64) : max(1, stride // 32)])
+            if len(sample) <= 2 and len(raw) < 16384:
+                issues.append(f"blank/single-color screenshot {p.name} ({width}x{height}, {len(raw)}B)")
+        except zlib.error:
+            issues.append(f"corrupt PNG stream: {p.name}")
+    if issues:
+        msg = "Screenshot check: " + "; ".join(issues)
+        print("[WARN]", msg, flush=True)
+        if strict:
+            raise RuntimeError(msg)
 
 
 def run_pure_unit_tests():
@@ -152,6 +210,7 @@ if not args.install_only:
             "test_rules",
             "test_mapping",
             "test_v063_regressions",
+            "test_v071_modeling_safety",
             "test_assets",
         ):
             run(path / name, name, TSS_SAMPLES_DIR=str(samples_dir))
@@ -165,6 +224,8 @@ if not args.install_only:
                 gui=True,
                 TSS_SAMPLES_DIR=str(samples_dir),
             )
+            if args.report:
+                _check_saved_screenshots(args.report, strict=args.strict_screenshots)
 with tempfile.TemporaryDirectory(prefix="tss-install-") as temp:
     install_dir = Path(temp)
     run(install_dir, "test_zip_install", TSS_SAVE_PREFS="1")

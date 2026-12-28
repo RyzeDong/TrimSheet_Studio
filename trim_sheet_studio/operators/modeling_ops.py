@@ -1,10 +1,18 @@
 # -*- coding: utf-8 -*-
 """Blender operators for Trim-aware quick modeling: door/window frame generator, Trim bevel, snap rotate & safe mirror."""
 
+import bmesh
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty
 
 from ..core.layout_service import get_layout
+from ..core.modeling_preflight import (
+    count_mesh_instances,
+    detach_linked_mesh_if_requested,
+    recommend_side_region_for_thickness,
+    resolve_modeling_layout,
+    restore_linked_mesh_copy,
+)
 from ..core.trim_modeling import (
     bevel_trim_edges,
     create_trim_frame_object,
@@ -14,8 +22,97 @@ from ..core.trim_modeling import (
     turn_trim_strip,
     wrap_strip_to_tube,
 )
+from ..core.trim_modeling_math import resolve_region_strip_width
+from ..schema.layout_schema import get_region_by_id
 from ..utils.uv_compat import tag_redraw_all
 from ..viewport.batch_cache import mark_dirty
+
+_SOLIDIFY_SIDE_REGION_ITEMS = [("0", "跟随原区块", "侧壁自动继承正面所属 Trim 区块与材质")]
+
+
+def _get_solidify_side_region_items(_self, context):
+    """Build dynamic side-region dropdown items cached at module scope for Blender RNA safety."""
+    global _SOLIDIFY_SIDE_REGION_ITEMS
+    items = [("0", "跟随原区块", "侧壁自动继承正面所属 Trim 区块与材质")]
+    scene = getattr(context, "scene", None) if context is not None else getattr(bpy.context, "scene", None)
+    if scene is not None:
+        try:
+            layout = get_layout(scene=scene)
+        except ValueError:
+            layout = None
+        if layout and layout.get("regions"):
+            for reg in layout["regions"]:
+                rid = int(reg.get("id", 0))
+                if rid <= 0:
+                    continue
+                name = str(reg.get("name") or f"区块 {rid}")
+                w_m = resolve_region_strip_width(reg, fallback=0.25)
+                items.append(
+                    (
+                        str(rid),
+                        f"#{rid} {name} ({w_m * 100:g}cm)",
+                        f"将加厚侧壁分配到区块 #{rid}（物理带宽 {w_m * 100:g}cm）",
+                    )
+                )
+    _SOLIDIFY_SIDE_REGION_ITEMS = items
+    return _SOLIDIFY_SIDE_REGION_ITEMS
+
+
+def _on_solidify_side_enum_update(self, _context):
+    self.side_region_id = int(self.side_region_enum) if str(self.side_region_enum).isdigit() else 0
+
+
+def _highlight_conflict_edges_in_edit_mode(context, obj, edge_indices):
+    """Select ONLY conflicting welded edges in Edit Mode so the artist sees exact blockers without mesh changes."""
+    if not edge_indices or obj is None or obj.type != "MESH" or obj.mode != "EDIT":
+        return
+    idx_set = set(edge_indices)
+    if getattr(context, "tool_settings", None) is not None:
+        context.tool_settings.mesh_select_mode = (False, True, False)
+    bm = bmesh.from_edit_mesh(obj.data)
+    bm.edges.index_update()
+    bm.select_mode = {"EDGE"}
+    for f in bm.faces:
+        f.select = False
+    for e in bm.edges:
+        e.select = False
+    for v in bm.verts:
+        v.select = False
+    for e in bm.edges:
+        if e.index in idx_set:
+            e.select_set(True)
+    bm.select_flush_mode()
+    bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+    tag_redraw_all(context)
+
+
+def _draw_linked_mesh_notice(col, context, op):
+    """Show shared-mesh instance count and optional single-user detach checkbox in F9 Redo Panel."""
+    obj = getattr(context, "active_object", None)
+    cnt, _names = count_mesh_instances(obj)
+    if cnt > 1 or getattr(op, "make_single_user", False):
+        box = col.box()
+        if getattr(op, "make_single_user", False):
+            box.label(text="已独立为当前物体单用户网格", icon="UNLINKED")
+        else:
+            box.label(text=f"共用网格：将同步影响 {cnt} 个实例", icon="LINKED")
+        box.prop(op, "make_single_user")
+
+
+def _format_instance_suffix(detached, affected_instances):
+    if detached:
+        return "，已独立为当前物体单用户网格"
+    if affected_instances > 1:
+        return f"，已同步更新 {affected_instances} 个共享实例"
+    return ""
+
+
+def _format_uv_status(mapped_uv, has_trim, label="UV 已同步"):
+    if mapped_uv:
+        return label
+    if not has_trim:
+        return "未配置 Trim 图组（未映射 UV）"
+    return "未映射 UV"
 
 
 class TSS_OT_create_trim_frame(bpy.types.Operator):
@@ -170,9 +267,14 @@ class TSS_OT_trim_bevel(bpy.types.Operator):
     )
     segments: IntProperty(name="段数", default=1, min=1, max=8)
     clamp_overlap: BoolProperty(name="防重叠夹紧", default=True)
+    make_single_user: BoolProperty(
+        name="仅作用于当前物体（独立网格）",
+        description="当多个物体共用同一网格（Alt+D 关联副本）时，勾选后先复制为独立网格再修改，不影响其他实例",
+        default=False,
+    )
     region_id: IntProperty(name="倒角区块 ID", default=0, min=0, options={"HIDDEN"})
 
-    def draw(self, _context):
+    def draw(self, context):
         col = self.layout.column(align=True)
         col.prop(self, "snap_to_region_width")
         sub = col.column(align=True)
@@ -180,6 +282,7 @@ class TSS_OT_trim_bevel(bpy.types.Operator):
         sub.prop(self, "width_m")
         col.prop(self, "segments")
         col.prop(self, "clamp_overlap")
+        _draw_linked_mesh_notice(col, context, self)
 
     def execute(self, context):
         obj = context.active_object
@@ -190,6 +293,7 @@ class TSS_OT_trim_bevel(bpy.types.Operator):
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
 
+        detached, affected, orig_data = detach_linked_mesh_if_requested(obj, self.make_single_user)
         rid = int(self.region_id) if int(self.region_id) > 0 else int(props.active_region_id)
         res = bevel_trim_edges(
             obj,
@@ -209,21 +313,24 @@ class TSS_OT_trim_bevel(bpy.types.Operator):
             auto_assign_material=props.auto_assign_material,
         )
         if not res.get("ok"):
+            if detached:
+                restore_linked_mesh_copy(obj, orig_data)
             self.report({"WARNING"}, res.get("error", "Trim 倒角失败"))
             return {"CANCELLED"}
 
         mark_dirty(immediate=True)
         tag_redraw_all(context)
+        inst_txt = _format_instance_suffix(detached, affected)
         if res.get("clamped"):
             lo, hi = res.get("actual_width_range_m", [res["width_m"], res["width_m"]])
             self.report(
                 {"WARNING"},
-                f"已完成 Trim 倒角：新增 {res['bevel_faces']} 面（目标 {res['width_m']*100:g}cm，受相邻几何限制已夹紧至 {lo*100:g}~{hi*100:g}cm，分区 #{res['region_id']}）",
+                f"已完成 Trim 倒角：新增 {res['bevel_faces']} 面（目标 {res['width_m']*100:g}cm，受相邻几何限制已夹紧至 {lo*100:g}~{hi*100:g}cm，分区 #{res['region_id']}{inst_txt}）",
             )
         else:
             self.report(
                 {"INFO"},
-                f"已完成 Trim 倒角：新增 {res['bevel_faces']} 个面（宽 {res['width_m']*100:g}cm，分区 #{res['region_id']}）",
+                f"已完成 Trim 倒角：新增 {res['bevel_faces']} 个面（宽 {res['width_m']*100:g}cm，分区 #{res['region_id']}{inst_txt}）",
             )
         return {"FINISHED"}
 
@@ -327,7 +434,7 @@ class TSS_OT_mirror_trim(bpy.types.Operator):
 class TSS_OT_strip_turn(bpy.types.Operator):
     bl_idname = "tss.strip_turn"
     bl_label = "条带转折"
-    bl_description = "编辑模式下选中条带末端一条端边，快速生成等宽转折条带并保持 UV 规则（左下角浮窗可实时调长度、方向与拐角样式）"
+    bl_description = "编辑模式下选中条带末端一条端边，默认在末端内切等宽拐角并保持外轮廓不变（左下角浮窗可切换外延拐角、45° 斜接、出面折弯及长度方向）"
     bl_options = {"REGISTER", "UNDO"}
 
     length_m: FloatProperty(
@@ -359,10 +466,10 @@ class TSS_OT_strip_turn(bpy.types.Operator):
     corner_placement: EnumProperty(
         name="拐角定位",
         items=[
-            ("EXTEND", "外延拐角", "在条带末端向外延出拐角，不缩短原条带"),
-            ("INSET", "末端内切", "在原条带末端向内切出拐角，保持外轮廓总长不变"),
+            ("INSET", "末端内切", "默认：在原条带末端向内切出等宽拐角，保持整体外轮廓总宽不变"),
+            ("EXTEND", "外延拐角", "在条带末端向外延出等宽拐角，保留原条带完整长度"),
         ],
-        default="EXTEND",
+        default="INSET",
     )
     fold_angle_deg: FloatProperty(
         name="折弯角度",
@@ -371,9 +478,14 @@ class TSS_OT_strip_turn(bpy.types.Operator):
         max=150.0,
         precision=1,
     )
+    make_single_user: BoolProperty(
+        name="仅作用于当前物体（独立网格）",
+        description="当多个物体共用同一网格（Alt+D 关联副本）时，勾选后先复制为独立网格再转折，不影响其他实例",
+        default=False,
+    )
     region_id: IntProperty(name="区块 ID", default=0, min=0, options={"HIDDEN"})
 
-    def draw(self, _context):
+    def draw(self, context):
         col = self.layout.column(align=True)
         col.prop(self, "length_m")
         row_dir = col.row(align=True)
@@ -384,15 +496,19 @@ class TSS_OT_strip_turn(bpy.types.Operator):
         else:
             row_cp = col.row(align=True)
             row_cp.prop(self, "corner_placement", expand=True)
+        _draw_linked_mesh_notice(col, context, self)
 
     def execute(self, context):
         obj = context.active_object
         props = context.scene.tss_settings
-        try:
-            layout = get_layout(scene=context.scene)
-        except ValueError:
-            layout = None
+        lay_res = resolve_modeling_layout(context.scene, obj)
+        if not lay_res.get("ok"):
+            self.report({"WARNING"}, lay_res.get("error", "贴图布局不可读"))
+            return {"CANCELLED"}
+        layout = lay_res["layout"]
+        has_trim = lay_res["has_trim"]
 
+        detached, affected, orig_data = detach_linked_mesh_if_requested(obj, self.make_single_user)
         rid = int(self.region_id) if int(self.region_id) > 0 else int(props.active_region_id)
         res = turn_trim_strip(
             obj,
@@ -412,6 +528,10 @@ class TSS_OT_strip_turn(bpy.types.Operator):
             auto_assign_material=props.auto_assign_material,
         )
         if not res.get("ok"):
+            if detached:
+                restore_linked_mesh_copy(obj, orig_data)
+            if res.get("conflict_edge_indices"):
+                _highlight_conflict_edges_in_edit_mode(context, obj, res["conflict_edge_indices"])
             self.report({"WARNING"}, res.get("error", "条带转折失败"))
             return {"CANCELLED"}
 
@@ -419,9 +539,12 @@ class TSS_OT_strip_turn(bpy.types.Operator):
             context.tool_settings.mesh_select_mode = (False, True, False)
         mark_dirty(immediate=True)
         tag_redraw_all(context)
+        uv_txt = _format_uv_status(res.get("mapped_uv"), has_trim, label="UV 已同步")
+        inst_txt = _format_instance_suffix(detached, affected)
+        place_txt = "末端内切" if res.get("corner_placement") == "INSET" else "外延拐角"
         self.report(
             {"INFO"},
-            f"已完成条带转折：等宽 {res['width_m']*100:g}cm，延伸 {res['length_m']:g}m（已自动选中新端边，可继续转折）",
+            f"已完成条带转折（{place_txt}，等宽 {res['width_m']*100:g}cm，延伸 {res['length_m']:g}m，{uv_txt}{inst_txt}；已选中新端边可继续转折）",
         )
         return {"FINISHED"}
 
@@ -429,7 +552,7 @@ class TSS_OT_strip_turn(bpy.types.Operator):
 class TSS_OT_strip_to_tube(bpy.types.Operator):
     bl_idname = "tss.strip_to_tube"
     bl_label = "卷成圆管"
-    bl_description = "把平面贴图条带快速卷成 1:1 等像素密度的闭合圆管/圆柱（左下角浮窗可实时调分段数、圈数与封口）"
+    bl_description = "把平面矩形贴图条带就地卷成 1:1 等像素密度的闭合圆管/圆柱（多根独立条带分别成管不合并，左下角浮窗可调分段、整圈数与封口）"
     bl_options = {"REGISTER", "UNDO"}
 
     segments: IntProperty(
@@ -447,21 +570,24 @@ class TSS_OT_strip_to_tube(bpy.types.Operator):
         ],
         default="WIDTH",
     )
-    circumference_repeats: FloatProperty(
+    circumference_repeats: IntProperty(
         name="周向圈数",
-        description="圆管周长相对原条带宽度的倍数（1.0 为原带宽，2.0 为 2 倍粗管且仍保持 1:1 像素密度）",
-        default=1.0,
-        min=0.5,
-        max=8.0,
-        step=50,
-        precision=2,
+        description="圆管周长相对原条带宽度的整数圈数（1~8 圈，保证接缝严密与 1:1 像素密度）",
+        default=1,
+        min=1,
+        max=8,
     )
     smooth_shading: BoolProperty(name="平滑着色", default=True)
     cap_ends: BoolProperty(name="两端封口", default=False)
     invert_normals: BoolProperty(name="反转内外法线", default=False)
+    make_single_user: BoolProperty(
+        name="仅作用于当前物体（独立网格）",
+        description="当多个物体共用同一网格（Alt+D 关联副本）时，勾选后先复制为独立网格再卷管，不影响其他实例",
+        default=False,
+    )
     region_id: IntProperty(name="区块 ID", default=0, min=0, options={"HIDDEN"})
 
-    def draw(self, _context):
+    def draw(self, context):
         col = self.layout.column(align=True)
         col.prop(self, "segments")
         row_r = col.row(align=True)
@@ -471,15 +597,19 @@ class TSS_OT_strip_to_tube(bpy.types.Operator):
         row_opt.prop(self, "smooth_shading")
         row_opt.prop(self, "cap_ends")
         col.prop(self, "invert_normals")
+        _draw_linked_mesh_notice(col, context, self)
 
     def execute(self, context):
         obj = context.active_object
         props = context.scene.tss_settings
-        try:
-            layout = get_layout(scene=context.scene)
-        except ValueError:
-            layout = None
+        lay_res = resolve_modeling_layout(context.scene, obj)
+        if not lay_res.get("ok"):
+            self.report({"WARNING"}, lay_res.get("error", "贴图布局不可读"))
+            return {"CANCELLED"}
+        layout = lay_res["layout"]
+        has_trim = lay_res["has_trim"]
 
+        detached, affected, orig_data = detach_linked_mesh_if_requested(obj, self.make_single_user)
         rid = int(self.region_id) if int(self.region_id) > 0 else int(props.active_region_id)
         res = wrap_strip_to_tube(
             obj,
@@ -500,15 +630,21 @@ class TSS_OT_strip_to_tube(bpy.types.Operator):
             auto_assign_material=props.auto_assign_material,
         )
         if not res.get("ok"):
+            if detached:
+                restore_linked_mesh_copy(obj, orig_data)
             self.report({"WARNING"}, res.get("error", "卷成圆管失败"))
             return {"CANCELLED"}
 
         mark_dirty(immediate=True)
         tag_redraw_all(context)
-        self.report(
-            {"INFO"},
-            f"已卷成 {res['segments']} 段圆管（直径 {res['diameter_m']*100:.1f}cm，长 {res['axial_length_m']:g}m，UV 已同步）",
-        )
+        uv_txt = _format_uv_status(res.get("mapped_uv"), has_trim, label="UV 已同步")
+        inst_txt = _format_instance_suffix(detached, affected)
+        tube_cnt = int(res.get("tube_count", 1))
+        if tube_cnt > 1:
+            msg = f"已独立卷成 {tube_cnt} 根 {res['segments']} 段圆管（首根直径 {res['diameter_m']*100:.1f}cm，长 {res['axial_length_m']:g}m，{uv_txt}{inst_txt}）"
+        else:
+            msg = f"已卷成 {res['segments']} 段圆管（直径 {res['diameter_m']*100:.1f}cm，长 {res['axial_length_m']:g}m，{uv_txt}{inst_txt}）"
+        self.report({"INFO"}, msg)
         return {"FINISHED"}
 
 
@@ -520,7 +656,7 @@ def _on_solidify_thickness_update(self, _context):
 class TSS_OT_trim_solidify(bpy.types.Operator):
     bl_idname = "tss.trim_solidify"
     bl_label = "增加厚度"
-    bl_description = "给平面条带或框结构一键增加厚度（默认外圈与内圈厚度一致、背面封口开启，左下角浮窗可开关分开调节并自动匹配 UV）"
+    bl_description = "给平面条带、折弯面片或框结构一键增加等厚实体（默认外/内圈厚度一致、背面封口开启，左下角浮窗可分开调厚、选侧面带并自动匹配 UV）"
     bl_options = {"REGISTER", "UNDO"}
 
     thickness_m: FloatProperty(
@@ -535,7 +671,7 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
     )
     split_outer_inner: BoolProperty(
         name="分开调节外/内圈",
-        description="关闭时外圈与内圈厚度一致；开启后可分别调节外圈厚度与内圈厚度",
+        description="关闭时外圈与内圈厚度一致；开启后可分别调节外圈厚度与内圈厚度（仅平面框体生效）",
         default=False,
     )
     inner_thickness_m: FloatProperty(
@@ -549,7 +685,7 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
     )
     fill_back: BoolProperty(
         name="背面封口",
-        description="默认开启封闭背面；关闭后仅保留正面与侧壁以节省背面面数",
+        description="默认开启封闭背面；关闭后仅保留正面与侧壁且不产生孤立顶点",
         default=True,
     )
     flip_direction: BoolProperty(
@@ -557,15 +693,32 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
         description="默认沿面法线向后增加厚度；开启后改为沿面法线向前增加厚度",
         default=False,
     )
+    detach_selection: BoolProperty(
+        name="复制为独立饰条",
+        description="编辑模式下当选区边界与未选中面焊接共用时，先复制为独立饰条再加厚，避免三面共边且保留原网格完整",
+        default=False,
+    )
+    side_region_enum: EnumProperty(
+        name="侧面区块",
+        description="选择加厚侧壁使用的 Trim 区块（默认跟随正面区块；浅厚度建议选带宽匹配的窄带）",
+        items=_get_solidify_side_region_items,
+        update=_on_solidify_side_enum_update,
+    )
     side_region_id: IntProperty(
         name="侧面区块 ID",
-        description="为 0 时侧壁自动继承正面区块；可指定更窄的区块 ID 避免浅厚度拉伸",
+        description="为 0 时侧壁跟随下拉选项或正面区块；供脚本直接传入区块 ID",
         default=0,
         min=0,
+        options={"HIDDEN"},
+    )
+    make_single_user: BoolProperty(
+        name="仅作用于当前物体（独立网格）",
+        description="当多个物体共用同一网格（Alt+D 关联副本）时，勾选后先复制为独立网格再加厚，不影响其他实例",
+        default=False,
     )
     region_id: IntProperty(name="区块 ID", default=0, min=0, options={"HIDDEN"})
 
-    def draw(self, _context):
+    def draw(self, context):
         col = self.layout.column(align=True)
         if self.split_outer_inner:
             col.prop(self, "thickness_m", text="外圈厚度")
@@ -576,17 +729,51 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
         row_b = col.row(align=True)
         row_b.prop(self, "fill_back")
         row_b.prop(self, "flip_direction")
-        col.prop(self, "side_region_id", text="侧面区块(0=跟随)")
-
-    def execute(self, context):
-        obj = context.active_object
-        props = context.scene.tss_settings
+        obj = getattr(context, "active_object", None)
+        if (obj is not None and obj.mode == "EDIT") or self.detach_selection:
+            col.prop(self, "detach_selection")
+        col.prop(self, "side_region_enum", text="侧面带")
         try:
             layout = get_layout(scene=context.scene)
         except ValueError:
             layout = None
+        if layout and layout.get("regions") and self.thickness_m > 1e-4:
+            best_reg, best_w, _best_diff = recommend_side_region_for_thickness(layout, self.thickness_m)
+            enum_rid = int(self.side_region_enum) if str(self.side_region_enum).isdigit() else 0
+            eff_side_rid = int(self.side_region_id) if int(self.side_region_id) > 0 else enum_rid
+            if best_reg is not None:
+                best_id = int(best_reg["id"])
+                best_name = str(best_reg.get("name") or f"区块 {best_id}")
+                if eff_side_rid > 0:
+                    cur_reg = get_region_by_id(layout, eff_side_rid)
+                    cur_w = resolve_region_strip_width(cur_reg, fallback=0.25) if cur_reg else 0.0
+                    if cur_w > 1e-4 and abs(cur_w - self.thickness_m) / cur_w > 0.15 and best_id != eff_side_rid:
+                        hint_box = col.box()
+                        hint_box.label(
+                            text=f"建议改选 #{best_id} {best_name} ({best_w * 100:g}cm)",
+                            icon="INFO",
+                        )
+                else:
+                    col.label(
+                        text=f"推荐侧面带: #{best_id} {best_name} ({best_w * 100:g}cm)",
+                        icon="INFO",
+                    )
+        _draw_linked_mesh_notice(col, context, self)
 
+    def execute(self, context):
+        obj = context.active_object
+        props = context.scene.tss_settings
+        lay_res = resolve_modeling_layout(context.scene, obj)
+        if not lay_res.get("ok"):
+            self.report({"WARNING"}, lay_res.get("error", "贴图布局不可读"))
+            return {"CANCELLED"}
+        layout = lay_res["layout"]
+        has_trim = lay_res["has_trim"]
+
+        detached, affected, orig_data = detach_linked_mesh_if_requested(obj, self.make_single_user)
         rid = int(self.region_id) if int(self.region_id) > 0 else int(props.active_region_id)
+        enum_rid = int(self.side_region_enum) if str(self.side_region_enum).isdigit() else 0
+        eff_side_rid = int(self.side_region_id) if int(self.side_region_id) > 0 else enum_rid
         res = solidify_trim_faces(
             obj,
             layout,
@@ -595,7 +782,8 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
             inner_thickness_m=self.inner_thickness_m,
             fill_back=self.fill_back,
             flip_direction=self.flip_direction,
-            side_region_id=int(self.side_region_id),
+            detach_selection=self.detach_selection,
+            side_region_id=eff_side_rid,
             region_id=rid,
             image=props.active_image,
             uv_layer_name=props.target_uv_layer,
@@ -606,6 +794,10 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
             auto_assign_material=props.auto_assign_material,
         )
         if not res.get("ok"):
+            if detached:
+                restore_linked_mesh_copy(obj, orig_data)
+            if res.get("conflict_edge_indices"):
+                _highlight_conflict_edges_in_edit_mode(context, obj, res["conflict_edge_indices"])
             self.report({"WARNING"}, res.get("error", "增加厚度失败"))
             return {"CANCELLED"}
 
@@ -616,9 +808,18 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
         else:
             thick_txt = f"厚 {res['outer_thickness_m']*100:g}cm"
         back_txt = "背面封口" if res["fill_back"] else "背面敞开"
+        extra_parts = []
+        if res.get("detached_copy"):
+            extra_parts.append("已复制为独立饰条")
+        skipped_closed = int(res.get("skipped_closed_islands", 0))
+        if skipped_closed > 0:
+            extra_parts.append(f"已跳过 {skipped_closed} 个封闭立体")
+        extra_parts.append(_format_uv_status(res.get("mapped_uv"), has_trim, label="UV 已匹配"))
+        extra_txt = "，".join(extra_parts)
+        inst_txt = _format_instance_suffix(detached, affected)
         self.report(
             {"INFO"},
-            f"已增加厚度（{thick_txt}，{back_txt}，新增 {res['rim_faces']} 侧壁面 + {res['back_faces']} 背面，UV 已匹配）",
+            f"已增加厚度（{thick_txt}，{back_txt}，新增 {res['rim_faces']} 侧壁面 + {res['back_faces']} 背面，{extra_txt}{inst_txt}）",
         )
         return {"FINISHED"}
 

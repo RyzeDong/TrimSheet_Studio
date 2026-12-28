@@ -22,6 +22,7 @@ TrimSheet_Studio/
 │   │   ├── calibration.py           # 纯 Python + NumPy：标定贴图绘制
 │   │   ├── quad_slicer.py           # 底层四边面环带切分、Follow Strip、闭合圆管环带与安全拆线
 │   │   ├── slice_engine.py          # 高层切分/同步协调器（重导出 quad_slicer）
+│   │   ├── modeling_preflight.py    # 建模统一预检、连通岛拆分、共面/冲突边检测、提交前守卫与共享网格管理
 │   │   ├── trim_modeling.py         # BMesh 条带转折、卷成圆管、Trim 实体化与公制世界倒角
 │   │   ├── assembly.py              # 跨物体高度关联 / RUN 连续铺设 / BFS 锁传播
 │   │   ├── policy.py                # 无头规则发布层（禁止 import ui/viewport/properties）

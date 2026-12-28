@@ -606,6 +606,13 @@ class TestGapSolverAndPeriodMath(unittest.TestCase):
             self.assertTrue(sq_rev["swapped"])
             self.assertEqual(len(sq_rev["faces"]), 2)
 
+            sq_def = modeling_math_mod.compute_strip_turn_geometry(
+                p0, p1, fwd, normal, length_m=1.5, turn_direction=td, turn_style="SQUARE_CORNER"
+            )
+            self.assertEqual(sq_def["corner_placement"], "INSET")
+            self.assertTrue(sq_def["requires_inset_cut"])
+            self.assertEqual(sq_def["face_kinds"], ["BAR"])
+
             sq_in = modeling_math_mod.compute_strip_turn_geometry(
                 p0, p1, fwd, normal, length_m=1.5, turn_direction=td, turn_style="SQUARE_CORNER", corner_placement="INSET"
             )
