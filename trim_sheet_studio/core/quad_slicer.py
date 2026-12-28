@@ -306,6 +306,7 @@ def split_ring(ring, cuts_t, layers, structural=False, edge_cuts_t=None, return_
     for (edge, v_start, v_end), e_cuts in zip(edges, per_edge):
         cur_edge = edge
         cur_start = v_start
+        was_seam = bool(edge.seam)
         prev_t = 0.0
         pts = []
         for t in e_cuts:
@@ -318,6 +319,9 @@ def split_ring(ring, cuts_t, layers, structural=False, edge_cuts_t=None, return_
             rem = max(1e-6, 1.0 - prev_t)
             local_fac = max(1e-8, min(1.0 - 1e-8, (t - prev_t) / rem))
             new_edge, new_vert = bmesh.utils.edge_split(cur_edge, cur_start, local_fac)
+            if was_seam:
+                new_edge.seam = True
+                cur_edge.seam = True
             pts.append(new_vert)
             if v_end in cur_edge.verts:
                 cur_start = new_vert
@@ -352,6 +356,7 @@ def split_ring(ring, cuts_t, layers, structural=False, edge_cuts_t=None, return_
             ne[struct_layer] = int(structural)
             ne[lock_layer] = 0
             copy_face_tss_attrs(orig_face, nf, layers)
+            nf.smooth = orig_face.smooth
             nf.select = orig_face.select
 
             later_markers = []
@@ -440,6 +445,228 @@ def _tile(f, layers, mw, layout, sheets, region_maps, mode, anchor, repeat, keep
     return reg, lay, mode, repeat, spans
 
 
+def _metric_face_normal(fr, mw):
+    c = fr["corners"]
+    v0 = mw @ c[0].co
+    n = ((mw @ c[1].co) - v0).cross((mw @ c[3].co) - v0)
+    if n.length < 1e-12:
+        return None
+    n.normalize()
+    return n
+
+
+def _build_tube_cross_rings(
+    scope,
+    cells,
+    wrap_map,
+    layers,
+    mw,
+    anchor_mode,
+    keep_uv_in_01,
+    strip_scale_mode,
+    offsets,
+):
+    """
+    Detect closed curved circumferential quad rings on tubes/pipes (rolled along the non-tiling
+    cross axis of TILE_U / TILE_V, or along the curved axis of FIT_LOCKED) so all N ring facets
+    share a seamless 0..1 (or N-wrap) cross-axis UV span and compute axial tiling periods against
+    the full strip circumference rather than a single thin facet chord.
+    Returns dict `{face: effective_cross_width_m}`.
+    """
+    orient_layer = layers[ATTR_FACE_ORIENT]
+    sheet_layer = layers[ATTR_FACE_SHEET_ID]
+    region_layer = layers[ATTR_FACE_REGION_ID]
+    uv_key_layer = layers[ATTR_FACE_UV]
+    zone_layer = layers[ATTR_FACE_ZONE]
+    lock_layer = layers[ATTR_EDGE_LOCK]
+    offset_zones = offsets or {}
+    cross_len_override = {}
+
+    def _curved_pair(fr_a, fr_b):
+        na = _metric_face_normal(fr_a, mw)
+        nb = _metric_face_normal(fr_b, mw)
+        if na is None or nb is None:
+            return False
+        d = na.dot(nb)
+        # Matches curved cylinder rings (N=5..198 facets); excludes flat walls (~1.0) and 90-deg boxes (~0.0)
+        return 0.15 < d < 0.9995
+
+    for cross_idx, cross_axis, valid_modes in (
+        (1, "V", ("TILE_U", "FIT_LOCKED")),
+        (0, "U", ("TILE_V", "FIT_LOCKED")),
+    ):
+        visited = set()
+
+        def _edge_spec(fr, side):
+            corners = fr["corners"]
+            edges = fr["edges"]
+            if cross_axis == "U":
+                if side == "exit":
+                    return edges[1], corners[1], corners[2]
+                return edges[3], corners[0], corners[3]
+            if side == "exit":
+                return edges[2], corners[3], corners[2]
+            return edges[0], corners[0], corners[1]
+
+        def _ring_key(f, fr):
+            if f not in scope or f not in cells or f[zone_layer] in offset_zones:
+                return None
+            reg, _lay, mode, repeat, _spans = cells[f]
+            if reg is None or reg.get("tile_mode", "TILE_U") not in valid_modes:
+                return None
+            if fr is None or fr.get("miter") is not None:
+                return None
+            _rot, fu, fv = decode_orient(f[orient_layer])
+            return (
+                int(f[sheet_layer]),
+                int(f[region_layer]),
+                int(f.material_index),
+                int(f[uv_key_layer]),
+                mode,
+                repeat,
+                (fu, fv),
+            )
+
+        def _step(cur, cur_fr, cur_key, forward, seen, active_chain, allow_seed=None):
+            out_side = "exit" if forward else "entry"
+            in_side = "entry" if forward else "exit"
+            e_shared, v_a, v_b = _edge_spec(cur_fr, out_side)
+            if len(e_shared.link_faces) != 2 or e_shared[lock_layer] or e_shared.seam:
+                return None
+            nf = e_shared.link_faces[0] if e_shared.link_faces[1] == cur else e_shared.link_faces[1]
+            if (
+                nf in seen
+                or (nf in active_chain and nf != allow_seed)
+                or nf not in scope
+                or nf not in cells
+                or nf[zone_layer] in offset_zones
+            ):
+                return None
+            nf_fr = get_quad_frame(nf, mw, nf[orient_layer])
+            if nf_fr is None:
+                return None
+            ne, na, nb = _edge_spec(nf_fr, in_side)
+            if (
+                ne == e_shared
+                and na == v_a
+                and nb == v_b
+                and _ring_key(nf, nf_fr) == cur_key
+                and _curved_pair(cur_fr, nf_fr)
+            ):
+                return nf, nf_fr
+            return None
+
+        ordered_seeds = sorted((f for f in scope if f.is_valid), key=lambda f: f.index)
+        for seed in ordered_seeds:
+            if seed in visited or not seed.is_valid:
+                continue
+            seed_fr = get_quad_frame(seed, mw, seed[orient_layer])
+            seed_key = _ring_key(seed, seed_fr)
+            if seed_key is None:
+                continue
+
+            chain_set = {seed}
+            fwd = []
+            closed = False
+            cur, cur_fr = seed, seed_fr
+            while True:
+                nxt = _step(cur, cur_fr, seed_key, True, visited, chain_set, allow_seed=seed)
+                if nxt is None:
+                    break
+                nf, nf_fr = nxt
+                if nf == seed:
+                    closed = True
+                    break
+                chain_set.add(nf)
+                fwd.append((nf, nf_fr))
+                cur, cur_fr = nf, nf_fr
+
+            bwd = []
+            if not closed:
+                cur, cur_fr = seed, seed_fr
+                while True:
+                    nxt = _step(cur, cur_fr, seed_key, False, visited, chain_set)
+                    if nxt is None:
+                        break
+                    nf, nf_fr = nxt
+                    chain_set.add(nf)
+                    bwd.append((nf, nf_fr))
+                    cur, cur_fr = nf, nf_fr
+
+            chain = list(reversed(bwd)) + [(seed, seed_fr)] + fwd
+            if len(chain) < 4:
+                continue
+
+            if not closed:
+                # Check if ends meet across a single UV seam edge forming a closed curved tube ring
+                ex_e, ex_a, ex_b = _edge_spec(chain[-1][1], "exit")
+                en_e, en_a, en_b = _edge_spec(chain[0][1], "entry")
+                if not (
+                    ex_e == en_e
+                    and ex_a == en_a
+                    and ex_b == en_b
+                    and not ex_e[lock_layer]
+                    and _curved_pair(chain[-1][1], chain[0][1])
+                ):
+                    continue
+            else:
+                start_idx = min(range(len(chain)), key=lambda i: chain[i][0].index)
+                chain = chain[start_idx:] + chain[:start_idx]
+
+            visited.update(f for f, _ in chain)
+            lens = [float(fr["len_v" if cross_idx == 1 else "len_u"]) for _, fr in chain]
+            total_circ = sum(lens)
+            if total_circ < 1e-6:
+                continue
+
+            reg0, _lay0, mode0, repeat0, _sp0 = cells[chain[0][0]]
+            phys_cross = max(1e-6, float(reg0["physical_size_m"][cross_idx]))
+            ratio = total_circ / phys_cross
+            nearest_wraps = int(round(ratio))
+            n_wraps = nearest_wraps if (nearest_wraps >= 1 and abs(ratio - nearest_wraps) <= 0.12) else 1
+            eff_cross_w = total_circ / float(n_wraps)
+
+            tile_idx = 1 - cross_idx
+            tile_axis = "U" if tile_idx == 0 else "V"
+            tile_mode_val = reg0.get("tile_mode", "TILE_U")
+            full_span_tile = bool(reg0.get("full_span_u" if tile_idx == 0 else "full_span_v", False))
+            cum = 0.0
+            for (f_i, fr_i), seg_len in zip(chain, lens):
+                r_i, l_i, m_i, rep_i, _sp_i = cells[f_i]
+                eff_fr = dict(fr_i)
+                eff_fr["len_v" if cross_idx == 1 else "len_u"] = eff_cross_w
+                eff_keep = keep_uv_in_01 or rep_i == "MIRROR"
+                new_sp = list(
+                    sampling_spans(
+                        r_i,
+                        eff_fr,
+                        m_i,
+                        anchor_mode,
+                        eff_keep,
+                        strip_scale_mode,
+                        offset_zones.get(f_i[zone_layer]),
+                    )
+                )
+                new_sp[cross_idx] = (
+                    float(n_wraps) * (cum / total_circ),
+                    float(n_wraps) * (seg_len / total_circ),
+                )
+                cells[f_i] = (r_i, l_i, m_i, rep_i, tuple(new_sp))
+                cross_len_override[f_i] = eff_cross_w
+
+                if (not eff_keep) and full_span_tile and tile_mode_val != "FIT_LOCKED":
+                    eff_period = get_face_cut_period(
+                        r_i, tile_axis, True, strip_scale_mode, eff_fr["len_u"], eff_fr["len_v"]
+                    )
+                    if eff_period:
+                        seg_tile_len = float(fr_i["len_u" if tile_idx == 0 else "len_v"])
+                        entry = wrap_map.setdefault(f_i, [None, None])
+                        entry[tile_idx] = (0.0, seg_tile_len / eff_period)
+                cum += seg_len
+
+    return cross_len_override
+
+
 def _build_continuous_strips(
     scope,
     cells,
@@ -451,6 +678,7 @@ def _build_continuous_strips(
     keep_uv_in_01,
     strip_scale_mode,
     offsets,
+    cross_len_override=None,
 ):
     """
     Follow Strip (Core 2): trace connected same-region quad strips along U or V (including 90-degree
@@ -464,6 +692,7 @@ def _build_continuous_strips(
     zone_layer = layers[ATTR_FACE_ZONE]
     lock_layer = layers[ATTR_EDGE_LOCK]
     offset_zones = offsets or {}
+    cross_override = cross_len_override or {}
 
     for axis_idx, axis in ((0, "U"), (1, "V")):
         valid_modes = ("TILE_U", "TILE_UV") if axis == "U" else ("TILE_V", "TILE_UV")
@@ -481,16 +710,18 @@ def _build_continuous_strips(
                 return edges[2], corners[3], corners[2]  # e_top: TL -> TR
             return edges[0], corners[0], corners[1]  # e_bottom: BL -> BR
 
-        def _effective_period(reg, mode, fr):
+        def _effective_period(reg, mode, fr, face=None):
             rules = reg.get("rules", {}) if reg else {}
             phys_h = max(1e-6, float(reg["physical_size_m"][1]))
+            eff_len_u = cross_override.get(face, fr["len_u"]) if (face is not None and axis == "V") else fr["len_u"]
+            eff_len_v = cross_override.get(face, fr["len_v"]) if (face is not None and axis == "U") else fr["len_v"]
             crop_height = (
                 bool(rules.get("fixed_height"))
                 and mode == "STRICT_CROP"
-                and fr["len_v"] < phys_h - 1e-5
+                and eff_len_v < phys_h - 1e-5
             )
             eff_scale = "STRICT_TD" if crop_height else strip_scale_mode
-            return get_face_cut_period(reg, axis, True, eff_scale, fr["len_u"], fr["len_v"])
+            return get_face_cut_period(reg, axis, True, eff_scale, eff_len_u, eff_len_v)
 
         def _strip_key(f, fr):
             if f not in scope or f not in cells or f[zone_layer] in offset_zones:
@@ -500,7 +731,7 @@ def _build_continuous_strips(
                 return None
             if fr is None or fr.get("miter") is not None:
                 return None
-            period = _effective_period(reg, mode, fr)
+            period = _effective_period(reg, mode, fr, face=f)
             if not period:
                 return None
             _rot, fu, fv = decode_orient(f[orient_layer])
@@ -607,7 +838,7 @@ def _build_continuous_strips(
             if total_len < 1e-6:
                 continue
             reg, _lay, mode, repeat, _ = cells[chain[0][0]]
-            period = _effective_period(reg, mode, chain[0][1])
+            period = _effective_period(reg, mode, chain[0][1], face=chain[0][0])
             if not period:
                 continue
 
@@ -1423,6 +1654,17 @@ def stage_sync(
     bm.faces.index_update()
     cells = {f: tile_for(f) for f in bm.faces if f in scope}
     wrap_map = {}
+    cross_len_override = _build_tube_cross_rings(
+        scope,
+        cells,
+        wrap_map,
+        layers,
+        mw,
+        anchor_mode,
+        keep_uv_in_01,
+        strip_scale_mode,
+        offsets,
+    )
     _build_continuous_strips(
         scope,
         cells,
@@ -1434,6 +1676,7 @@ def stage_sync(
         keep_uv_in_01,
         strip_scale_mode,
         offsets,
+        cross_len_override=cross_len_override,
     )
     miter_tri_frames = {}
     visited_axes = set()

@@ -10,6 +10,9 @@ from ..core.trim_modeling import (
     create_trim_frame_object,
     mirror_trim_object,
     snap_rotate_trim_object,
+    solidify_trim_faces,
+    turn_trim_strip,
+    wrap_strip_to_tube,
 )
 from ..utils.uv_compat import tag_redraw_all
 from ..viewport.batch_cache import mark_dirty
@@ -161,12 +164,22 @@ class TSS_OT_trim_bevel(bpy.types.Operator):
         default=0.05,
         min=0.002,
         max=1.0,
+        precision=3,
         subtype="DISTANCE",
         unit="LENGTH",
     )
     segments: IntProperty(name="段数", default=1, min=1, max=8)
     clamp_overlap: BoolProperty(name="防重叠夹紧", default=True)
-    region_id: IntProperty(name="倒角区块 ID", default=0, min=0)
+    region_id: IntProperty(name="倒角区块 ID", default=0, min=0, options={"HIDDEN"})
+
+    def draw(self, _context):
+        col = self.layout.column(align=True)
+        col.prop(self, "snap_to_region_width")
+        sub = col.column(align=True)
+        sub.enabled = not self.snap_to_region_width
+        sub.prop(self, "width_m")
+        col.prop(self, "segments")
+        col.prop(self, "clamp_overlap")
 
     def execute(self, context):
         obj = context.active_object
@@ -311,9 +324,311 @@ class TSS_OT_mirror_trim(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class TSS_OT_strip_turn(bpy.types.Operator):
+    bl_idname = "tss.strip_turn"
+    bl_label = "条带转折"
+    bl_description = "编辑模式下选中条带末端一条端边，快速生成等宽转折条带并保持 UV 规则（左下角浮窗可实时调长度、方向与拐角样式）"
+    bl_options = {"REGISTER", "UNDO"}
+
+    length_m: FloatProperty(
+        name="延伸长度",
+        default=1.0,
+        min=0.02,
+        max=50.0,
+        precision=3,
+        subtype="DISTANCE",
+        unit="LENGTH",
+    )
+    turn_direction: EnumProperty(
+        name="转折方向",
+        items=[
+            ("RIGHT", "向右 / 向下", "顺时针转折（横条向右延伸时向下转）"),
+            ("LEFT", "向左 / 向上", "逆时针转折（横条向右延伸时向上转）"),
+        ],
+        default="RIGHT",
+    )
+    turn_style: EnumProperty(
+        name="转折样式",
+        items=[
+            ("SQUARE_CORNER", "正交方角", "生成等宽方角四边面 + 转折条带（全四边面无斜角拉伸）"),
+            ("MITER_45", "45° 斜接", "生成 45° 斜接拼角梯形条带并自动对齐斜角 UV"),
+            ("FOLD_OUT", "出面折弯", "沿法线方向折弯出等宽条带（适合包角与折边）"),
+        ],
+        default="SQUARE_CORNER",
+    )
+    corner_placement: EnumProperty(
+        name="拐角定位",
+        items=[
+            ("EXTEND", "外延拐角", "在条带末端向外延出拐角，不缩短原条带"),
+            ("INSET", "末端内切", "在原条带末端向内切出拐角，保持外轮廓总长不变"),
+        ],
+        default="EXTEND",
+    )
+    fold_angle_deg: FloatProperty(
+        name="折弯角度",
+        default=90.0,
+        min=-150.0,
+        max=150.0,
+        precision=1,
+    )
+    region_id: IntProperty(name="区块 ID", default=0, min=0, options={"HIDDEN"})
+
+    def draw(self, _context):
+        col = self.layout.column(align=True)
+        col.prop(self, "length_m")
+        row_dir = col.row(align=True)
+        row_dir.prop(self, "turn_direction", expand=True)
+        col.prop(self, "turn_style")
+        if self.turn_style == "FOLD_OUT":
+            col.prop(self, "fold_angle_deg")
+        else:
+            row_cp = col.row(align=True)
+            row_cp.prop(self, "corner_placement", expand=True)
+
+    def execute(self, context):
+        obj = context.active_object
+        props = context.scene.tss_settings
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError:
+            layout = None
+
+        rid = int(self.region_id) if int(self.region_id) > 0 else int(props.active_region_id)
+        res = turn_trim_strip(
+            obj,
+            layout,
+            length_m=self.length_m,
+            turn_direction=self.turn_direction,
+            turn_style=self.turn_style,
+            corner_placement=self.corner_placement,
+            fold_angle_deg=self.fold_angle_deg,
+            region_id=rid,
+            image=props.active_image,
+            uv_layer_name=props.target_uv_layer,
+            repeat_mode=props.repeat_mode,
+            anchor_mode=props.anchor_mode,
+            strip_scale_mode=props.strip_scale_mode,
+            keep_uv_in_01=props.keep_uv_in_01,
+            auto_assign_material=props.auto_assign_material,
+        )
+        if not res.get("ok"):
+            self.report({"WARNING"}, res.get("error", "条带转折失败"))
+            return {"CANCELLED"}
+
+        if getattr(context, "tool_settings", None) is not None and obj and obj.mode == "EDIT":
+            context.tool_settings.mesh_select_mode = (False, True, False)
+        mark_dirty(immediate=True)
+        tag_redraw_all(context)
+        self.report(
+            {"INFO"},
+            f"已完成条带转折：等宽 {res['width_m']*100:g}cm，延伸 {res['length_m']:g}m（已自动选中新端边，可继续转折）",
+        )
+        return {"FINISHED"}
+
+
+class TSS_OT_strip_to_tube(bpy.types.Operator):
+    bl_idname = "tss.strip_to_tube"
+    bl_label = "卷成圆管"
+    bl_description = "把平面贴图条带快速卷成 1:1 等像素密度的闭合圆管/圆柱（左下角浮窗可实时调分段数、圈数与封口）"
+    bl_options = {"REGISTER", "UNDO"}
+
+    segments: IntProperty(
+        name="圆周分段",
+        description="圆管横截面的多边形分段数（默认 12，所有分段均保持精确 1:1 像素密度）",
+        default=12,
+        min=6,
+        max=64,
+    )
+    roll_axis: EnumProperty(
+        name="卷绕方向",
+        items=[
+            ("WIDTH", "沿宽卷成管", "把条带宽度卷成圆周，保留条带长度作为管长"),
+            ("LENGTH", "沿长卷成柱", "把条带长度卷成圆周，适合制作粗柱或圆环"),
+        ],
+        default="WIDTH",
+    )
+    circumference_repeats: FloatProperty(
+        name="周向圈数",
+        description="圆管周长相对原条带宽度的倍数（1.0 为原带宽，2.0 为 2 倍粗管且仍保持 1:1 像素密度）",
+        default=1.0,
+        min=0.5,
+        max=8.0,
+        step=50,
+        precision=2,
+    )
+    smooth_shading: BoolProperty(name="平滑着色", default=True)
+    cap_ends: BoolProperty(name="两端封口", default=False)
+    invert_normals: BoolProperty(name="反转内外法线", default=False)
+    region_id: IntProperty(name="区块 ID", default=0, min=0, options={"HIDDEN"})
+
+    def draw(self, _context):
+        col = self.layout.column(align=True)
+        col.prop(self, "segments")
+        row_r = col.row(align=True)
+        row_r.prop(self, "roll_axis", expand=True)
+        col.prop(self, "circumference_repeats")
+        row_opt = col.row(align=True)
+        row_opt.prop(self, "smooth_shading")
+        row_opt.prop(self, "cap_ends")
+        col.prop(self, "invert_normals")
+
+    def execute(self, context):
+        obj = context.active_object
+        props = context.scene.tss_settings
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError:
+            layout = None
+
+        rid = int(self.region_id) if int(self.region_id) > 0 else int(props.active_region_id)
+        res = wrap_strip_to_tube(
+            obj,
+            layout,
+            segments=self.segments,
+            roll_axis=self.roll_axis,
+            circumference_repeats=self.circumference_repeats,
+            invert_normals=self.invert_normals,
+            smooth_shading=self.smooth_shading,
+            cap_ends=self.cap_ends,
+            region_id=rid,
+            image=props.active_image,
+            uv_layer_name=props.target_uv_layer,
+            repeat_mode=props.repeat_mode,
+            anchor_mode=props.anchor_mode,
+            strip_scale_mode=props.strip_scale_mode,
+            keep_uv_in_01=props.keep_uv_in_01,
+            auto_assign_material=props.auto_assign_material,
+        )
+        if not res.get("ok"):
+            self.report({"WARNING"}, res.get("error", "卷成圆管失败"))
+            return {"CANCELLED"}
+
+        mark_dirty(immediate=True)
+        tag_redraw_all(context)
+        self.report(
+            {"INFO"},
+            f"已卷成 {res['segments']} 段圆管（直径 {res['diameter_m']*100:.1f}cm，长 {res['axial_length_m']:g}m，UV 已同步）",
+        )
+        return {"FINISHED"}
+
+
+def _on_solidify_thickness_update(self, _context):
+    if not self.split_outer_inner:
+        self.inner_thickness_m = self.thickness_m
+
+
+class TSS_OT_trim_solidify(bpy.types.Operator):
+    bl_idname = "tss.trim_solidify"
+    bl_label = "增加厚度"
+    bl_description = "给平面条带或框结构一键增加厚度（默认外圈与内圈厚度一致、背面封口开启，左下角浮窗可开关分开调节并自动匹配 UV）"
+    bl_options = {"REGISTER", "UNDO"}
+
+    thickness_m: FloatProperty(
+        name="厚度",
+        default=0.10,
+        min=0.0,
+        max=5.0,
+        precision=3,
+        subtype="DISTANCE",
+        unit="LENGTH",
+        update=_on_solidify_thickness_update,
+    )
+    split_outer_inner: BoolProperty(
+        name="分开调节外/内圈",
+        description="关闭时外圈与内圈厚度一致；开启后可分别调节外圈厚度与内圈厚度",
+        default=False,
+    )
+    inner_thickness_m: FloatProperty(
+        name="内圈厚度",
+        default=0.10,
+        min=0.0,
+        max=5.0,
+        precision=3,
+        subtype="DISTANCE",
+        unit="LENGTH",
+    )
+    fill_back: BoolProperty(
+        name="背面封口",
+        description="默认开启封闭背面；关闭后仅保留正面与侧壁以节省背面面数",
+        default=True,
+    )
+    flip_direction: BoolProperty(
+        name="正向挤出",
+        description="默认沿面法线向后增加厚度；开启后改为沿面法线向前增加厚度",
+        default=False,
+    )
+    side_region_id: IntProperty(
+        name="侧面区块 ID",
+        description="为 0 时侧壁自动继承正面区块；可指定更窄的区块 ID 避免浅厚度拉伸",
+        default=0,
+        min=0,
+    )
+    region_id: IntProperty(name="区块 ID", default=0, min=0, options={"HIDDEN"})
+
+    def draw(self, _context):
+        col = self.layout.column(align=True)
+        if self.split_outer_inner:
+            col.prop(self, "thickness_m", text="外圈厚度")
+            col.prop(self, "inner_thickness_m", text="内圈厚度")
+        else:
+            col.prop(self, "thickness_m", text="厚度")
+        col.prop(self, "split_outer_inner")
+        row_b = col.row(align=True)
+        row_b.prop(self, "fill_back")
+        row_b.prop(self, "flip_direction")
+        col.prop(self, "side_region_id", text="侧面区块(0=跟随)")
+
+    def execute(self, context):
+        obj = context.active_object
+        props = context.scene.tss_settings
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError:
+            layout = None
+
+        rid = int(self.region_id) if int(self.region_id) > 0 else int(props.active_region_id)
+        res = solidify_trim_faces(
+            obj,
+            layout,
+            thickness_m=self.thickness_m,
+            split_outer_inner=self.split_outer_inner,
+            inner_thickness_m=self.inner_thickness_m,
+            fill_back=self.fill_back,
+            flip_direction=self.flip_direction,
+            side_region_id=int(self.side_region_id),
+            region_id=rid,
+            image=props.active_image,
+            uv_layer_name=props.target_uv_layer,
+            repeat_mode=props.repeat_mode,
+            anchor_mode=props.anchor_mode,
+            strip_scale_mode=props.strip_scale_mode,
+            keep_uv_in_01=props.keep_uv_in_01,
+            auto_assign_material=props.auto_assign_material,
+        )
+        if not res.get("ok"):
+            self.report({"WARNING"}, res.get("error", "增加厚度失败"))
+            return {"CANCELLED"}
+
+        mark_dirty(immediate=True)
+        tag_redraw_all(context)
+        if self.split_outer_inner and abs(res["outer_thickness_m"] - res["inner_thickness_m"]) > 1e-5:
+            thick_txt = f"外圈 {res['outer_thickness_m']*100:g}cm / 内圈 {res['inner_thickness_m']*100:g}cm"
+        else:
+            thick_txt = f"厚 {res['outer_thickness_m']*100:g}cm"
+        back_txt = "背面封口" if res["fill_back"] else "背面敞开"
+        self.report(
+            {"INFO"},
+            f"已增加厚度（{thick_txt}，{back_txt}，新增 {res['rim_faces']} 侧壁面 + {res['back_faces']} 背面，UV 已匹配）",
+        )
+        return {"FINISHED"}
+
+
 CLASSES = (
-    TSS_OT_create_trim_frame,
+    TSS_OT_strip_turn,
+    TSS_OT_strip_to_tube,
+    TSS_OT_trim_solidify,
     TSS_OT_trim_bevel,
+    TSS_OT_create_trim_frame,
     TSS_OT_snap_rotate,
     TSS_OT_mirror_trim,
 )

@@ -18,17 +18,17 @@ TrimSheet_Studio/
 │   ├── core/                        # 核心业务层（严禁循环导入）
 │   │   ├── gap_solver.py            # 纯 Python：空白矩形求解与磁吸对齐
 │   │   ├── period_math.py           # 纯 Python：周期取样、零漂移锚定与斜接断点计算
-│   │   ├── trim_modeling_math.py    # 纯 Python：正交/45° 门窗框配方、面角色与角度吸附
+│   │   ├── trim_modeling_math.py    # 纯 Python：条带转折、弦长圆管展开、内外边界环分类与框体配方
 │   │   ├── calibration.py           # 纯 Python + NumPy：标定贴图绘制
-│   │   ├── quad_slicer.py           # 底层四边面环带切分、Follow Strip 与安全拆线
+│   │   ├── quad_slicer.py           # 底层四边面环带切分、Follow Strip、闭合圆管环带与安全拆线
 │   │   ├── slice_engine.py          # 高层切分/同步协调器（重导出 quad_slicer）
-│   │   ├── trim_modeling.py         # BMesh 门窗框生成、公制世界倒角、对齐旋转与安全镜像
+│   │   ├── trim_modeling.py         # BMesh 条带转折、卷成圆管、Trim 实体化与公制世界倒角
 │   │   ├── assembly.py              # 跨物体高度关联 / RUN 连续铺设 / BFS 锁传播
 │   │   ├── policy.py                # 无头规则发布层（禁止 import ui/viewport/properties）
 │   │   └── ...                      # transaction, placement, layout_service, health_checker 等
 │   ├── viewport/                    # 3D/UV/底图叠加绘制（dock_layout 负责纯几何布局）
-│   ├── operators/                   # Blender Operators（含 Ctrl+Z 撤销栈保护）
-│   ├── ui/                          # 3D 主面板、独立建模子面板（停靠图下方）与 UV 面板
+│   ├── operators/                   # Blender Operators（含 Ctrl+Z 撤销栈保护与 Redo Panel 浮窗）
+│   ├── ui/                          # 3D 主面板、极简 4 按钮快速建模子面板（停靠图下方）与 UV 面板
 │   ├── ai_bridge/                   # 17 个纯 JSON API（api.py ↔ mcp_tools.json 双向同步）
 │   └── registration.py              # 集中注册、快捷键、@persistent load_pre 与 policy 钩子
 ├── tests_tss/                       # 纯 Python 单元测试 + Blender 自动化回归套件

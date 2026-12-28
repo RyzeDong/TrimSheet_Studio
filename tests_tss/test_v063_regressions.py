@@ -1755,6 +1755,379 @@ class TestV063Regressions(unittest.TestCase):
         self.assertTrue(r_s["ok"], r_s)
         self.assertLess(elapsed, 2.0, f"512-face Follow Strip too slow: {elapsed:.3f}s")
 
+    def test_v070_strip_turn_chaining_styles_and_scales(self):
+        """0.7.0: Strip turn (SQUARE_CORNER EXTEND/INSET, MITER_45, FOLD_OUT), chained edge selection, auto-slicing, and non-uniform/cm scales."""
+        from trim_sheet_studio.schema.presets import get_preset_layout
+        from trim_sheet_studio.core import layout_service as service
+
+        img = bpy.data.images.new("V070Turn", width=2048, height=2048, alpha=True)
+        layout = get_preset_layout("ULTIMATE_TRIM", resolution=[2048, 2048], texel_density=512.0)
+        layout["image_name"] = img.name
+        service.save_layout(layout, image=img)
+        props = bpy.context.scene.tss_settings
+        props.active_image = img
+        props.active_region_id = 4
+
+        # 1) Start with 2.0m x 0.25m flat horizontal strip in XZ plane (front normal -Y)
+        def _make_strip(name, length=2.0, width=0.25):
+            obj = _make_mesh_obj(
+                name,
+                [(0.0, 0.0, 0.0), (length, 0.0, 0.0), (length, 0.0, width), (0.0, 0.0, width)],
+                [(0, 1, 2, 3)],
+            )
+            self.assertTrue(self.api.assign_faces_region(obj.name, [0], 4, image_name=img.name)["ok"])
+            self.assertTrue(self.api.apply_trim_sync(obj.name, image_name=img.name, remainder_mode="STRICT_CROP")["ok"])
+            return obj
+
+        def _select_right_edge(obj):
+            bpy.context.view_layer.objects.active = obj
+            bpy.ops.object.mode_set(mode="EDIT")
+            bm = bmesh.from_edit_mesh(obj.data)
+            for v in bm.verts:
+                v.select = False
+            for e in bm.edges:
+                e.select = False
+            for f in bm.faces:
+                f.select = False
+            max_x = max(v.co.x for v in bm.verts)
+            right_e = [e for e in bm.edges if abs(e.verts[0].co.x - max_x) < 1e-4 and abs(e.verts[1].co.x - max_x) < 1e-4]
+            self.assertEqual(len(right_e), 1)
+            right_e[0].select = True
+            bm.select_mode = {"EDGE"}
+            bm.select_flush_mode()
+            bmesh.update_edit_mesh(obj.data)
+
+        # Chained SQUARE_CORNER EXTEND turns (2nd turn 5.0m > 4.0m period -> auto-sliced cleanly)
+        obj1 = _make_strip("V070TurnChain", 2.0, 0.25)
+        _select_right_edge(obj1)
+        self.assertEqual(
+            bpy.ops.tss.strip_turn(length_m=1.5, turn_direction="RIGHT", turn_style="SQUARE_CORNER", corner_placement="EXTEND"),
+            {"FINISHED"},
+        )
+        # Do NOT manually re-select: the new far end edge must be auto-selected for instant chaining!
+        bm = bmesh.from_edit_mesh(obj1.data)
+        sel_edges = [e for e in bm.edges if e.select]
+        self.assertEqual(len(sel_edges), 1)
+        self.assertAlmostEqual(min(v.co.z for v in sel_edges[0].verts), -1.5, places=4)
+        self.assertEqual(
+            bpy.ops.tss.strip_turn(length_m=5.0, turn_direction="RIGHT", turn_style="SQUARE_CORNER", corner_placement="EXTEND"),
+            {"FINISHED"},
+        )
+        bpy.ops.object.mode_set(mode="OBJECT")
+        self.assertTrue(all(len(p.vertices) == 4 for p in obj1.data.polygons))
+        self.assertGreaterEqual(len(obj1.data.polygons), 6)  # orig + corner1 + bar1 + corner2 + 2 sliced segments of 5m bar
+        h1 = self.api.check_trim_health(obj1.name, image_name=img.name)
+        self.assertTrue(h1["healthy"], h1)
+
+        # 2) SQUARE_CORNER INSET preserves outer X == 2.0m, and rejects too-short strip cleanly
+        obj2 = _make_strip("V070TurnInset", 2.0, 0.25)
+        _select_right_edge(obj2)
+        self.assertEqual(
+            bpy.ops.tss.strip_turn(length_m=1.2, turn_direction="RIGHT", turn_style="SQUARE_CORNER", corner_placement="INSET"),
+            {"FINISHED"},
+        )
+        bpy.ops.object.mode_set(mode="OBJECT")
+        self.assertAlmostEqual(max(v.co.x for v in obj2.data.vertices), 2.0, places=5)
+        self.assertEqual(len(obj2.data.polygons), 3)
+        self.assertTrue(self.api.check_trim_health(obj2.name, image_name=img.name)["healthy"])
+
+        short_obj = _make_strip("V070TurnShort", 0.20, 0.25)
+        _select_right_edge(short_obj)
+        self.assertEqual(
+            bpy.ops.tss.strip_turn(length_m=1.0, turn_direction="RIGHT", turn_style="SQUARE_CORNER", corner_placement="INSET"),
+            {"CANCELLED"},
+        )
+        bpy.ops.object.mode_set(mode="OBJECT")
+        self.assertEqual(len(short_obj.data.polygons), 1)
+
+        # 3) MITER_45 & FOLD_OUT styles stay 100% healthy
+        obj3 = _make_strip("V070TurnMiter", 1.5, 0.25)
+        _select_right_edge(obj3)
+        self.assertEqual(
+            bpy.ops.tss.strip_turn(length_m=1.5, turn_direction="RIGHT", turn_style="MITER_45", corner_placement="EXTEND"),
+            {"FINISHED"},
+        )
+        bpy.ops.object.mode_set(mode="OBJECT")
+        self.assertEqual(len(obj3.data.polygons), 2)
+        h3 = self.api.check_trim_health(obj3.name, image_name=img.name)
+        self.assertTrue(h3["healthy"], h3)
+
+        obj4 = _make_strip("V070TurnFold", 1.5, 0.25)
+        _select_right_edge(obj4)
+        self.assertEqual(
+            bpy.ops.tss.strip_turn(length_m=1.0, turn_direction="RIGHT", turn_style="FOLD_OUT", fold_angle_deg=90.0),
+            {"FINISHED"},
+        )
+        bpy.ops.object.mode_set(mode="OBJECT")
+        self.assertEqual(len(obj4.data.polygons), 2)
+        self.assertTrue(self.api.check_trim_health(obj4.name, image_name=img.name)["healthy"])
+
+        # 4) Non-uniform scale + cm scene preserves exact metric turned length
+        scene = bpy.context.scene
+        try:
+            scene.unit_settings.scale_length = 0.01
+            obj5 = _make_mesh_obj(
+                "V070TurnCm",
+                [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (100.0, 0.0, 50.0), (0.0, 0.0, 50.0)],
+                [(0, 1, 2, 3)],
+            )
+            obj5.scale = (2.0, 1.0, 0.5)  # Metric world size: 2.0m x 0.25m
+            bpy.context.view_layer.update()
+            self.assertTrue(self.api.assign_faces_region(obj5.name, [0], 4, image_name=img.name)["ok"])
+            self.assertTrue(self.api.apply_trim_sync(obj5.name, image_name=img.name, remainder_mode="STRICT_CROP")["ok"])
+            _select_right_edge(obj5)
+            self.assertEqual(
+                bpy.ops.tss.strip_turn(length_m=1.5, turn_direction="RIGHT", turn_style="SQUARE_CORNER", corner_placement="EXTEND"),
+                {"FINISHED"},
+            )
+            bpy.ops.object.mode_set(mode="OBJECT")
+            min_z_m = min((obj5.matrix_world @ v.co).z for v in obj5.data.vertices) * 0.01
+            self.assertAlmostEqual(min_z_m, -1.5, places=4)
+            self.assertTrue(self.api.check_trim_health(obj5.name, image_name=img.name)["healthy"])
+        finally:
+            scene.unit_settings.scale_length = 1.0
+
+    def test_v070_strip_to_tube_wrap_resync_and_modes(self):
+        """0.7.0: Flat strip to exact-TD closed cylinder, seam/smooth preservation, 6m stretch re-sync, 2x repeats, column mode, and Edit Mode partial wrap."""
+        from trim_sheet_studio.schema.presets import get_preset_layout
+        from trim_sheet_studio.core import layout_service as service
+
+        img = bpy.data.images.new("V070Tube", width=2048, height=2048, alpha=True)
+        layout = get_preset_layout("ULTIMATE_TRIM", resolution=[2048, 2048], texel_density=512.0)
+        layout["image_name"] = img.name
+        service.save_layout(layout, image=img)
+        props = bpy.context.scene.tss_settings
+        props.active_image = img
+        props.active_region_id = 4
+
+        def _make_flat(name, length=2.0, width=0.25, rid=4):
+            obj = _make_mesh_obj(
+                name,
+                [(0.0, 0.0, 0.0), (length, 0.0, 0.0), (length, 0.0, width), (0.0, 0.0, width)],
+                [(0, 1, 2, 3)],
+            )
+            self.assertTrue(self.api.assign_faces_region(obj.name, [0], rid, image_name=img.name)["ok"])
+            self.assertTrue(self.api.apply_trim_sync(obj.name, image_name=img.name, remainder_mode="STRICT_CROP")["ok"])
+            return obj
+
+        # 1) Standard 12-segment pipe (WIDTH wrap): 0 health errors, exact seam & smooth shading
+        pipe = _make_flat("V070Pipe12", 2.0, 0.25, rid=4)
+        bpy.context.view_layer.objects.active = pipe
+        self.assertEqual(
+            bpy.ops.tss.strip_to_tube(segments=12, roll_axis="WIDTH", circumference_repeats=1.0, smooth_shading=True, cap_ends=False),
+            {"FINISHED"},
+        )
+        self.assertEqual(len(pipe.data.polygons), 12)
+        self.assertTrue(all(p.use_smooth for p in pipe.data.polygons))
+        seam_edges = [e for e in pipe.data.edges if e.use_seam]
+        self.assertEqual(len(seam_edges), 1)
+        h_init = self.api.check_trim_health(pipe.name, image_name=img.name)
+        self.assertTrue(h_init["healthy"], h_init)
+
+        # 2) Stretch pipe from 2.0m to 6.0m and re-sync -> slices cleanly at 4.0m, preserves seam & smooth, 0 health errors!
+        for v in pipe.data.vertices:
+            if v.co.x > 1.5:
+                v.co.x = 6.0
+        pipe.data.update()
+        r_sync = self.api.apply_trim_sync(pipe.name, image_name=img.name, remainder_mode="STRICT_CROP")
+        self.assertTrue(r_sync["ok"], r_sync)
+        self.assertEqual(len(pipe.data.polygons), 24)  # 12 facets x 2 axial segments (4m + 2m)
+        self.assertTrue(all(p.use_smooth for p in pipe.data.polygons))
+        self.assertEqual(len([e for e in pipe.data.edges if e.use_seam]), 2)
+        h_stretch = self.api.check_trim_health(pipe.name, image_name=img.name)
+        self.assertTrue(h_stretch["healthy"], h_stretch)
+
+        # 3) Wrap mode (keep_uv_in_01=False) on single-ring 6.0m pipe stays 100% healthy too
+        pipe_wrap = _make_flat("V070PipeWrapUV", 6.0, 0.25, rid=4)
+        bpy.context.view_layer.objects.active = pipe_wrap
+        props.keep_uv_in_01 = False
+        try:
+            self.assertEqual(bpy.ops.tss.strip_to_tube(segments=12, roll_axis="WIDTH"), {"FINISHED"})
+            h_wrap = self.api.check_trim_health(pipe_wrap.name, image_name=img.name, keep_uv_in_01=False)
+            self.assertTrue(h_wrap["healthy"], h_wrap)
+        finally:
+            props.keep_uv_in_01 = True
+
+        # 4) 2x circumference repeat (0.50m perimeter pipe, 12 segments) -> exact 1:1 TD, 0 errors
+        pipe2x = _make_flat("V070Pipe2x", 2.0, 0.25, rid=4)
+        bpy.context.view_layer.objects.active = pipe2x
+        self.assertEqual(
+            bpy.ops.tss.strip_to_tube(segments=12, roll_axis="WIDTH", circumference_repeats=2.0),
+            {"FINISHED"},
+        )
+        self.assertEqual(len(pipe2x.data.polygons), 12)
+        h_2x = self.api.check_trim_health(pipe2x.name, image_name=img.name)
+        self.assertTrue(h_2x["healthy"], h_2x)
+
+        # 5) Column wrap (LENGTH roll) + end caps + Edit Mode partial wrap preserves untouched sibling face
+        col_obj = _make_flat("V070Column", 4.0, 0.25, rid=4)
+        bpy.context.view_layer.objects.active = col_obj
+        self.assertEqual(
+            bpy.ops.tss.strip_to_tube(segments=16, roll_axis="LENGTH", cap_ends=True),
+            {"FINISHED"},
+        )
+        self.assertEqual(len(col_obj.data.polygons), 18)  # 16 barrel quads + 2 end caps
+
+        # Edit mode partial wrap: 2 separate strips on same mesh, wrap only strip 0 -> strip 1 untouched
+        pair_obj = _make_mesh_obj(
+            "V070PartialPipe",
+            [
+                (0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (2.0, 0.0, 0.25), (0.0, 0.0, 0.25),
+                (0.0, 2.0, 0.0), (2.0, 2.0, 0.0), (2.0, 2.0, 0.25), (0.0, 2.0, 0.25),
+            ],
+            [(0, 1, 2, 3), (4, 5, 6, 7)],
+        )
+        self.assertTrue(self.api.assign_faces_region(pair_obj.name, [0, 1], 4, image_name=img.name)["ok"])
+        self.assertTrue(self.api.apply_trim_sync(pair_obj.name, image_name=img.name, remainder_mode="STRICT_CROP")["ok"])
+        bpy.context.view_layer.objects.active = pair_obj
+        bpy.ops.object.mode_set(mode="EDIT")
+        bm = bmesh.from_edit_mesh(pair_obj.data)
+        bm.faces.ensure_lookup_table()
+        for f in bm.faces:
+            f.select = (f.index == 0)
+        bm.select_mode = {"FACE"}
+        bm.select_flush_mode()
+        bmesh.update_edit_mesh(pair_obj.data)
+        self.assertEqual(bpy.ops.tss.strip_to_tube(segments=8, roll_axis="WIDTH"), {"FINISHED"})
+        bpy.ops.object.mode_set(mode="OBJECT")
+        self.assertEqual(len(pair_obj.data.polygons), 9)  # 8 tube facets + 1 untouched flat face
+        self.assertTrue(self.api.check_trim_health(pair_obj.name, image_name=img.name)["healthy"])
+
+    def test_v070_trim_solidify_uniform_split_open_back_and_uv_match(self):
+        """0.7.0: Trim Solidify uniform default, split outer/inner depth, open-back toggle, zero-inner slope, Lightmap protection, and non-uniform/cm scales."""
+        from trim_sheet_studio.schema.presets import get_preset_layout
+        from trim_sheet_studio.core import layout_service as service
+
+        img = bpy.data.images.new("V070Solidify", width=2048, height=2048, alpha=True)
+        layout = get_preset_layout("ULTIMATE_TRIM", resolution=[2048, 2048], texel_density=512.0)
+        layout["image_name"] = img.name
+        service.save_layout(layout, image=img)
+        props = bpy.context.scene.tss_settings
+        props.active_image = img
+        props.active_region_id = 4
+
+        def _make_flat_frame(name, w=1.5, h=1.5, bw=0.25):
+            # Exact Figure 4 topology: 4 WxW corner quads + 4 bar quads = 8 welded quads in XZ plane (front normal -Y)
+            xs = [0.0, bw, w - bw, w]
+            zs = [0.0, bw, h - bw, h]
+            v_map = {}
+            verts = []
+            for iz, z in enumerate(zs):
+                for ix, x in enumerate(xs):
+                    if ix in (1, 2) and iz in (1, 2):
+                        pass
+                    v_map[(ix, iz)] = len(verts)
+                    verts.append((x, 0.0, z))
+            # 8 perimeter cells skipping center hole (1, 1)
+            faces = []
+            for iz in range(3):
+                for ix in range(3):
+                    if ix == 1 and iz == 1:
+                        continue
+                    # CCW looking from -Y (normal = -Y): (ix, iz) -> (ix+1, iz) -> (ix+1, iz+1) -> (ix, iz+1)
+                    faces.append((v_map[(ix, iz)], v_map[(ix + 1, iz)], v_map[(ix + 1, iz + 1)], v_map[(ix, iz + 1)]))
+            obj = _make_mesh_obj(name, verts, faces)
+            # Assign #4 and orient vertical bars (faces 3, 4) lengthwise along Z
+            self.assertTrue(self.api.assign_faces_region(obj.name, list(range(8)), 4, image_name=img.name)["ok"])
+            orient_attr = obj.data.attributes["tss_orient"].data
+            orient_attr[3].value = 1
+            orient_attr[4].value = 1
+            self.assertTrue(self.api.apply_trim_sync(obj.name, image_name=img.name, remainder_mode="STRICT_CROP")["ok"])
+            # Add Lightmap UV2 on front faces to verify preservation
+            lm = obj.data.uv_layers.new(name="Lightmap")
+            for idx, loop in enumerate(lm.data):
+                loop.uv = (0.1 + 0.01 * (idx % 7), 0.2 + 0.01 * (idx % 5))
+            return obj
+
+        # 1) Default uniform thickness (0.25m) on 1.0m x 1.0m frame (perimeter 4.0m == 1 period) + Lightmap UV2 preserved
+        f1 = _make_flat_frame("V070SolidDefault", w=1.0, h=1.0, bw=0.25)
+        front_lm_before = [(round(l.uv.x, 5), round(l.uv.y, 5)) for l in f1.data.uv_layers["Lightmap"].data[:32]]
+        bpy.context.view_layer.objects.active = f1
+        self.assertEqual(
+            bpy.ops.tss.trim_solidify(thickness_m=0.25, split_outer_inner=False, fill_back=True),
+            {"FINISHED"},
+        )
+        # 8 front + 12 outer rim + 4 inner rim + 8 back = 32 pure quads
+        self.assertEqual(len(f1.data.polygons), 32)
+        self.assertTrue(all(len(p.vertices) == 4 for p in f1.data.polygons))
+        ys = sorted({round(v.co.y, 4) for v in f1.data.vertices})
+        self.assertEqual(ys, [0.0, 0.25])
+        front_lm_after = [(round(l.uv.x, 5), round(l.uv.y, 5)) for l in f1.data.uv_layers["Lightmap"].data[:32]]
+        self.assertEqual(front_lm_after, front_lm_before)
+        h1 = self.api.check_trim_health(f1.name, image_name=img.name)
+        self.assertTrue(h1["healthy"], h1)
+
+        # 1b) Larger 1.5m x 1.5m frame (outer perimeter 6.0m > 4.0m) -> Follow Strip cleanly auto-slices all 4 bar walls (36 pure quads, 0 T-junctions, 100% healthy)
+        f1b = _make_flat_frame("V070SolidFollowCut", w=1.5, h=1.5, bw=0.25)
+        bpy.context.view_layer.objects.active = f1b
+        self.assertEqual(
+            bpy.ops.tss.trim_solidify(thickness_m=0.25, split_outer_inner=False, fill_back=True),
+            {"FINISHED"},
+        )
+        self.assertEqual(len(f1b.data.polygons), 36)
+        self.assertTrue(all(len(p.vertices) == 4 for p in f1b.data.polygons))
+        h1b = self.api.check_trim_health(f1b.name, image_name=img.name)
+        self.assertTrue(h1b["healthy"], h1b)
+
+        # 2) Split outer/inner thickness on 1.0m frame: outer=0.25m, inner=0.125m, side_region_id=6 (0.125m narrow strip)
+        f2 = _make_flat_frame("V070SolidSplit", w=1.0, h=1.0, bw=0.25)
+        bpy.context.view_layer.objects.active = f2
+        self.assertEqual(
+            bpy.ops.tss.trim_solidify(
+                thickness_m=0.25,
+                split_outer_inner=True,
+                inner_thickness_m=0.125,
+                fill_back=True,
+                side_region_id=6,
+            ),
+            {"FINISHED"},
+        )
+        ys2 = sorted({round(v.co.y, 4) for v in f2.data.vertices})
+        self.assertEqual(ys2, [0.0, 0.125, 0.25])
+        rids2 = [d.value for d in f2.data.attributes["tss_region_id"].data]
+        self.assertEqual(rids2.count(6), 16)  # 12 outer rim + 4 inner rim
+        self.assertEqual(rids2.count(4), 16)  # 8 front + 8 back
+
+        # 3) Open back (fill_back=False): 8 front + 16 rim = 24 quads, 0 back faces, 100% healthy
+        f3 = _make_flat_frame("V070SolidOpenBack", w=1.0, h=1.0, bw=0.25)
+        bpy.context.view_layer.objects.active = f3
+        self.assertEqual(
+            bpy.ops.tss.trim_solidify(thickness_m=0.25, split_outer_inner=False, fill_back=False),
+            {"FINISHED"},
+        )
+        self.assertEqual(len(f3.data.polygons), 24)
+        self.assertTrue(self.api.check_trim_health(f3.name, image_name=img.name)["healthy"])
+
+        # 4) Zero inner depth (outer=0.25m, inner=0.0m, fill_back=True): 0 inner rim slivers, sloped watertight back
+        f4 = _make_flat_frame("V070SolidZeroInner", w=1.0, h=1.0, bw=0.25)
+        bpy.context.view_layer.objects.active = f4
+        self.assertEqual(
+            bpy.ops.tss.trim_solidify(thickness_m=0.25, split_outer_inner=True, inner_thickness_m=0.0, fill_back=True),
+            {"FINISHED"},
+        )
+        self.assertEqual(len(f4.data.polygons), 28)  # 8 front + 12 outer rim + 0 inner rim + 8 sloped back
+        self.assertTrue(all(p.area > 1e-4 for p in f4.data.polygons))
+
+        # 5) Already-closed solid cleanly rejected; non-uniform scale + cm scene produces exact metric depth
+        bpy.context.view_layer.objects.active = f1
+        self.assertEqual(bpy.ops.tss.trim_solidify(thickness_m=0.10), {"CANCELLED"})
+
+        scene = bpy.context.scene
+        try:
+            scene.unit_settings.scale_length = 0.01
+            f5 = _make_flat_frame("V070SolidCm", w=100.0, h=100.0, bw=25.0)
+            f5.scale = (1.0, 2.0, 1.0)
+            bpy.context.view_layer.update()
+            bpy.context.view_layer.objects.active = f5
+            self.assertEqual(
+                bpy.ops.tss.trim_solidify(thickness_m=0.25, split_outer_inner=False, fill_back=True),
+                {"FINISHED"},
+            )
+            max_y_m = max((f5.matrix_world @ v.co).y for v in f5.data.vertices) * 0.01
+            self.assertAlmostEqual(max_y_m, 0.25, places=4)
+        finally:
+            scene.unit_settings.scale_length = 1.0
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestV063Regressions)

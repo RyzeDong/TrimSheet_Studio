@@ -11,6 +11,10 @@ import math
 VALID_FRAME_TYPES = ("DOOR_3", "WINDOW_4")
 VALID_CORNER_STYLES = ("BUTT_JOINT", "MITER_45")
 VALID_PIVOT_MODES = ("BOTTOM_LEFT", "BOTTOM_CENTER")
+VALID_TURN_STYLES = ("SQUARE_CORNER", "MITER_45", "FOLD_OUT")
+VALID_TURN_DIRECTIONS = ("RIGHT", "LEFT")
+VALID_CORNER_PLACEMENTS = ("EXTEND", "INSET")
+VALID_TUBE_ROLL_AXES = ("WIDTH", "LENGTH")
 
 
 def resolve_region_strip_width(region, fallback=0.25, max_width=None):
@@ -287,3 +291,407 @@ def build_trim_frame_recipe(
             "mullion_h": mh,
         },
     }
+
+
+def _v_add(a, b):
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+
+
+def _v_sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _v_scale(a, s):
+    return (a[0] * s, a[1] * s, a[2] * s)
+
+
+def _v_dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _v_cross(a, b):
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _v_len(a):
+    return math.sqrt(_v_dot(a, a))
+
+
+def _v_norm(a, label="vector"):
+    ln = _v_len(a)
+    if ln <= 1e-12:
+        raise ValueError(f"退化几何方向（{label} 长度为零）")
+    return (a[0] / ln, a[1] / ln, a[2] / ln)
+
+
+def compute_strip_turn_geometry(
+    p0,
+    p1,
+    fwd,
+    normal,
+    length_m=1.0,
+    turn_direction="RIGHT",
+    turn_style="SQUARE_CORNER",
+    corner_placement="EXTEND",
+    fold_angle_deg=90.0,
+):
+    """
+    Pure-Python 3D geometry solver for turning a Trim strip from its selected end edge `(p0, p1)`.
+
+    Inputs are in 1:1 metric world space:
+      - `p0`, `p1`: end edge endpoints (distance W = strip width)
+      - `fwd`: outward unit vector along the existing strip pointing away from the strip across `(p0, p1)`
+      - `normal`: outward unit face normal of the existing strip
+
+    Returns a manifold, counter-clockwise pure-quad recipe referencing vertex list `[v_p0_c, v_p1_c, *new_verts]`:
+      - `swapped`: True if `(p0, p1)` were swapped to form canonical `(p0_c, p1_c)` where `fwd x side == +normal`
+      - `width_m`: end edge width W
+      - `new_verts`: list[(x, y, z)] for indices 2, 3, ...
+      - `faces`: list[(i0, i1, i2, i3)] in manifold outward-normal CCW order
+      - `face_kinds`: list['CORNER' | 'BAR']
+      - `end_edge`: (idx_a, idx_b) of the far end edge of the new turned bar (for rapid chaining)
+      - `move_verts`: dict {0 or 1: new_pos} for MITER_45 vertex shifts on the end edge
+      - `bar_axis_long`: unit vector along the new bar's forward direction
+      - `corner_axis_long`: unit vector along the corner quad's forward direction
+      - `requires_inset_cut`: bool (True when corner_placement == 'INSET' on SQUARE_CORNER)
+    """
+    td = str(turn_direction or "RIGHT").upper()
+    if td not in VALID_TURN_DIRECTIONS:
+        raise ValueError(f"不支持的转折方向: {turn_direction}")
+    ts = str(turn_style or "SQUARE_CORNER").upper()
+    if ts not in VALID_TURN_STYLES:
+        raise ValueError(f"不支持的转折样式: {turn_style}")
+    cp = str(corner_placement or "EXTEND").upper()
+    if cp not in VALID_CORNER_PLACEMENTS:
+        raise ValueError(f"不支持的拐角定位: {corner_placement}")
+
+    p0 = (float(p0[0]), float(p0[1]), float(p0[2]))
+    p1 = (float(p1[0]), float(p1[1]), float(p1[2]))
+    edge_vec = _v_sub(p1, p0)
+    width_m = _v_len(edge_vec)
+    if width_m <= 1e-6:
+        raise ValueError("选中端边长度过短，无法生成等宽转折")
+    ext_len = max(0.01, float(length_m))
+
+    side_u = _v_scale(edge_vec, 1.0 / width_m)
+    norm_u = _v_norm(normal, "normal")
+    # Project fwd perpendicular to side_u and norm_u so the basis is strictly orthonormal
+    fwd_raw = _v_norm(fwd, "fwd")
+    fwd_orth = _v_sub(fwd_raw, _v_scale(norm_u, _v_dot(fwd_raw, norm_u)))
+    fwd_orth = _v_sub(fwd_orth, _v_scale(side_u, _v_dot(fwd_orth, side_u)))
+    fwd_u = _v_norm(fwd_orth, "fwd")
+
+    swapped = False
+    if _v_dot(_v_cross(fwd_u, side_u), norm_u) < 0.0:
+        p0, p1 = p1, p0
+        side_u = _v_scale(side_u, -1.0)
+        swapped = True
+
+    # Canonical basis: fwd_u x side_u == +norm_u; edge p0 -> p1 runs along +side_u
+    turn_dir = _v_scale(side_u, -1.0) if td == "RIGHT" else side_u
+
+    if ts == "FOLD_OUT":
+        ang_rad = math.radians(max(-150.0, min(150.0, float(fold_angle_deg))))
+        signed_ang = ang_rad if td == "RIGHT" else -ang_rad
+        fold_dir = _v_norm(
+            _v_add(_v_scale(fwd_u, math.cos(signed_ang)), _v_scale(norm_u, math.sin(signed_ang))),
+            "fold_dir",
+        )
+        q0 = _v_add(p0, _v_scale(fold_dir, ext_len))
+        q1 = _v_add(p1, _v_scale(fold_dir, ext_len))
+        return {
+            "swapped": swapped,
+            "width_m": width_m,
+            "turn_style": ts,
+            "turn_direction": td,
+            "corner_placement": "EXTEND",
+            "new_verts": [q0, q1],
+            "faces": [(0, 2, 3, 1)],
+            "face_kinds": ["BAR"],
+            "end_edge": (2, 3),
+            "move_verts": {},
+            "bar_axis_long": fold_dir,
+            "corner_axis_long": fwd_u,
+            "requires_inset_cut": False,
+        }
+
+    if ts == "MITER_45":
+        # Shift one endpoint along fwd_u to create an exact 45-degree diagonal, then extrude the turned bar
+        if td == "RIGHT":
+            if cp == "INSET":
+                # Pull inner corner (p0) back by W along -fwd_u, keeping outer p1 fixed
+                m_in = _v_add(p0, _v_scale(fwd_u, -width_m))
+                m_out = p1
+                move_verts = {0: m_in}
+            else:
+                # Push outer corner (p1) forward by W along +fwd_u, keeping inner p0 fixed
+                m_in = p0
+                m_out = _v_add(p1, _v_scale(fwd_u, width_m))
+                move_verts = {1: m_out}
+            r0 = _v_add(m_in, _v_scale(turn_dir, ext_len))
+            r1 = _v_add(m_out, _v_scale(turn_dir, ext_len + width_m))
+            return {
+                "swapped": swapped,
+                "width_m": width_m,
+                "turn_style": ts,
+                "turn_direction": td,
+                "corner_placement": cp,
+                "new_verts": [r0, r1],
+                "faces": [(2, 3, 1, 0)],
+                "face_kinds": ["BAR"],
+                "end_edge": (2, 3),
+                "move_verts": move_verts,
+                "bar_axis_long": turn_dir,
+                "corner_axis_long": fwd_u,
+                "requires_inset_cut": False,
+            }
+        # td == "LEFT": outer corner is p0, inner corner is p1
+        if cp == "INSET":
+            m_out = p0
+            m_in = _v_add(p1, _v_scale(fwd_u, -width_m))
+            move_verts = {1: m_in}
+        else:
+            m_out = _v_add(p0, _v_scale(fwd_u, width_m))
+            m_in = p1
+            move_verts = {0: m_out}
+        r0 = _v_add(m_out, _v_scale(turn_dir, ext_len + width_m))
+        r1 = _v_add(m_in, _v_scale(turn_dir, ext_len))
+        return {
+            "swapped": swapped,
+            "width_m": width_m,
+            "turn_style": ts,
+            "turn_direction": td,
+            "corner_placement": cp,
+            "new_verts": [r0, r1],
+            "faces": [(1, 0, 2, 3)],
+            "face_kinds": ["BAR"],
+            "end_edge": (2, 3),
+            "move_verts": move_verts,
+            "bar_axis_long": turn_dir,
+            "corner_axis_long": fwd_u,
+            "requires_inset_cut": False,
+        }
+
+    # ts == "SQUARE_CORNER": W x W corner quad + turned equal-width bar (matches Figure 2 & Figure 4)
+    if cp == "INSET":
+        # Caller splits source strip at distance W back from (p0, p1), exposing corner inner edge:
+        # idx 0 = p0_back (p0 - W*fwd), idx 1 = p0_end (p0) for RIGHT; or idx 0 = p1_back, idx 1 = p1_end for LEFT.
+        # Compute coordinates relative to the inset corner edge directly so pure tests can verify them too.
+        if td == "RIGHT":
+            c0 = _v_add(p0, _v_scale(fwd_u, -width_m))
+            c1 = p0
+            r0 = _v_add(c0, _v_scale(turn_dir, ext_len))
+            r1 = _v_add(c1, _v_scale(turn_dir, ext_len))
+            return {
+                "swapped": swapped,
+                "width_m": width_m,
+                "turn_style": ts,
+                "turn_direction": td,
+                "corner_placement": cp,
+                "new_verts": [r0, r1],
+                "faces": [(2, 3, 1, 0)],
+                "face_kinds": ["BAR"],
+                "end_edge": (2, 3),
+                "move_verts": {},
+                "bar_axis_long": turn_dir,
+                "corner_axis_long": fwd_u,
+                "requires_inset_cut": True,
+                "inset_edge_points": (c0, c1),
+            }
+        c0 = _v_add(p1, _v_scale(fwd_u, -width_m))
+        c1 = p1
+        r0 = _v_add(c0, _v_scale(turn_dir, ext_len))
+        r1 = _v_add(c1, _v_scale(turn_dir, ext_len))
+        return {
+            "swapped": swapped,
+            "width_m": width_m,
+            "turn_style": ts,
+            "turn_direction": td,
+            "corner_placement": cp,
+            "new_verts": [r0, r1],
+            "faces": [(0, 1, 3, 2)],
+            "face_kinds": ["BAR"],
+            "end_edge": (2, 3),
+            "move_verts": {},
+            "bar_axis_long": turn_dir,
+            "corner_axis_long": fwd_u,
+            "requires_inset_cut": True,
+            "inset_edge_points": (c0, c1),
+        }
+
+    # Default: SQUARE_CORNER + EXTEND
+    q0 = _v_add(p0, _v_scale(fwd_u, width_m))
+    q1 = _v_add(p1, _v_scale(fwd_u, width_m))
+    if td == "RIGHT":
+        r0 = _v_add(p0, _v_scale(turn_dir, ext_len))
+        r1 = _v_add(q0, _v_scale(turn_dir, ext_len))
+        return {
+            "swapped": swapped,
+            "width_m": width_m,
+            "turn_style": ts,
+            "turn_direction": td,
+            "corner_placement": cp,
+            "new_verts": [q0, q1, r0, r1],
+            "faces": [(0, 2, 3, 1), (4, 5, 2, 0)],
+            "face_kinds": ["CORNER", "BAR"],
+            "end_edge": (4, 5),
+            "move_verts": {},
+            "bar_axis_long": turn_dir,
+            "corner_axis_long": fwd_u,
+            "requires_inset_cut": False,
+        }
+    r0 = _v_add(p1, _v_scale(turn_dir, ext_len))
+    r1 = _v_add(q1, _v_scale(turn_dir, ext_len))
+    return {
+        "swapped": swapped,
+        "width_m": width_m,
+        "turn_style": ts,
+        "turn_direction": td,
+        "corner_placement": cp,
+        "new_verts": [q0, q1, r0, r1],
+        "faces": [(0, 2, 3, 1), (1, 3, 5, 4)],
+        "face_kinds": ["CORNER", "BAR"],
+        "end_edge": (4, 5),
+        "move_verts": {},
+        "bar_axis_long": turn_dir,
+        "corner_axis_long": fwd_u,
+        "requires_inset_cut": False,
+    }
+
+
+def compute_tube_radius(wrap_width_m, segments=12, circumference_repeats=1.0):
+    """
+    Compute the exact polygon-chord radius R so that N flat facets around the cylinder
+    have total polygon perimeter equal to `wrap_width_m * circumference_repeats`.
+    Guarantees 100% exact 1:1 texel density even on low-poly 6-sided / 8-sided pipes.
+    """
+    n = max(6, min(64, int(segments)))
+    w = max(1e-4, float(wrap_width_m))
+    k = max(0.25, float(circumference_repeats))
+    circ = w * k
+    chord = circ / float(n)
+    radius = chord / (2.0 * math.sin(math.pi / float(n)))
+    return radius, chord, circ
+
+
+def compute_strip_to_tube_geometry(
+    origin,
+    axis_len,
+    axis_wrap,
+    axial_positions,
+    wrap_width_m,
+    segments=12,
+    circumference_repeats=1.0,
+    invert_normals=False,
+    cap_ends=False,
+):
+    """
+    Pure-Python geometry solver that rolls a flat strip (single or multi-segment along `axis_len`)
+    into a closed, welded, exact-texel-density cylinder/tube centered on the strip's centerline.
+
+    Returns dict with:
+      - `verts`: list[(x, y, z)] (len(stations) * segments)
+      - `barrel_faces`: list[(v0, v1, v2, v3)] (CCW radially outward unless invert_normals=True)
+      - `cap_faces`: list[tuple[int, ...]] (empty unless cap_ends=True)
+      - `seam_edge_vert_pairs`: list[(v_a, v_b)] along ring index 0
+      - `radius_m`, `chord_width_m`, `circumference_m`, `axial_length_m`, `segments`
+      - `axis_len`, `e1`, `e2` (orthonormal basis where e1 x e2 == +axis_len)
+    """
+    n = max(6, min(64, int(segments)))
+    stations = sorted(float(s) for s in axial_positions)
+    if len(stations) < 2 or (stations[-1] - stations[0]) <= 1e-6:
+        raise ValueError("条带轴向长度过短，无法卷成圆管")
+
+    ox, oy, oz = float(origin[0]), float(origin[1]), float(origin[2])
+    orig = (ox, oy, oz)
+    ax_u = _v_norm(axis_len, "axis_len")
+    wrap_raw = _v_norm(axis_wrap, "axis_wrap")
+    e1_raw = _v_sub(wrap_raw, _v_scale(ax_u, _v_dot(wrap_raw, ax_u)))
+    e1 = _v_norm(e1_raw, "axis_wrap")
+    e2 = _v_norm(_v_cross(ax_u, e1), "e2")
+
+    radius, chord, circ = compute_tube_radius(wrap_width_m, segments=n, circumference_repeats=circumference_repeats)
+
+    verts = []
+    for s in stations:
+        center = _v_add(orig, _v_scale(ax_u, s))
+        for i in range(n):
+            theta = (2.0 * math.pi * i) / float(n)
+            offset = _v_add(_v_scale(e1, radius * math.cos(theta)), _v_scale(e2, radius * math.sin(theta)))
+            verts.append(_v_add(center, offset))
+
+    barrel_faces = []
+    seam_edge_vert_pairs = []
+    m = len(stations)
+    for k in range(m - 1):
+        base0 = k * n
+        base1 = (k + 1) * n
+        seam_edge_vert_pairs.append((base0, base1))
+        for i in range(n):
+            j = (i + 1) % n
+            v00 = base0 + i
+            v01 = base0 + j
+            v10 = base1 + i
+            v11 = base1 + j
+            if invert_normals:
+                barrel_faces.append((v00, v10, v11, v01))
+            else:
+                barrel_faces.append((v00, v01, v11, v10))
+
+    cap_faces = []
+    if cap_ends:
+        start_ring = list(range(n - 1, -1, -1))
+        end_ring = list(range((m - 1) * n, m * n))
+        if invert_normals:
+            start_ring = list(reversed(start_ring))
+            end_ring = list(reversed(end_ring))
+        cap_faces.append(tuple(start_ring))
+        cap_faces.append(tuple(end_ring))
+
+    return {
+        "verts": verts,
+        "barrel_faces": barrel_faces,
+        "cap_faces": cap_faces,
+        "seam_edge_vert_pairs": seam_edge_vert_pairs,
+        "radius_m": radius,
+        "chord_width_m": chord,
+        "circumference_m": circ,
+        "axial_length_m": stations[-1] - stations[0],
+        "segments": n,
+        "stations": m,
+        "axis_len": ax_u,
+        "e1": e1,
+        "e2": e2,
+    }
+
+
+def classify_boundary_loops_2d(loops_2d):
+    """
+    Classify planar boundary vertex loops of a single connected face island into
+    'OUTER' (the largest enclosed area loop) and 'INNER' (interior hole loops).
+
+    Each item in `loops_2d` is a list of `(x, y)` tuples in loop traversal order.
+    Returns list of dicts `{"role": "OUTER" | "INNER", "area": float, "signed_area": float}`
+    aligned 1:1 with `loops_2d`.
+    """
+    if not loops_2d:
+        return []
+    stats = []
+    for pts in loops_2d:
+        n = len(pts)
+        signed = 0.0
+        if n >= 3:
+            for i in range(n):
+                x0, y0 = float(pts[i][0]), float(pts[i][1])
+                x1, y1 = float(pts[(i + 1) % n][0]), float(pts[(i + 1) % n][1])
+                signed += x0 * y1 - x1 * y0
+            signed *= 0.5
+        stats.append({"role": "INNER", "area": abs(signed), "signed_area": signed})
+    outer_idx = max(range(len(stats)), key=lambda idx: stats[idx]["area"])
+    stats[outer_idx]["role"] = "OUTER"
+    return stats
+

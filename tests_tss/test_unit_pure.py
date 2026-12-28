@@ -578,6 +578,93 @@ class TestGapSolverAndPeriodMath(unittest.TestCase):
         self.assertEqual(r_miter["face_surfaces"].count("FRONT_BACK"), 14)
         self.assertEqual(r_miter["face_surfaces"].count("END_CAP"), 6)  # 3 mullion boxes * 2 end caps each
 
+    def test_v070_strip_turn_tube_and_boundary_loop_math(self):
+        # 1) Strip turn: SQUARE_CORNER (EXTEND & INSET), MITER_45 (EXTEND & INSET), FOLD_OUT
+        p0, p1 = (2.0, 0.0, 0.0), (2.0, 0.0, 0.25)
+        fwd, normal = (1.0, 0.0, 0.0), (0.0, -1.0, 0.0)
+        for td in ("RIGHT", "LEFT"):
+            sq = modeling_math_mod.compute_strip_turn_geometry(
+                p0, p1, fwd, normal, length_m=1.5, turn_direction=td, turn_style="SQUARE_CORNER", corner_placement="EXTEND"
+            )
+            self.assertFalse(sq["swapped"])
+            self.assertAlmostEqual(sq["width_m"], 0.25, places=6)
+            self.assertEqual(sq["face_kinds"], ["CORNER", "BAR"])
+            verts = [p0, p1] + sq["new_verts"]
+            for f_ids in sq["faces"]:
+                a, b, c, _d = [verts[i] for i in f_ids]
+                ab = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+                ac = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
+                nx = ab[1] * ac[2] - ab[2] * ac[1]
+                ny = ab[2] * ac[0] - ab[0] * ac[2]
+                nz = ab[0] * ac[1] - ab[1] * ac[0]
+                self.assertGreater(nx * normal[0] + ny * normal[1] + nz * normal[2], 1e-4, (td, f_ids))
+
+            # Reversed input endpoint order must produce identical swapped canonical geometry
+            sq_rev = modeling_math_mod.compute_strip_turn_geometry(
+                p1, p0, fwd, normal, length_m=1.5, turn_direction=td, turn_style="SQUARE_CORNER", corner_placement="EXTEND"
+            )
+            self.assertTrue(sq_rev["swapped"])
+            self.assertEqual(len(sq_rev["faces"]), 2)
+
+            sq_in = modeling_math_mod.compute_strip_turn_geometry(
+                p0, p1, fwd, normal, length_m=1.5, turn_direction=td, turn_style="SQUARE_CORNER", corner_placement="INSET"
+            )
+            self.assertTrue(sq_in["requires_inset_cut"])
+            self.assertEqual(sq_in["face_kinds"], ["BAR"])
+
+            mt = modeling_math_mod.compute_strip_turn_geometry(
+                p0, p1, fwd, normal, length_m=1.5, turn_direction=td, turn_style="MITER_45", corner_placement="EXTEND"
+            )
+            self.assertEqual(len(mt["move_verts"]), 1)
+            self.assertEqual(mt["face_kinds"], ["BAR"])
+
+            fl = modeling_math_mod.compute_strip_turn_geometry(
+                p0, p1, fwd, normal, length_m=1.0, turn_direction=td, turn_style="FOLD_OUT", fold_angle_deg=90.0
+            )
+            self.assertEqual(len(fl["faces"]), 1)
+            self.assertAlmostEqual(abs(fl["bar_axis_long"][1]), 1.0, places=5)
+
+        # 2) Exact polygon-chord tube wrap across low-poly & smooth segment counts
+        for segs in (6, 8, 12, 24, 32):
+            for rep in (1.0, 2.0):
+                tube = modeling_math_mod.compute_strip_to_tube_geometry(
+                    origin=(0.0, 0.0, 0.0),
+                    axis_len=(1.0, 0.0, 0.0),
+                    axis_wrap=(0.0, 0.0, 1.0),
+                    axial_positions=(-1.0, 1.0),
+                    wrap_width_m=0.25,
+                    segments=segs,
+                    circumference_repeats=rep,
+                    invert_normals=False,
+                    cap_ends=True,
+                )
+                self.assertEqual(len(tube["barrel_faces"]), segs)
+                self.assertEqual(len(tube["cap_faces"]), 2)
+                self.assertEqual(len(tube["seam_edge_vert_pairs"]), 1)
+                # Sum of all N actual 3D facet chord widths must equal exact wrap_width_m * rep
+                total_circ = 0.0
+                for f_ids in tube["barrel_faces"]:
+                    va, vb, vc, vd = [tube["verts"][i] for i in f_ids]
+                    chord = math.dist(va, vb)
+                    total_circ += chord
+                    self.assertAlmostEqual(chord, 0.25 * rep / segs, places=7)
+                    # Outward radial normal check (dot with radial midpoint > 0)
+                    mid = (0.25 * (va[0] + vb[0] + vc[0] + vd[0]), 0.25 * (va[1] + vb[1] + vc[1] + vd[1]), 0.25 * (va[2] + vb[2] + vc[2] + vd[2]))
+                    e1 = (vb[0] - va[0], vb[1] - va[1], vb[2] - va[2])
+                    e2 = (vd[0] - va[0], vd[1] - va[1], vd[2] - va[2])
+                    n = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0])
+                    self.assertGreater(n[1] * mid[1] + n[2] * mid[2], 0.0)
+                self.assertAlmostEqual(total_circ, 0.25 * rep, places=7)
+
+        # 3) 2D boundary loop outer vs inner hole classification
+        outer_sq = [(0, 0), (2, 0), (2, 2), (0, 2)]
+        inner_h1 = [(0.25, 0.25), (0.75, 0.25), (0.75, 1.75), (0.25, 1.75)]
+        inner_h2 = [(1.25, 0.25), (1.75, 0.25), (1.75, 1.75), (1.25, 1.75)]
+        res_cls = modeling_math_mod.classify_boundary_loops_2d([inner_h1, outer_sq, inner_h2])
+        self.assertEqual([r["role"] for r in res_cls], ["INNER", "OUTER", "INNER"])
+        self.assertAlmostEqual(res_cls[1]["area"], 4.0, places=6)
+        self.assertEqual(modeling_math_mod.classify_boundary_loops_2d([outer_sq])[0]["role"], "OUTER")
+
     def test_calibration_paint_region_clamped(self):
         try:
             import numpy as np

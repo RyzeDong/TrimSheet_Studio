@@ -11,8 +11,6 @@ import bpy
 
 from ..core.layout_service import get_layout, list_trim_sheet_images
 from ..core.placement import pending
-from ..core.trim_modeling_math import resolve_region_strip_width
-from ..schema.layout_schema import get_region_by_id, compute_effective_pixel_size
 from ..utils.uv_compat import get_scene_conflicts
 from ..viewport.batch_cache import get_cached_health_report
 from ..viewport.overlay_picker_3d import mark_dock_panel_visible, get_dock_map_rects
@@ -180,9 +178,9 @@ class TSS_PT_main_3d(bpy.types.Panel):
 
 
 class TSS_PT_modeling_3d(bpy.types.Panel):
-    """Independent default-closed Quick Modeling sub-panel strictly below the docked Trim Map."""
+    """Ultra-clean 4-button Quick Modeling sub-panel strictly below the docked Trim Map."""
 
-    bl_label = "快速建模 · 门窗框 / 倒角 / 旋转"
+    bl_label = "快速建模"
     bl_idname = "TSS_PT_modeling_3d"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -190,128 +188,18 @@ class TSS_PT_modeling_3d(bpy.types.Panel):
     bl_order = 1
     bl_options = {"DEFAULT_CLOSED"}
 
-    def draw(self, context):
+    def draw(self, _context):
         ui = self.layout
-        scene = context.scene
-        props = scene.tss_settings
+        col = ui.column(align=True)
+        row1 = col.row(align=True)
+        row1.scale_y = 1.25
+        row1.operator("tss.strip_turn", text="条带转折", icon="CURVE_PATH")
+        row1.operator("tss.strip_to_tube", text="卷成圆管", icon="MESH_CYLINDER")
 
-        try:
-            layout_data = get_layout(scene=scene)
-        except ValueError as exc:
-            row_err = ui.row()
-            row_err.alert = True
-            row_err.label(text=str(exc), icon="ERROR")
-            return
-
-        active_rid = int(props.active_region_id)
-        active_reg = get_region_by_id(layout_data, active_rid)
-        if active_reg is None and layout_data.get("regions"):
-            active_reg = layout_data["regions"][0]
-            active_rid = int(active_reg["id"])
-
-        # Live active region metric & effective pixel dimensions (never fooled by 2K vs 4K preset names)
-        if active_reg is not None:
-            pw, ph = active_reg.get("physical_size_m", [0.0, 0.0])
-            raw_w, raw_h, eff_w, eff_h = compute_effective_pixel_size(active_reg, layout_data["resolution"])
-            strip_w = resolve_region_strip_width(active_reg, fallback=props.frame_bar_width)
-            box_info = ui.box()
-            col_i = box_info.column(align=True)
-            col_i.scale_y = 0.85
-            col_i.label(text=f"主带 #{active_rid}：{pw:g}×{ph:g}m（带宽 {strip_w*100:g}cm）", icon="GRID")
-            col_i.label(text=f"像素 {raw_w:g}×{raw_h:g} | 有效可采样 {eff_w:g}×{eff_h:g} px")
-
-        # 1) Door / Window Frame Generator
-        box_f = ui.box()
-        col_f = box_f.column(align=True)
-        row_ft = col_f.row(align=True)
-        row_ft.prop(props, "frame_type", text="")
-        row_ft.prop(props, "frame_corner_style", text="")
-
-        row_dim = col_f.row(align=True)
-        row_dim.prop(props, "frame_width", text="宽")
-        row_dim.prop(props, "frame_height", text="高")
-        row_dim.prop(props, "frame_depth", text="厚")
-
-        row_bw = col_f.row(align=True)
-        row_bw.prop(props, "frame_snap_bar_width", text="带宽吸附区块")
-        sub_bw = row_bw.row(align=True)
-        sub_bw.enabled = not props.frame_snap_bar_width
-        sub_bw.prop(props, "frame_bar_width", text="框宽")
-
-        row_mul = col_f.row(align=True)
-        row_mul.prop(props, "frame_mullion_v", text="竖梃")
-        row_mul.prop(props, "frame_mullion_h", text="横梃")
-        row_mul.prop(props, "frame_pivot", text="")
-
-        row_side = col_f.row(align=True)
-        row_side.prop(props, "frame_side_region_enum", text="侧面带")
-        raw_side = getattr(props, "frame_side_region_enum", "0")
-        side_rid = int(raw_side) if str(raw_side).isdigit() else 0
-
-        # Helpful non-intrusive depth mismatch hint when depth differs from chosen side strip width
-        side_reg = get_region_by_id(layout_data, side_rid) if side_rid > 0 else active_reg
-        if side_reg is not None:
-            side_strip_w = resolve_region_strip_width(side_reg, fallback=props.frame_depth)
-            if side_strip_w > 1e-4 and abs(float(props.frame_depth) - side_strip_w) / side_strip_w > 0.15:
-                hint = col_f.row()
-                hint.scale_y = 0.82
-                hint.label(
-                    text=f"厚 {props.frame_depth*100:g}cm ≠ 侧带 {side_strip_w*100:g}cm，可选窄带",
-                    icon="INFO",
-                )
-
-        side_txt = f" + 侧 #{side_rid}" if (side_rid > 0 and side_rid != active_rid) else ""
-        op_frame = col_f.operator(
-            "tss.create_trim_frame",
-            text=f"生成{'窗框' if props.frame_type == 'WINDOW_4' else '门框'}（主 #{active_rid}{side_txt}）",
-            icon="MOD_BUILD",
-        )
-        op_frame.frame_type = props.frame_type
-        op_frame.corner_style = props.frame_corner_style
-        op_frame.width_m = props.frame_width
-        op_frame.height_m = props.frame_height
-        op_frame.depth_m = props.frame_depth
-        op_frame.snap_bar_width = props.frame_snap_bar_width
-        op_frame.bar_width_m = props.frame_bar_width
-        op_frame.mullion_v = props.frame_mullion_v
-        op_frame.mullion_h = props.frame_mullion_h
-        op_frame.pivot = props.frame_pivot
-        op_frame.region_id = active_rid
-        op_frame.side_region_id = side_rid
-
-        # 2) Trim Bevel (Edit Mode selected edges, metric world space)
-        box_b = ui.box()
-        col_b = box_b.column(align=True)
-        row_bopt = col_b.row(align=True)
-        row_bopt.prop(props, "bevel_snap_width", text="吸带宽")
-        sub_b = row_bopt.row(align=True)
-        sub_b.enabled = not props.bevel_snap_width
-        sub_b.prop(props, "bevel_width_m", text="宽")
-        row_bopt.prop(props, "bevel_segments", text="段")
-        op_bev = col_b.operator(
-            "tss.trim_bevel",
-            text=f"Trim 倒角（新面赋分区 #{active_rid}）",
-            icon="MOD_BEVEL",
-        )
-        op_bev.snap_to_region_width = props.bevel_snap_width
-        op_bev.width_m = props.bevel_width_m
-        op_bev.segments = props.bevel_segments
-        op_bev.region_id = active_rid
-
-        # 3) Pivot-Safe Snap Rotate & Positive-Scale Mirror
-        box_t = ui.box()
-        col_t = box_t.column(align=True)
-        row_rot = col_t.row(align=True)
-        row_rot.prop(props, "rotate_axis", text="")
-        for ang, lbl in ((-90.0, "-90°"), (90.0, "+90°"), (-45.0, "-45°"), (45.0, "+45°")):
-            op_r = row_rot.operator("tss.snap_rotate", text=lbl)
-            op_r.axis = props.rotate_axis
-            op_r.angle_deg = ang
-
-        row_mir = col_t.row(align=True)
-        for ax, lbl in (("X", "镜像 X"), ("Y", "镜像 Y"), ("Z", "镜像 Z")):
-            op_m = row_mir.operator("tss.mirror_trim", text=lbl, icon="MOD_MIRROR")
-            op_m.axis = ax
+        row2 = col.row(align=True)
+        row2.scale_y = 1.25
+        row2.operator("tss.trim_solidify", text="增加厚度", icon="MOD_SOLIDIFY")
+        row2.operator("tss.trim_bevel", text="Trim 倒角", icon="MOD_BEVEL")
 
 
 CLASSES = (
