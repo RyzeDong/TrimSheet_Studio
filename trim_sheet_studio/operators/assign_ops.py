@@ -4,6 +4,7 @@
 import bpy
 from bpy.props import BoolProperty, IntProperty
 
+from . import evaluated_active_object
 from ..core.layout_service import get_layout, build_sheet_layout_map, get_image_sheet_id
 from ..core.region_assign import (
     assign_region_to_faces,
@@ -36,7 +37,7 @@ class TSS_OT_assign_region(bpy.types.Operator):
         return f"将选中的面归入分区 #{properties.region_id}，并自动贴上材质与 UV"
 
     def execute(self, context):
-        obj = context.active_object
+        obj = evaluated_active_object(context)
         if obj is None or obj.type != "MESH":
             self.report({"WARNING"}, "请先选中一个网格模型")
             return {"CANCELLED"}
@@ -90,7 +91,7 @@ class TSS_OT_clear_region_tag(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        obj = context.active_object
+        obj = evaluated_active_object(context)
         if obj is None or obj.type != "MESH":
             self.report({"WARNING"}, "请先选中一个网格模型")
             return {"CANCELLED"}
@@ -129,7 +130,7 @@ class TSS_OT_select_by_region(bpy.types.Operator):
     region_id: IntProperty(name="分区 ID", default=1)
 
     def execute(self, context):
-        obj = context.active_object
+        obj = evaluated_active_object(context)
         props = context.scene.tss_settings
         sid = get_image_sheet_id(props.active_image, persist=False) if props.active_image else 0
         res = select_faces_by_region(obj, self.region_id, sheet_id=sid)
@@ -164,7 +165,7 @@ class TSS_OT_transform_orient(bpy.types.Operator):
         return "调整选中面的贴图方向"
 
     def execute(self, context):
-        obj = context.active_object
+        obj = evaluated_active_object(context)
         if obj is None or obj.type != "MESH":
             self.report({"WARNING"}, "请先选中一个网格模型")
             return {"CANCELLED"}

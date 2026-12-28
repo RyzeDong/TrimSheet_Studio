@@ -232,6 +232,7 @@ class TSS_OT_assembly(bpy.types.Operator):
     reverse: BoolProperty(name="反向铺设", default=False)
 
     def execute(self, context):
+        context.view_layer.update()  # Refresh every assembly member after undo/redo.
         try:
             if self.action in {"LOCK", "UNLOCK", "RATIO"}:
                 apply_edge_lock_or_ratio(context.active_object, self.action)

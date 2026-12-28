@@ -112,6 +112,7 @@ def _sync_or_fallback_uv(
     strip_scale_mode="KEEP_ASPECT",
     keep_uv_in_01=True,
     dissolve=True,
+    allow_cuts=True,
     sheet_layouts=None,
 ):
     """
@@ -192,6 +193,7 @@ def _sync_or_fallback_uv(
             keep_uv_in_01=keep_uv_in_01,
             sheet_layouts=sheets,
             dissolve=dissolve,
+            allow_cuts=allow_cuts,
             resize_mode="NONE",
         )
         mapped += int(rep.get("mapped_faces", 0))
@@ -450,6 +452,51 @@ def create_trim_frame_object(
     }
 
 
+def _planned_material_slot(obj, image, uv_name, enabled):
+    """Reserve the index for staged faces without creating an ID on cancel."""
+    if not enabled or image is None:
+        return None
+    if obj.data.materials:
+        existing = ensure_trim_material_for_image(image, uv_name=uv_name, create=False)
+        if existing is not None:
+            return material_slot(obj, existing)[0]
+    return len(obj.data.materials)
+
+
+def _commit_modeling(obj, bm, image, uv_name, slot):
+    """Resolve the actual material only after geometry and UV validation."""
+    if slot is None:
+        commit_group([(obj, bm, ())])
+        return ""
+    mat = ensure_trim_material_for_image(image, uv_name=uv_name)
+    index, materials = material_slot(obj, mat)
+    if index != slot:
+        raise ValueError("建模期间材质槽发生变化，已取消本次操作")
+    commit_group([(obj, bm, materials)])
+    return mat.name
+
+
+def select_modeling_result(bm, mode, elements):
+    """Replace the selection, including Blender's active element and history."""
+    bm.select_history.clear()
+    bm.faces.active = None
+    for domain in (bm.faces, bm.edges, bm.verts):
+        for elem in domain:
+            if elem.select:
+                elem.select_set(False)
+    bm.select_mode = {mode}
+    active = None
+    for elem in elements:
+        if elem.is_valid and not elem.hide:
+            elem.select_set(True)
+            active = elem
+    bm.select_flush_mode()
+    if active is not None:
+        bm.select_history.add(active)
+        if mode == "FACE":
+            bm.faces.active = active
+
+
 def bevel_trim_edges(
     obj,
     layout,
@@ -499,14 +546,7 @@ def bevel_trim_edges(
         return {"ok": False, "error": "物体世界变换矩阵奇异（存在零缩放），无法计算真实世界倒角宽度"}
     mw_inv = mw.inverted()
 
-    mat_idx = None
-    mats_to_append = ()
-    mat_name = ""
-    if auto_assign_material and img is not None:
-        mat = ensure_trim_material_for_image(img, uv_name=uv_layer_name)
-        if mat is not None:
-            mat_idx, mats_to_append = material_slot(obj, mat)
-            mat_name = mat.name
+    mat_idx = _planned_material_slot(obj, img, uv_layer_name, auto_assign_material)
 
     try:
         with draft(obj) as bm:
@@ -568,13 +608,6 @@ def bevel_trim_edges(
                 v.co = mw_inv @ v.co
             bm.normal_update()
 
-            for v in bm.verts:
-                v.select = False
-            for e in bm.edges:
-                e.select = False
-            for f in bm.faces:
-                f.select = False
-
             for nf in new_faces:
                 nf[sheet_layer] = sid
                 nf[region_layer] = rid
@@ -590,8 +623,6 @@ def bevel_trim_edges(
                 nf[zone_layer] = next_zone
                 if mat_idx is not None:
                     nf.material_index = mat_idx
-                nf.select = True
-            bm.select_flush_mode()
 
             new_face_set = set(new_faces)
             touched_rebuilt = {
@@ -602,48 +633,32 @@ def bevel_trim_edges(
                 if adj.is_valid and adj not in new_face_set and int(adj[region_layer]) > 0
             }
 
-            new_quads = [f for f in new_faces if len(f.verts) == 4]
-            new_non_quads = [f for f in new_faces if len(f.verts) != 4]
-            adj_quads = [f for f in touched_rebuilt if f.is_valid and len(f.verts) == 4]
-            adj_non_quads = [f for f in touched_rebuilt if f.is_valid and len(f.verts) != 4]
-
-            mapped = _sync_or_fallback_uv(
-                obj,
-                bm,
-                layers,
-                layout,
-                new_quads,
-                new_non_quads,
-                uv_layer_name=uv_layer_name,
-                remainder_mode=remainder_mode,
-                repeat_mode=repeat_mode,
-                anchor_mode=anchor_mode,
-                strip_scale_mode=strip_scale_mode,
-                keep_uv_in_01=keep_uv_in_01,
-                dissolve=False,
-            )
-            if adj_quads or adj_non_quads:
-                mapped += _sync_or_fallback_uv(
-                    obj,
-                    bm,
-                    layers,
-                    layout,
-                    adj_quads,
-                    adj_non_quads,
-                    uv_layer_name=uv_layer_name,
-                    remainder_mode="STRICT_CROP",
-                    repeat_mode=repeat_mode,
-                    anchor_mode=anchor_mode,
-                    strip_scale_mode=strip_scale_mode,
-                    keep_uv_in_01=keep_uv_in_01,
-                    dissolve=False,
-                )
-            commit_group([(obj, bm, mats_to_append)])
+            # Never propagate bevel cuts through adjacent panels. Refresh the
+            # neighboring UVs with their original crop policy, without slicing.
+            mapped = 0
+            for faces, crop in ((new_faces, remainder_mode), (touched_rebuilt, "STRICT_CROP")):
+                if faces:
+                    mapped += _sync_or_fallback_uv(
+                        obj, bm, layers, layout,
+                        [f for f in faces if len(f.verts) == 4],
+                        [f for f in faces if len(f.verts) != 4],
+                        uv_layer_name=uv_layer_name,
+                        remainder_mode=crop,
+                        repeat_mode=repeat_mode,
+                        anchor_mode=anchor_mode,
+                        strip_scale_mode=strip_scale_mode,
+                        keep_uv_in_01=keep_uv_in_01,
+                        dissolve=False,
+                        allow_cuts=False,
+                    )
+            select_modeling_result(bm, "FACE", new_faces)
+            quad_count = sum(len(f.verts) == 4 for f in new_faces)
+            mat_name = _commit_modeling(obj, bm, img, uv_layer_name, mat_idx)
             return {
                 "ok": True,
                 "bevel_faces": len(new_faces),
-                "quad_faces": len(new_quads),
-                "cap_faces": len(new_non_quads),
+                "quad_faces": quad_count,
+                "cap_faces": len(new_faces) - quad_count,
                 "mapped_faces": mapped,
                 "width_m": eff_width_m,
                 "actual_width_range_m": [round(actual_min_w, 6), round(actual_max_w, 6)],
@@ -1114,7 +1129,7 @@ def turn_trim_strip(
     if obj.mode != "EDIT":
         return {"ok": False, "error": "请在编辑模式下选中条带末端的一条端边后再执行转折"}
 
-    mw, mw_inv, mat_err = check_non_singular_metric_matrix(obj, "条带转折")
+    mw, mw_inv, mat_err = check_non_singular_metric_matrix(obj, "快速转折")
     if mat_err:
         return {"ok": False, "error": mat_err}
 
@@ -1122,12 +1137,7 @@ def turn_trim_strip(
     fallback_img, fallback_sid, fallback_reg = (
         _resolve_sheet_and_region(layout, region_id, image=image) if layout else (image, 0, None)
     )
-    fallback_mat_idx = None
-    mats_to_append = ()
-    if auto_assign_material and fallback_img is not None:
-        mat = ensure_trim_material_for_image(fallback_img, uv_name=uv_layer_name)
-        if mat is not None:
-            fallback_mat_idx, mats_to_append = material_slot(obj, mat)
+    fallback_mat_idx = _planned_material_slot(obj, fallback_img, uv_layer_name, auto_assign_material)
 
     try:
         with draft(obj) as bm:
@@ -1249,20 +1259,12 @@ def turn_trim_strip(
 
             verify_post_build_integrity(bm, prev_triple, sync_targets, layers, layout, uv_layer_name=uv_layer_name)
 
-            # Select ONLY the new far end edge so artist can immediately chain the next turn
-            for v in bm.verts:
-                v.select = False
-            for e in bm.edges:
-                e.select = False
-            for f in bm.faces:
-                f.select = False
-            far_edge = bm.edges.get((end_v0, end_v1)) if (end_v0.is_valid and end_v1.is_valid) else None
-            if far_edge is not None:
-                bm.select_mode = {"EDGE"}
-                far_edge.select = True
-                bm.select_flush_mode()
+            far_edge = bm.edges.get((end_v0, end_v1)) if end_v0.is_valid and end_v1.is_valid else None
+            if far_edge is None or not far_edge.is_boundary:
+                return {"ok": False, "error": "无法保留转折末端边，已取消本次操作"}
+            select_modeling_result(bm, "EDGE", [far_edge])
 
-            commit_group([(obj, bm, mats_to_append if used_fallback_mat else ())])
+            _commit_modeling(obj, bm, fallback_img, uv_layer_name, fallback_mat_idx if used_fallback_mat else None)
             return {
                 "ok": True,
                 "created_faces": len(created_faces),
@@ -1452,12 +1454,7 @@ def wrap_strip_to_tube(
     fallback_img, fallback_sid, fallback_reg = (
         _resolve_sheet_and_region(layout, region_id, image=image) if layout else (image, 0, None)
     )
-    fallback_mat_idx = None
-    mats_to_append = ()
-    if auto_assign_material and fallback_img is not None:
-        mat = ensure_trim_material_for_image(fallback_img, uv_name=uv_layer_name)
-        if mat is not None:
-            fallback_mat_idx, mats_to_append = material_slot(obj, mat)
+    fallback_mat_idx = _planned_material_slot(obj, fallback_img, uv_layer_name, auto_assign_material)
 
     try:
         with draft(obj) as bm:
@@ -1486,6 +1483,7 @@ def wrap_strip_to_tube(
                 validated.append((island, info))
 
             next_zone = max((int(f[layers[ATTR_FACE_ZONE]]) for f in bm.faces), default=0) + 1
+            first_tube_zone = next_zone
             all_barrel = []
             all_caps = []
             recipes = []
@@ -1547,19 +1545,12 @@ def wrap_strip_to_tube(
             )
 
             if is_edit:
-                for v in bm.verts:
-                    v.select = False
-                for e in bm.edges:
-                    e.select = False
-                for f in bm.faces:
-                    f.select = False
-                bm.select_mode = {"FACE"}
-                for f in all_barrel + all_caps:
-                    if f.is_valid:
-                        f.select = True
-                bm.select_flush_mode()
+                # Axial UV cuts may have replaced the original barrel faces.
+                zone = layers[ATTR_FACE_ZONE]
+                result_faces = (f for f in bm.faces if first_tube_zone <= f[zone] < next_zone)
+                select_modeling_result(bm, "FACE", result_faces)
 
-            commit_group([(obj, bm, mats_to_append if used_fallback_mat else ())])
+            _commit_modeling(obj, bm, fallback_img, uv_layer_name, fallback_mat_idx if used_fallback_mat else None)
             first_r = recipes[0]
             return {
                 "ok": True,
@@ -1919,13 +1910,7 @@ def solidify_trim_faces(
         if side_reg is None:
             return {"ok": False, "error": f"找不到指定的侧面区块 #{req_side_rid}"}
 
-    mats_to_append_list = []
-    fallback_mat_idx = None
-    if auto_assign_material and fallback_img is not None:
-        mat = ensure_trim_material_for_image(fallback_img, uv_name=uv_layer_name)
-        if mat is not None:
-            fallback_mat_idx, extra_m = material_slot(obj, mat)
-            mats_to_append_list.extend(extra_m)
+    fallback_mat_idx = _planned_material_slot(obj, fallback_img, uv_layer_name, auto_assign_material)
 
     try:
         with draft(obj) as bm:
@@ -2054,26 +2039,17 @@ def solidify_trim_faces(
                     strip_scale_mode=strip_scale_mode,
                     keep_uv_in_01=keep_uv_in_01,
                     dissolve=False,
+                    allow_cuts=False,
                     sheet_layouts=sheets,
                 )
 
             verify_post_build_integrity(bm, prev_triple, sync_targets, layers, layout, uv_layer_name=uv_layer_name)
 
             if is_edit:
-                if detached_copy:
-                    for v in bm.verts:
-                        v.select = False
-                    for e in bm.edges:
-                        e.select = False
-                    for f in bm.faces:
-                        f.select = False
-                bm.select_mode = {"FACE"}
-                for f in (target_faces if detached_copy else []) + new_rim_faces + new_back_faces:
-                    if f.is_valid:
-                        f.select = True
-                bm.select_flush_mode()
+                fronts = [f for island, _loops in open_islands for f in island]
+                select_modeling_result(bm, "FACE", fronts + new_rim_faces + new_back_faces)
 
-            commit_group([(obj, bm, tuple(mats_to_append_list) if used_fallback_mat else ())])
+            _commit_modeling(obj, bm, fallback_img, uv_layer_name, fallback_mat_idx if used_fallback_mat else None)
             return {
                 "ok": True,
                 "rim_faces": len(new_rim_faces),

@@ -65,10 +65,10 @@ def _find_base_color_tex(nt):
     return find_node_by_type(nt.nodes, "TEX_IMAGE")
 
 
-def ensure_trim_material_for_image(img, uv_name=""):
+def ensure_trim_material_for_image(img, uv_name="", *, create=True):
     """
     Find an existing writable material using `img` (or create `MAT_<img.name>` with Principled BSDF -> Base Color).
-    Returns bpy.types.Material or None if `img` is None.
+    With create=False only look up the material, without changing the active node.
     """
     if img is None:
         return None
@@ -89,7 +89,8 @@ def ensure_trim_material_for_image(img, uv_name=""):
     if existing is not None and not existing.library and existing.node_tree:
         tex = _find_base_color_tex(existing.node_tree)
         if matches(tex):
-            existing.node_tree.nodes.active = tex
+            if create:
+                existing.node_tree.nodes.active = tex
             return existing
 
     # 2. Reuse any existing writable material whose Base Color TEX_IMAGE points to `img`
@@ -98,8 +99,12 @@ def ensure_trim_material_for_image(img, uv_name=""):
             continue
         tex = _find_base_color_tex(mat.node_tree)
         if matches(tex):
-            mat.node_tree.nodes.active = tex
+            if create:
+                mat.node_tree.nodes.active = tex
             return mat
+
+    if not create:
+        return None
 
     # 3. Create clean Principled BSDF material linked to `img`
     mat = bpy.data.materials.new(name=preferred_name)

@@ -42,6 +42,7 @@ from .period_math import (
     panel_axis_specs,
     resolve_grid_axis_target,
     resolve_miter_cut_positions,
+    uncut_phase,
 )
 from .ring_topology import (
     trace_quad_ring,
@@ -1564,6 +1565,7 @@ def stage_sync(
     prefer_bindings=False,
     resize_mode="NONE",
     strict_resize=False,
+    allow_cuts=True,
 ):
     eff_resize_mode = normalize_resize_mode(resize_mode)
     layers = ensure_bmesh_layers(bm)
@@ -1679,23 +1681,24 @@ def stage_sync(
         cross_len_override=cross_len_override,
     )
     miter_tri_frames = {}
-    visited_axes = set()
-    slice_seeds = set(scope)
-    for target_dim in (0, 1):
-        bm.faces.index_update()
-        _slice_axis(
-            bm,
-            cells,
-            slice_seeds,
-            target_dim,
-            layers,
-            mw,
-            tile_for,
-            report,
-            wrap_map=wrap_map,
-            miter_tri_frames=miter_tri_frames,
-            visited_axes=visited_axes,
-        )
+    if allow_cuts:
+        visited_axes = set()
+        slice_seeds = set(scope)
+        for target_dim in (0, 1):
+            bm.faces.index_update()
+            _slice_axis(
+                bm,
+                cells,
+                slice_seeds,
+                target_dim,
+                layers,
+                mw,
+                tile_for,
+                report,
+                wrap_map=wrap_map,
+                miter_tri_frames=miter_tri_frames,
+                visited_axes=visited_axes,
+            )
     check_quads(bm, previous, allowed_miter_tris=set(miter_tri_frames.keys()))
 
     edges = set()
@@ -1705,7 +1708,8 @@ def stage_sync(
         edges.update(e for e in f.edges if e[autocut_layer])
         if reg is None:
             continue
-        u, v = [phase(s, 0.0, 1.0) for s in spans]
+        # A single quad cannot represent a discontinuous atlas wrap.
+        u, v = [phase(s, 0.0, 1.0) if allow_cuts else uncut_phase(s) for s in spans]
         if prefer_bindings and f[uv_key_layer]:
             target = bound_uv(f, layers, channels, None)
         else:

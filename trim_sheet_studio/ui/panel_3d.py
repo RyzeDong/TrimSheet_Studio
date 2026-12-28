@@ -193,7 +193,7 @@ class TSS_PT_modeling_3d(bpy.types.Panel):
         col = ui.column(align=True)
         row1 = col.row(align=True)
         row1.scale_y = 1.25
-        row1.operator("tss.strip_turn", text="条带转折", icon="CURVE_PATH")
+        row1.operator("tss.strip_turn", text="快速转折", icon="CURVE_PATH")
         row1.operator("tss.strip_to_tube", text="卷成圆管", icon="MESH_CYLINDER")
 
         row2 = col.row(align=True)

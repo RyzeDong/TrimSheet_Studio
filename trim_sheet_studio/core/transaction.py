@@ -6,6 +6,8 @@ import bpy
 import bmesh
 from mathutils import Matrix
 
+from .edit_mesh import remove_staged_layers, write_edit_mesh
+
 LINK_KEY = "tss_assembly_links"
 MEMBER_ID_KEY = "tss_member_id"
 
@@ -107,26 +109,7 @@ def _write(obj, bm):
         bm.to_mesh(mesh)
         mesh.update()
         return
-    # Preserve active / active_render UV layer selections across EditMesh reload.
-    active_uv = mesh.uv_layers.active.name if mesh.uv_layers.active else None
-    render_uv = next((uv.name for uv in mesh.uv_layers if uv.active_render), None)
-    # Build all custom data first. Do not leave the user's edit mode to update.
-    temp = bpy.data.meshes.new(".tss_stage")
-    try:
-        bm.to_mesh(temp)
-        live = bmesh.from_edit_mesh(mesh)
-        live.clear()
-        live.from_mesh(temp)
-        live.normal_update()
-        bmesh.update_edit_mesh(mesh, loop_triangles=True, destructive=True)
-        if active_uv and active_uv in mesh.uv_layers:
-            mesh.uv_layers.active = mesh.uv_layers[active_uv]
-        if render_uv and render_uv in mesh.uv_layers:
-            mesh.uv_layers[render_uv].active_render = True
-        mesh.update_tag()
-        obj.update_tag(refresh={"DATA"})
-    finally:
-        bpy.data.meshes.remove(temp)
+    write_edit_mesh(mesh, bm)
 
 
 def commit_group(changes):
@@ -147,6 +130,8 @@ def commit_group(changes):
             _write(obj, bm)
     except Exception:
         for obj, backup, count in reversed(backups):
+            if obj.mode == "EDIT":
+                remove_staged_layers(obj.data, backup)
             _write(obj, backup)
             while len(obj.data.materials) > count:
                 obj.data.materials.pop(index=len(obj.data.materials) - 1)

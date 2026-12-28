@@ -5,6 +5,7 @@ import bmesh
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty
 
+from . import evaluated_active_object
 from ..core.layout_service import get_layout
 from ..core.modeling_preflight import (
     count_mesh_instances,
@@ -17,6 +18,7 @@ from ..core.trim_modeling import (
     bevel_trim_edges,
     create_trim_frame_object,
     mirror_trim_object,
+    select_modeling_result,
     snap_rotate_trim_object,
     solidify_trim_faces,
     turn_trim_strip,
@@ -62,6 +64,14 @@ def _on_solidify_side_enum_update(self, _context):
     self.side_region_id = int(self.side_region_enum) if str(self.side_region_enum).isdigit() else 0
 
 
+def _finish_modeling(context, obj):
+    if obj.mode == "EDIT":
+        modes = bmesh.from_edit_mesh(obj.data).select_mode
+        context.tool_settings.mesh_select_mode = tuple(m in modes for m in ("VERT", "EDGE", "FACE"))
+    mark_dirty(immediate=True)
+    tag_redraw_all(context)
+
+
 def _highlight_conflict_edges_in_edit_mode(context, obj, edge_indices):
     """Select ONLY conflicting welded edges in Edit Mode so the artist sees exact blockers without mesh changes."""
     if not edge_indices or obj is None or obj.type != "MESH" or obj.mode != "EDIT":
@@ -71,17 +81,7 @@ def _highlight_conflict_edges_in_edit_mode(context, obj, edge_indices):
         context.tool_settings.mesh_select_mode = (False, True, False)
     bm = bmesh.from_edit_mesh(obj.data)
     bm.edges.index_update()
-    bm.select_mode = {"EDGE"}
-    for f in bm.faces:
-        f.select = False
-    for e in bm.edges:
-        e.select = False
-    for v in bm.verts:
-        v.select = False
-    for e in bm.edges:
-        if e.index in idx_set:
-            e.select_set(True)
-    bm.select_flush_mode()
+    select_modeling_result(bm, "EDGE", (e for e in bm.edges if e.index in idx_set))
     bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
     tag_redraw_all(context)
 
@@ -248,7 +248,7 @@ class TSS_OT_create_trim_frame(bpy.types.Operator):
 class TSS_OT_trim_bevel(bpy.types.Operator):
     bl_idname = "tss.trim_bevel"
     bl_label = "Trim 倒角"
-    bl_description = "在编辑模式下对选中边执行世界空间精确倒角：宽度可自动吸附当前区块带宽，新倒角面自动赋该区块与 UV，不污染原相邻面"
+    bl_description = "在编辑模式下对选中边执行世界空间精确倒角：宽度可自动吸附当前区块带宽，新倒角面匹配 UV，需按周期切线时使用“更新模型与UV”"
     bl_options = {"REGISTER", "UNDO"}
 
     snap_to_region_width: BoolProperty(
@@ -285,7 +285,7 @@ class TSS_OT_trim_bevel(bpy.types.Operator):
         _draw_linked_mesh_notice(col, context, self)
 
     def execute(self, context):
-        obj = context.active_object
+        obj = evaluated_active_object(context)
         props = context.scene.tss_settings
         try:
             layout = get_layout(scene=context.scene)
@@ -318,8 +318,7 @@ class TSS_OT_trim_bevel(bpy.types.Operator):
             self.report({"WARNING"}, res.get("error", "Trim 倒角失败"))
             return {"CANCELLED"}
 
-        mark_dirty(immediate=True)
-        tag_redraw_all(context)
+        _finish_modeling(context, obj)
         inst_txt = _format_instance_suffix(detached, affected)
         if res.get("clamped"):
             lo, hi = res.get("actual_width_range_m", [res["width_m"], res["width_m"]])
@@ -354,7 +353,7 @@ class TSS_OT_snap_rotate(bpy.types.Operator):
         return f"围绕物体原点沿 {properties.axis} 轴旋转 {sign}{properties.angle_deg:g}°（保持原点不漂移、无浮点误差）"
 
     def execute(self, context):
-        obj = context.active_object
+        obj = evaluated_active_object(context)
         props = context.scene.tss_settings
         try:
             layout = get_layout(scene=context.scene)
@@ -402,7 +401,7 @@ class TSS_OT_mirror_trim(bpy.types.Operator):
         return f"围绕物体原点沿 {properties.axis} 轴安全镜像（保持正缩放、自动翻转法线朝外并刷新 Trim UV）"
 
     def execute(self, context):
-        obj = context.active_object
+        obj = evaluated_active_object(context)
         props = context.scene.tss_settings
         try:
             layout = get_layout(scene=context.scene)
@@ -433,7 +432,7 @@ class TSS_OT_mirror_trim(bpy.types.Operator):
 
 class TSS_OT_strip_turn(bpy.types.Operator):
     bl_idname = "tss.strip_turn"
-    bl_label = "条带转折"
+    bl_label = "快速转折"
     bl_description = "编辑模式下选中条带末端一条端边，默认在末端内切等宽拐角并保持外轮廓不变（左下角浮窗可切换外延拐角、45° 斜接、出面折弯及长度方向）"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -499,7 +498,7 @@ class TSS_OT_strip_turn(bpy.types.Operator):
         _draw_linked_mesh_notice(col, context, self)
 
     def execute(self, context):
-        obj = context.active_object
+        obj = evaluated_active_object(context)
         props = context.scene.tss_settings
         lay_res = resolve_modeling_layout(context.scene, obj)
         if not lay_res.get("ok"):
@@ -532,19 +531,16 @@ class TSS_OT_strip_turn(bpy.types.Operator):
                 restore_linked_mesh_copy(obj, orig_data)
             if res.get("conflict_edge_indices"):
                 _highlight_conflict_edges_in_edit_mode(context, obj, res["conflict_edge_indices"])
-            self.report({"WARNING"}, res.get("error", "条带转折失败"))
+            self.report({"WARNING"}, res.get("error", "快速转折失败"))
             return {"CANCELLED"}
 
-        if getattr(context, "tool_settings", None) is not None and obj and obj.mode == "EDIT":
-            context.tool_settings.mesh_select_mode = (False, True, False)
-        mark_dirty(immediate=True)
-        tag_redraw_all(context)
+        _finish_modeling(context, obj)
         uv_txt = _format_uv_status(res.get("mapped_uv"), has_trim, label="UV 已同步")
         inst_txt = _format_instance_suffix(detached, affected)
         place_txt = "末端内切" if res.get("corner_placement") == "INSET" else "外延拐角"
         self.report(
             {"INFO"},
-            f"已完成条带转折（{place_txt}，等宽 {res['width_m']*100:g}cm，延伸 {res['length_m']:g}m，{uv_txt}{inst_txt}；已选中新端边可继续转折）",
+            f"已完成快速转折（{place_txt}，等宽 {res['width_m']*100:g}cm，延伸 {res['length_m']:g}m，{uv_txt}{inst_txt}；已选中新端边可继续转折）",
         )
         return {"FINISHED"}
 
@@ -600,7 +596,7 @@ class TSS_OT_strip_to_tube(bpy.types.Operator):
         _draw_linked_mesh_notice(col, context, self)
 
     def execute(self, context):
-        obj = context.active_object
+        obj = evaluated_active_object(context)
         props = context.scene.tss_settings
         lay_res = resolve_modeling_layout(context.scene, obj)
         if not lay_res.get("ok"):
@@ -635,8 +631,7 @@ class TSS_OT_strip_to_tube(bpy.types.Operator):
             self.report({"WARNING"}, res.get("error", "卷成圆管失败"))
             return {"CANCELLED"}
 
-        mark_dirty(immediate=True)
-        tag_redraw_all(context)
+        _finish_modeling(context, obj)
         uv_txt = _format_uv_status(res.get("mapped_uv"), has_trim, label="UV 已同步")
         inst_txt = _format_instance_suffix(detached, affected)
         tube_cnt = int(res.get("tube_count", 1))
@@ -656,7 +651,7 @@ def _on_solidify_thickness_update(self, _context):
 class TSS_OT_trim_solidify(bpy.types.Operator):
     bl_idname = "tss.trim_solidify"
     bl_label = "增加厚度"
-    bl_description = "给平面条带、折弯面片或框结构一键增加等厚实体（默认外/内圈厚度一致、背面封口开启，左下角浮窗可分开调厚、选侧面带并自动匹配 UV）"
+    bl_description = "给平面条带、折弯面片或框结构一键增加等厚实体（默认外/内圈厚度一致、背面封口开启，左下角浮窗可分开调厚、选侧面带并自动匹配 UV）。需按周期切线时使用“更新模型与UV”"
     bl_options = {"REGISTER", "UNDO"}
 
     thickness_m: FloatProperty(
@@ -761,7 +756,7 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
         _draw_linked_mesh_notice(col, context, self)
 
     def execute(self, context):
-        obj = context.active_object
+        obj = evaluated_active_object(context)
         props = context.scene.tss_settings
         lay_res = resolve_modeling_layout(context.scene, obj)
         if not lay_res.get("ok"):
@@ -801,8 +796,7 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
             self.report({"WARNING"}, res.get("error", "增加厚度失败"))
             return {"CANCELLED"}
 
-        mark_dirty(immediate=True)
-        tag_redraw_all(context)
+        _finish_modeling(context, obj)
         if self.split_outer_inner and abs(res["outer_thickness_m"] - res["inner_thickness_m"]) > 1e-5:
             thick_txt = f"外圈 {res['outer_thickness_m']*100:g}cm / 内圈 {res['inner_thickness_m']*100:g}cm"
         else:

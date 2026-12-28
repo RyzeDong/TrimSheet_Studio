@@ -4,6 +4,7 @@
 import bpy
 from bpy.props import BoolProperty, EnumProperty
 
+from . import evaluated_active_object
 from ..schema.mesh_attrs import ATTR_FACE_FIT_MODE, FIT_MODE_TO_INT, INT_TO_FIT_MODE
 from ..schema.rules import CROP_ITEMS, REPEAT_ITEMS, ANCHOR_ITEMS, resize_mode_from_settings
 from ..core.layout_service import get_layout, build_sheet_layout_map
@@ -83,7 +84,7 @@ class TSS_OT_apply_trim_sync(bpy.types.Operator):
         layout.prop(self, "selected_only")
 
     def execute(self, context):
-        obj = context.active_object
+        obj = evaluated_active_object(context)
         if obj is None or obj.type != "MESH":
             self.report({"WARNING"}, "请先选中一个网格模型")
             return {"CANCELLED"}
@@ -158,7 +159,7 @@ class TSS_OT_clear_autocuts(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        obj = context.active_object
+        obj = evaluated_active_object(context)
         if obj is None or obj.type != "MESH":
             self.report({"WARNING"}, "请先选中一个网格模型")
             return {"CANCELLED"}

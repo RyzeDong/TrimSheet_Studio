@@ -2057,13 +2057,18 @@ class TestV063Regressions(unittest.TestCase):
         h1 = self.api.check_trim_health(f1.name, image_name=img.name)
         self.assertTrue(h1["healthy"], h1)
 
-        # 1b) Larger 1.5m x 1.5m frame (outer perimeter 6.0m > 4.0m) -> Follow Strip cleanly auto-slices all 4 bar walls (36 pure quads, 0 T-junctions, 100% healthy)
+        # 1b) Larger 1.5m x 1.5m frame (outer perimeter 6.0m > 4.0m) -> keep 32 faces until the artist explicitly syncs the 4 bar walls
         f1b = _make_flat_frame("V070SolidFollowCut", w=1.5, h=1.5, bw=0.25)
         bpy.context.view_layer.objects.active = f1b
         self.assertEqual(
             bpy.ops.tss.trim_solidify(thickness_m=0.25, split_outer_inner=False, fill_back=True),
             {"FINISHED"},
         )
+        self.assertEqual(len(f1b.data.polygons), 32)
+        self.assertTrue(self.api.check_trim_health(f1b.name, image_name=img.name)["healthy"])
+        rim = [p.index for p in f1b.data.polygons if abs(p.normal.y) < 1e-5]
+        sync = self.api.apply_trim_sync(f1b.name, face_indices=rim, image_name=img.name, remainder_mode="STRICT_CROP")
+        self.assertTrue(sync["ok"], sync)
         self.assertEqual(len(f1b.data.polygons), 36)
         self.assertTrue(all(len(p.vertices) == 4 for p in f1b.data.polygons))
         h1b = self.api.check_trim_health(f1b.name, image_name=img.name)

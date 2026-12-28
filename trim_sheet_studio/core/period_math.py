@@ -85,6 +85,17 @@ def phase(span, a, b):
     return max(0.0, min(1.0, p - idx)), max(0.0, min(1.0, q - idx)), idx
 
 
+def uncut_phase(span):
+    """Keep a sub-tile's density when it crosses a seam, fit at most one tile."""
+    start, count = span
+    low, high = sorted((start, start + count))
+    cycle_index = math.floor(low + 1e-6)
+    if high <= cycle_index + 1.000001:
+        return phase(span, 0.0, 1.0)
+    length = min(abs(count), 1.0)
+    return (0.0, length, cycle_index) if count >= 0 else (length, 0.0, cycle_index)
+
+
 def breakpoints(span):
     start, count = span
     if abs(count) < 1e-12:

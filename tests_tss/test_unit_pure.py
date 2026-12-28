@@ -179,6 +179,13 @@ class TestLayoutSchemaAndPresets(unittest.TestCase):
 
 
 class TestGapSolverAndPeriodMath(unittest.TestCase):
+    def test_uncut_phase_preserves_density_and_clamps_long_spans(self):
+        phase = period_mod.uncut_phase
+        self.assertEqual(phase((1.25, 0.5)), (0.25, 0.75, 1))
+        self.assertEqual(phase((0.875, 0.25)), (0.0, 0.25, 0))
+        self.assertEqual(phase((1.125, -0.25)), (0.25, 0.0, 0))
+        self.assertEqual(phase((0.0, 15)), (0.0, 1.0, 0))
+
     def test_gap_solver_ultimate_trim(self):
         lay = presets_mod.get_preset_layout("ULTIMATE_TRIM")
         gap = gap_mod.find_empty_gap_rect(lay, 0.5, 0.70)
