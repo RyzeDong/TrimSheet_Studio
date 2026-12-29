@@ -22,7 +22,7 @@ from ..schema.mesh_attrs import (
 )
 from ..utils.uv_compat import bound_uv, uv_channels
 from .layout_service import get_layout, resolve_layout_for_face
-from .ring_topology import get_quad_frame
+from .ring_topology import _find_opposite_edge_oriented, get_quad_frame
 from .transaction import metric_matrix
 from .trim_modeling_math import resolve_region_strip_width
 
@@ -147,6 +147,66 @@ def validate_faces_layouts(faces, layers, layout, sheets):
         if f_lay is None or f_lay.get("corrupt") or f_lay.get("ambiguous"):
             return "目标面绑定的贴图布局损坏或冲突，已取消以保护原模型与 UV"
     return ""
+
+
+def find_turn_closure(face, entry, plan, mw, layers):
+    """Trace a simple rectangular U backwards, including any straight UV subdivisions."""
+    width = plan["width_m"]
+    tol = max(1e-5, width * 1e-5)
+    fwd = Vector(plan["corner_axis_long"])
+    turn = Vector(plan["bar_axis_long"])
+    directions = (-fwd, turn, fwd)
+    linear = mw.to_3x3()
+    origin = entry.verts[0].co.copy()
+    leg = 0
+    seen = set()
+    sheet, region = layers[ATTR_FACE_SHEET_ID], layers[ATTR_FACE_REGION_ID]
+    binding = (face[sheet], face[region])
+    while face not in seen:
+        seen.add(face)
+        if face.hide or len(face.verts) != 4 or any(e.hide or len(e.link_faces) > 2 for e in face.edges):
+            return None
+        if face[region] and (face[sheet], face[region]) != binding:
+            return None
+        # Each face must advance along the expected axis at both ends. This
+        # rejects sheared, folded and off-plane strips even if the tips meet.
+        a, b = entry.verts
+        opposite, c, d = _find_opposite_edge_oriented(face, entry, a, b)
+        axis = directions[leg]
+        span = linear @ (b.co - a.co)
+        step = linear @ (c.co - a.co)
+        depth = step.dot(axis)
+        if (abs(span.length - width) > tol or abs(span.dot(axis)) > tol
+                or depth <= tol or (step - depth * axis).length > tol
+                or (linear @ (d.co - b.co) - step).length > tol):
+            return None
+
+        onward = [e for e in face.edges if e != entry and not e.is_boundary]
+        if not onward:
+            if leg != 2 or depth < width - tol or any(len(v.link_edges) != 2 for v in (c, d)):
+                return None
+            # The outer rail must line up exactly with the free starting tip.
+            near, far = sorted((c, d), key=lambda v: (linear @ (v.co - origin)).dot(turn))
+            delta = linear @ (near.co - origin) - Vector(plan["inset_edge_points"][1])
+            gap = delta.dot(turn)
+            if (gap <= tol or (delta - gap * turn).length > tol
+                    or (linear @ (far.co - near.co) - width * turn).length > tol):
+                return None
+            return {"face": face, "near": near, "far": far, "depth": depth, "gap": gap}
+        if len(onward) != 1 or not onward[0].is_contiguous:
+            return None
+        exit_edge = onward[0]
+        if exit_edge != opposite:
+            # At a corner only the side facing the next leg is valid.
+            if leg == 2 or abs(depth - width) > tol:
+                return None
+            leg += 1
+            across = span if b in exit_edge.verts else -span
+            if (across - width * directions[leg]).length > tol:
+                return None
+        face = next(f for f in exit_edge.link_faces if f != face)
+        entry = exit_edge
+    return None
 
 
 def metric_face_normal(face, mw):

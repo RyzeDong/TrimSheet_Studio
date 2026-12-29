@@ -333,11 +333,12 @@ def compute_strip_turn_geometry(
     p1,
     fwd,
     normal,
-    length_m=1.0,
+    length_m=None,
     turn_direction="RIGHT",
     turn_style="SQUARE_CORNER",
     corner_placement="INSET",
     fold_angle_deg=90.0,
+    include_corner=True,
 ):
     """
     Pure-Python 3D geometry solver for turning a Trim strip from its selected end edge `(p0, p1)`.
@@ -346,6 +347,8 @@ def compute_strip_turn_geometry(
       - `p0`, `p1`: end edge endpoints (distance W = strip width)
       - `fwd`: outward unit vector along the existing strip pointing away from the strip across `(p0, p1)`
       - `normal`: outward unit face normal of the existing strip
+      - `length_m`: outside length for inset squares, straight extension for other styles
+        or when `include_corner` is disabled
 
     Returns a manifold, counter-clockwise pure-quad recipe referencing vertex list `[v_p0_c, v_p1_c, *new_verts]`:
       - `swapped`: True if `(p0, p1)` were swapped to form canonical `(p0_c, p1_c)` where `fwd x side == +normal`
@@ -375,7 +378,7 @@ def compute_strip_turn_geometry(
     width_m = _v_len(edge_vec)
     if width_m <= 1e-6:
         raise ValueError("选中端边长度过短，无法生成等宽转折")
-    ext_len = max(0.01, float(length_m))
+    ext_len = 1.0 if length_m is None else max(0.01, float(length_m))
 
     side_u = _v_scale(edge_vec, 1.0 / width_m)
     norm_u = _v_norm(normal, "normal")
@@ -478,42 +481,26 @@ def compute_strip_turn_geometry(
 
     # ts == "SQUARE_CORNER": W x W corner quad + turned equal-width bar (matches Figure 2 & Figure 4)
     if cp == "INSET":
-        # Caller splits source strip at distance W back from (p0, p1), exposing corner inner edge:
-        # idx 0 = p0_back (p0 - W*fwd), idx 1 = p0_end (p0) for RIGHT; or idx 0 = p1_back, idx 1 = p1_end for LEFT.
-        # Compute coordinates relative to the inset corner edge directly so pure tests can verify them too.
-        if td == "RIGHT":
-            c0 = _v_add(p0, _v_scale(fwd_u, -width_m))
-            c1 = p0
-            r0 = _v_add(c0, _v_scale(turn_dir, ext_len))
-            r1 = _v_add(c1, _v_scale(turn_dir, ext_len))
-            return {
-                "swapped": swapped,
-                "width_m": width_m,
-                "turn_style": ts,
-                "turn_direction": td,
-                "corner_placement": cp,
-                "new_verts": [r0, r1],
-                "faces": [(2, 3, 1, 0)],
-                "face_kinds": ["BAR"],
-                "end_edge": (2, 3),
-                "move_verts": {},
-                "bar_axis_long": turn_dir,
-                "corner_axis_long": fwd_u,
-                "requires_inset_cut": True,
-                "inset_edge_points": (c0, c1),
-            }
-        c0 = _v_add(p1, _v_scale(fwd_u, -width_m))
-        c1 = p1
-        r0 = _v_add(c0, _v_scale(turn_dir, ext_len))
-        r1 = _v_add(c1, _v_scale(turn_dir, ext_len))
+        # The existing square occupies W along the new outside edge. Keep an
+        # untouched default usable even on the common 1 m wide starter plane.
+        if include_corner:
+            if length_m is None:
+                ext_len = max(ext_len, 2.0 * width_m)
+            ext_len -= width_m
+            if ext_len <= 1e-5:
+                raise ValueError("外沿总长必须大于带宽，请增加长度或取消“长度包含拐角”")
+        c1 = p0 if td == "RIGHT" else p1
+        c0 = _v_add(c1, _v_scale(fwd_u, -width_m))
+        offset = _v_scale(turn_dir, ext_len)
         return {
             "swapped": swapped,
             "width_m": width_m,
             "turn_style": ts,
             "turn_direction": td,
             "corner_placement": cp,
-            "new_verts": [r0, r1],
-            "faces": [(0, 1, 3, 2)],
+            "straight_m": ext_len,
+            "new_verts": [_v_add(c0, offset), _v_add(c1, offset)],
+            "faces": [(2, 3, 1, 0) if td == "RIGHT" else (0, 1, 3, 2)],
             "face_kinds": ["BAR"],
             "end_edge": (2, 3),
             "move_verts": {},

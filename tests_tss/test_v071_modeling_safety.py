@@ -139,7 +139,8 @@ class TestV071ModelingSafety(unittest.TestCase):
         bpy.ops.object.mode_set(mode="OBJECT")
 
         self.assertAlmostEqual(max(v.co.x for v in bar.data.vertices), 2.0, places=5)
-        self.assertAlmostEqual(min(v.co.z for v in bar.data.vertices), -1.2, places=5)
+        # 0.7.3 includes the existing 0.25 m corner in the 1.2 m outer height.
+        self.assertAlmostEqual(min(v.co.z for v in bar.data.vertices), 0.25 - 1.2, places=5)
         st = _mesh_stats(bar)
         self.assertEqual(st["triple"], 0)
         self.assertEqual(st["faces"], 5)  # top body + corner1 + right body + corner2 + bottom bar

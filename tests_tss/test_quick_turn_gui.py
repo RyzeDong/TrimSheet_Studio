@@ -1,4 +1,4 @@
-"""Real two-turn F9 redo. Run with run_checks.py --gui in a fresh process."""
+"""Real F9 redo for a second turn and a closing third turn in a fresh process."""
 
 import os
 from pathlib import Path
@@ -13,6 +13,7 @@ if bpy.app.background or bpy.data.filepath or not os.getenv("TSS_TEST_OUTPUT"):
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import trim_sheet_studio as plugin
+from trim_sheet_studio.ai_bridge import api
 from trim_sheet_studio.core import layout_service
 from trim_sheet_studio.schema.presets import get_preset_layout
 from trim_sheet_studio.viewport.batch_cache import get_draw_cache
@@ -66,6 +67,74 @@ def assert_turn(left):
     log(("F9" if left else "before", sorted(coords)))
 
 
+def check_closure(closed):
+    bm = bmesh.from_edit_mesh(ctx.object.data)
+    edge, = [e for e in bm.edges if e.select]
+    assert bm.select_history.active == edge
+    props = ctx.window_manager.operators[-1].properties
+    assert props.turn_direction == ("RIGHT" if closed else "LEFT")
+    assert props.closed_length_m == (3 if closed else 0)
+    if closed:
+        assert edge.is_contiguous and len(bm.faces) == 8
+        assert {v.co[:] for v in edge.verts} == {(0, 0, 0), (.125, 0, 0)}
+    else:
+        assert edge.is_boundary and len(bm.faces) == 7
+        assert all(v.co.y < -6 for v in edge.verts)
+    log(("Closed" if closed else "Reopened", len(bm.faces)))
+
+
+def closing_turn(km):
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.ops.object.select_all(action="SELECT")
+    bpy.ops.object.delete()
+    img = layout_service.generate_blockout_image(get_preset_layout("ULTIMATE_TRIM"))["image"]
+    settings = ctx.scene.tss_settings
+    settings.active_image = img
+    settings.active_region_id = 6
+    settings.show_id_overlay = False
+    mesh = bpy.data.meshes.new("Trim")
+    mesh.from_pydata([(0, 0, 0), (4, 0, 0), (4, .125, 0), (0, .125, 0)], [], [(0, 1, 2, 3)])
+    obj = bpy.data.objects.new("4 m × 3 m", mesh)
+    ctx.collection.objects.link(obj)
+    ctx.view_layer.objects.active = obj
+    obj.select_set(True)
+    ctx.view_layer.update()
+    assert api.assign_faces_region(obj.name, [0], 6, image_name=img.name)["ok"]
+    assert api.apply_trim_sync(obj.name, image_name=img.name)["ok"]
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_mode(type="EDGE")
+    bpy.ops.mesh.select_all(action="DESELECT")
+    bm = bmesh.from_edit_mesh(mesh)
+    end = next(e for e in bm.edges if all(v.co.x == 4 for v in e.verts))
+    end.select_set(True)
+    bm.select_history.add(end)
+    bmesh.update_edit_mesh(mesh)
+    space = area.spaces.active
+    space.shading.color_type = "TEXTURE"
+    space.shading.light = "FLAT"
+    space.overlay.show_cursor = False
+    space.region_3d.view_location = (2, -1.375, 0)
+    space.region_3d.view_distance = 4.5
+    bpy.ops.ed.undo_push(message="Strip")
+    for key, length in (("F5", 3), ("F7", 4)):
+        item = km.keymap_items.new("tss.strip_turn", type=key, value="PRESS")
+        item.properties.length_m = length
+        item.properties.turn_direction = "RIGHT"
+    yield
+    for key in ("F5", "F7", "F7"):
+        event(key)
+        yield
+    check_closure(True)
+    bpy.ops.screen.screenshot(filepath=str(out / "Quick_close.png"))
+    event("F9")
+    yield
+    event("LEFTMOUSE", 760, 345)
+    yield
+    event("ESC")
+    yield
+    check_closure(False)
+
+
 def scenario():
     event("ESC")
     yield
@@ -115,6 +184,7 @@ def scenario():
     yield
     bpy.ops.screen.screenshot(filepath=str(out / "Quick_turn.png"))
     assert_turn(True)
+    yield from closing_turn(km)
     plugin.unregister()
     log("END")
     bpy.ops.wm.quit_blender()

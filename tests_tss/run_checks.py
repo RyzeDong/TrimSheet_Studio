@@ -172,6 +172,7 @@ def run(folder, name, gui=False, restart=False, extra_args=(), **config):
         if gui and passed:
             if name == "test_quick_turn_gui":
                 shutil.copy2(folder / "Quick_turn.png", args.report / "Quick_turn.png")
+                shutil.copy2(folder / "Quick_close.png", args.report / "Quick_close.png")
             elif name == "test_mapping_gui":
                 for stem in ("Fit_before", "Mapping", "Fit_after"):
                     shutil.copy2(folder / (stem + ".png"), args.report / (stem + ".png"))
@@ -214,6 +215,7 @@ if not args.install_only:
             "test_v063_regressions",
             "test_v071_modeling_safety",
             "test_v072_editmode_integrity",
+            "test_v073_quick_turn",
             "test_assets",
         ):
             run(path / name, name, TSS_SAMPLES_DIR=str(samples_dir))

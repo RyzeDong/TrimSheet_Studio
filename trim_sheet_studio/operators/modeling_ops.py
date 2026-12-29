@@ -433,11 +433,12 @@ class TSS_OT_mirror_trim(bpy.types.Operator):
 class TSS_OT_strip_turn(bpy.types.Operator):
     bl_idname = "tss.strip_turn"
     bl_label = "快速转折"
-    bl_description = "编辑模式下选中条带末端一条端边，默认在末端内切等宽拐角并保持外轮廓不变（左下角浮窗可切换外延拐角、45° 斜接、出面折弯及长度方向）"
+    bl_description = "选中条带端边转折。默认按外沿总长内切方角，回到矩形起边时自动闭合。F9 可调整尺寸、方向和收口方式"
     bl_options = {"REGISTER", "UNDO"}
 
     length_m: FloatProperty(
         name="延伸长度",
+        description="勾选“长度包含拐角”时，从转角最外沿量到新端边。否则只量新增直段",
         default=1.0,
         min=0.02,
         max=50.0,
@@ -445,6 +446,22 @@ class TSS_OT_strip_turn(bpy.types.Operator):
         subtype="DISTANCE",
         unit="LENGTH",
     )
+    include_corner: BoolProperty(
+        name="长度包含拐角",
+        description="外沿总长包含一个带宽的方角。例如带宽 0.125 m，输入 4 m 会新增 3.875 m 直段",
+        default=True,
+    )
+    closure_mode: EnumProperty(
+        name="收口",
+        items=[
+            ("AUTO", "到达起边时闭合", "新直段到达或越过同一矩形的起边时，自动截停并连接"),
+            ("CLOSE", "直接闭合到起边", "根据已对齐的起边补齐最后一段，无需输入长度"),
+            ("OPEN", "自由延伸", "只按输入长度延伸，不与起边连接"),
+        ],
+        default="AUTO",
+        options={"SKIP_SAVE"},
+    )
+    closed_length_m: FloatProperty(options={"HIDDEN", "SKIP_SAVE"})
     turn_direction: EnumProperty(
         name="转折方向",
         items=[
@@ -486,7 +503,10 @@ class TSS_OT_strip_turn(bpy.types.Operator):
 
     def draw(self, context):
         col = self.layout.column(align=True)
-        col.prop(self, "length_m")
+        inset = self.turn_style == "SQUARE_CORNER" and self.corner_placement == "INSET"
+        length = col.row()
+        length.enabled = not (inset and self.closure_mode == "CLOSE")
+        length.prop(self, "length_m", text="外沿总长" if inset and self.include_corner else "延伸长度")
         row_dir = col.row(align=True)
         row_dir.prop(self, "turn_direction", expand=True)
         col.prop(self, "turn_style")
@@ -495,6 +515,13 @@ class TSS_OT_strip_turn(bpy.types.Operator):
         else:
             row_cp = col.row(align=True)
             row_cp.prop(self, "corner_placement", expand=True)
+        if inset:
+            sizing = col.row()
+            sizing.enabled = self.closure_mode != "CLOSE"
+            sizing.prop(self, "include_corner")
+            col.prop(self, "closure_mode")
+            if self.closed_length_m:
+                col.label(text=f"已闭合 · 实际外沿 {self.closed_length_m:g} m", icon="CHECKMARK")
         _draw_linked_mesh_notice(col, context, self)
 
     def execute(self, context):
@@ -512,7 +539,9 @@ class TSS_OT_strip_turn(bpy.types.Operator):
         res = turn_trim_strip(
             obj,
             layout,
-            length_m=self.length_m,
+            length_m=self.length_m if self.properties.is_property_set("length_m") else None,
+            include_corner=self.include_corner,
+            closure_mode=self.closure_mode,
             turn_direction=self.turn_direction,
             turn_style=self.turn_style,
             corner_placement=self.corner_placement,
@@ -535,13 +564,17 @@ class TSS_OT_strip_turn(bpy.types.Operator):
             return {"CANCELLED"}
 
         _finish_modeling(context, obj)
+        self.closed_length_m = res["outer_length_m"] if res["closed"] else 0
+        if not self.properties.is_property_set("length_m") or self.closure_mode == "CLOSE":
+            self.length_m = res["length_m"]
         uv_txt = _format_uv_status(res.get("mapped_uv"), has_trim, label="UV 已同步")
         inst_txt = _format_instance_suffix(detached, affected)
         place_txt = "末端内切" if res.get("corner_placement") == "INSET" else "外延拐角"
-        self.report(
-            {"INFO"},
-            f"已完成快速转折（{place_txt}，等宽 {res['width_m']*100:g}cm，延伸 {res['length_m']:g}m，{uv_txt}{inst_txt}；已选中新端边可继续转折）",
-        )
+        if res["closed"]:
+            details = f"已闭合，外沿 {res['outer_length_m']:g} m，已选中接缝"
+        else:
+            details = f"新增直段 {res['straight_m']:g} m，已选中新端边可继续转折"
+        self.report({"INFO"}, f"快速转折（{place_txt}，带宽 {res['width_m']:g} m，{details}，{uv_txt}{inst_txt}）")
         return {"FINISHED"}
 
 

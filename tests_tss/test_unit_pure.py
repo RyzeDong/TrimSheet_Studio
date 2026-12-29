@@ -585,6 +585,22 @@ class TestGapSolverAndPeriodMath(unittest.TestCase):
         self.assertEqual(r_miter["face_surfaces"].count("FRONT_BACK"), 14)
         self.assertEqual(r_miter["face_surfaces"].count("END_CAP"), 6)  # 3 mullion boxes * 2 end caps each
 
+    def test_inset_turn_measures_from_outer_corner(self):
+        solve = modeling_math_mod.compute_strip_turn_geometry
+        for width in (.125, .25, .6):
+            p, q = (4, 0, 0), (4, width, 0)
+            for direction in ("RIGHT", "LEFT"):
+                for a, b in ((p, q), (q, p)):
+                    plan = solve(a, b, (1, 0, 0), (0, 0, 1), 4, direction)
+                    self.assertAlmostEqual(plan["straight_m"], 4 - width)
+                    expected_y = width - 4 if direction == "RIGHT" else 4
+                    for point in plan["new_verts"]:
+                        self.assertAlmostEqual(point[1], expected_y)
+            with self.assertRaises(ValueError):
+                solve(p, q, (1, 0, 0), (0, 0, 1), width)
+            legacy = solve(p, q, (1, 0, 0), (0, 0, 1), width, include_corner=False)
+            self.assertAlmostEqual(legacy["straight_m"], width)
+
     def test_v070_strip_turn_tube_and_boundary_loop_math(self):
         # 1) Strip turn: SQUARE_CORNER (EXTEND & INSET), MITER_45 (EXTEND & INSET), FOLD_OUT
         p0, p1 = (2.0, 0.0, 0.0), (2.0, 0.0, 0.25)

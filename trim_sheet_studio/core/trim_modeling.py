@@ -43,6 +43,7 @@ from .modeling_preflight import (
     count_non_manifold_edges,
     extract_island_boundary_loops,
     find_external_shared_boundary_edges,
+    find_turn_closure,
     metric_face_area,
     metric_face_normal,
     split_face_islands,
@@ -981,6 +982,21 @@ def _resolve_turn_inheritance(src_face, layers, layout, sheets, fallback_sid, fa
     return eff_sid, eff_rid, eff_mat_idx, used_fallback_mat, tile_mode
 
 
+def _cut_inset_corner(face, near, far, sides, lengths, width, layers):
+    """Expose a W-wide attachment edge, preserving the two face bindings and winding."""
+    if all(abs(length - width) <= max(1e-5, width * 1e-5) for length in lengths):
+        return (sides[0].other_vert(near), near), []
+    cuts = [
+        bmesh.utils.edge_split(edge, vert, width / length)[1]
+        for edge, vert, length in zip(sides, (near, far), lengths)
+    ]
+    other, _ = bmesh.utils.face_split(face, *cuts)
+    copy_face_tss_attrs(face, other, layers)
+    other.material_index = face.material_index
+    other.smooth = face.smooth
+    return (cuts[0], near), [face, other]
+
+
 def _build_turn_inset_square(
     bm,
     src_face,
@@ -992,7 +1008,7 @@ def _build_turn_inset_square(
     len_p1,
     plan,
     layers,
-    mw_inv,
+    closure,
 ):
     """
     Execute SQUARE_CORNER + INSET safely:
@@ -1002,49 +1018,43 @@ def _build_turn_inset_square(
     """
     width_m = float(plan["width_m"])
     min_src_len = min(len_p0, len_p1)
-    if min_src_len < width_m - 1e-3:
+    tol = max(1e-5, width_m * 1e-5)
+    already_square = all(abs(length - width_m) <= tol for length in (len_p0, len_p1))
+    if not already_square and min_src_len <= width_m + tol:
         return {
             "ok": False,
             "error": f"原条带长度（{min_src_len*100:.1f}cm）小于带宽（{width_m*100:.1f}cm），无法内切等宽拐角；请先加长条带或在浮窗切换“外延拐角”",
         }
 
-    already_square = abs(len_p0 - width_m) <= 1e-3 and abs(len_p1 - width_m) <= 1e-3
-    target_side = e_side_p0 if plan["turn_direction"] == "RIGHT" else e_side_p1
-    if already_square:
-        if len(target_side.link_faces) > 1:
-            return {
-                "ok": False,
-                "conflict_edge_indices": [target_side.index],
-                "error": "目标拐角侧边已与其他面焊接共用，直接转折会产生三面共边；请改用“外延拐角”或先分离该条带",
-            }
-        v_end_side = v_p0_c if plan["turn_direction"] == "RIGHT" else v_p1_c
-        v_back_side = target_side.other_vert(v_end_side)
-        base_pair = [v_back_side, v_end_side]
-        modified = []
+    if plan["turn_direction"] == "LEFT":
+        v_p0_c, v_p1_c = v_p1_c, v_p0_c
+        e_side_p0, e_side_p1 = e_side_p1, e_side_p0
+        len_p0, len_p1 = len_p1, len_p0
+    sides = (e_side_p0, e_side_p1)
+    welded = [e.index for e in (sides[:1] if already_square else sides) if not e.is_boundary]
+    if welded:
+        return {
+            "ok": False,
+            "conflict_edge_indices": welded,
+            "error": "末端侧边已与其他面焊接，内切会切坏邻面或产生三面共边；请改用“外延拐角”或先分离该条带",
+        }
+    base_pair, modified = _cut_inset_corner(
+        src_face, v_p0_c, v_p1_c, sides, (len_p0, len_p1), width_m, layers
+    )
+    if closure:
+        near, far, depth = closure["near"], closure["far"], closure["depth"]
+        target_sides = [next(e for e in v.link_edges if other not in e.verts)
+                        for v, other in ((near, far), (far, near))]
+        end_pair, split = _cut_inset_corner(
+            closure["face"], near, far, target_sides, (depth, depth), width_m, layers
+        )
+        modified.extend(split)
     else:
-        welded_sides = [e for e in (e_side_p0, e_side_p1) if len(e.link_faces) > 1]
-        if welded_sides:
-            return {
-                "ok": False,
-                "conflict_edge_indices": [e.index for e in welded_sides],
-                "error": "末端侧边与其他面焊接共用，内切转折会把邻面切坏成五边面或产生三面共边；请改用“外延拐角”或先分离该条带",
-            }
-        fac0 = max(1e-5, min(1.0 - 1e-5, width_m / max(len_p0, 1e-6)))
-        fac1 = max(1e-5, min(1.0 - 1e-5, width_m / max(len_p1, 1e-6)))
-        _ne0, v_cut0 = bmesh.utils.edge_split(e_side_p0, v_p0_c, fac0)
-        _ne1, v_cut1 = bmesh.utils.edge_split(e_side_p1, v_p1_c, fac1)
-        split_f, _nl = bmesh.utils.face_split(src_face, v_cut0, v_cut1)
-        copy_face_tss_attrs(src_face, split_f, layers)
-        split_f.material_index = src_face.material_index
-        split_f.smooth = src_face.smooth
-        if v_p0_c in src_face.verts and v_p1_c in src_face.verts:
-            corner_f, body_f = src_face, split_f
-        else:
-            corner_f, body_f = split_f, src_face
-        base_pair = [v_cut0, v_p0_c] if plan["turn_direction"] == "RIGHT" else [v_cut1, v_p1_c]
-        modified = [body_f, corner_f]
-
-    bm_verts = list(base_pair) + [bm.verts.new(mw_inv @ Vector(pt)) for pt in plan["new_verts"]]
+        # Scale the original edge vector by the metric ratio. Transforming
+        # each distant endpoint back from world space introduces skew at F9.
+        offset = (v_p0_c.co - v_p1_c.co) * (plan["straight_m"] / width_m)
+        end_pair = [bm.verts.new(v.co + offset) for v in base_pair]
+    bm_verts = [*base_pair, *end_pair]
     created = [bm.faces.new([bm_verts[idx] for idx in f_ids]) for f_ids in plan["faces"]]
     end_v0 = bm_verts[plan["end_edge"][0]]
     end_v1 = bm_verts[plan["end_edge"][1]]
@@ -1102,11 +1112,13 @@ def turn_trim_strip(
     obj,
     layout=None,
     *,
-    length_m=1.0,
+    length_m=None,
     turn_direction="RIGHT",
     turn_style="SQUARE_CORNER",
     corner_placement="INSET",
     fold_angle_deg=90.0,
+    include_corner=True,
+    closure_mode="AUTO",
     region_id=0,
     image=None,
     uv_layer_name="",
@@ -1118,8 +1130,8 @@ def turn_trim_strip(
 ):
     """
     Turn an existing Trim strip cleanly from its selected boundary end edge in Edit Mode:
-    - Default `SQUARE_CORNER` + `INSET`: carves the W x W corner inside the strip's end segment
-      so outer model dimensions NEVER widen unexpectedly (handles L == W squares directly too).
+    - Default `SQUARE_CORNER` + `INSET`: measure from the outer corner, reusing one strip width.
+      On reaching the starting tip of a rectangle, join it and select the shared seam.
     - Optional `EXTEND`, `MITER_45`, and `FOLD_OUT` styles.
     - Guards welded neighbor edges against 5-gons & 3-face non-manifold edges, validates layouts/UVs
       before commit, assigns independent zones per new face, and selects the new far end edge.
@@ -1153,32 +1165,44 @@ def turn_trim_strip(
                 return {"ok": False, "error": lay_err}
 
             v0, v1 = e_end.verts[0], e_end.verts[1]
-            opp_verts = [v for v in src_face.verts if v not in (v0, v1)]
-            if len(opp_verts) != 2:
-                return {"ok": False, "error": "无法识别源四边面条带的对边"}
-            p0_w, p1_w = mw @ v0.co, mw @ v1.co
-            fwd_w = 0.5 * (p0_w + p1_w) - 0.5 * ((mw @ opp_verts[0].co) + (mw @ opp_verts[1].co))
-            if fwd_w.length < 1e-6:
-                return {"ok": False, "error": "源条带长度过短，无法确定延伸方向"}
-            norm_w = metric_face_normal(src_face, mw)
-
             side_e0 = next((e for e in src_face.edges if e != e_end and v0 in e.verts), None)
             side_e1 = next((e for e in src_face.edges if e != e_end and v1 in e.verts), None)
             if side_e0 is None or side_e1 is None:
                 return {"ok": False, "error": "无法识别源条带侧边"}
-            src_len_0 = ((mw @ side_e0.verts[0].co) - (mw @ side_e0.verts[1].co)).length
-            src_len_1 = ((mw @ side_e1.verts[0].co) - (mw @ side_e1.verts[1].co)).length
+
+            # Inset geometry is relative to the selected tip. Subtract before
+            # transforming so translations cannot change a thin strip's width.
+            linear = mw.to_3x3()
+            side0 = linear @ (v0.co - side_e0.other_vert(v0).co)
+            side1 = linear @ (v1.co - side_e1.other_vert(v1).co)
+            src_len_0, src_len_1 = side0.length, side1.length
+            fwd_w = (side0 + side1) * 0.5
+            if fwd_w.length < 1e-6:
+                return {"ok": False, "error": "源条带长度过短，无法确定延伸方向"}
+            inset = (
+                (turn_style or "SQUARE_CORNER").upper() == "SQUARE_CORNER"
+                and (corner_placement or "INSET").upper() == "INSET"
+            )
+            if inset:
+                p0_w, p1_w = Vector(), linear @ (v1.co - v0.co)
+                norm_w = fwd_w.cross(p1_w)
+                if e_end.link_loops[0].vert != v0:
+                    norm_w.negate()
+            else:
+                p0_w, p1_w = mw @ v0.co, mw @ v1.co
+                norm_w = metric_face_normal(src_face, mw)
 
             plan = compute_strip_turn_geometry(
                 tuple(p0_w),
                 tuple(p1_w),
                 tuple(fwd_w),
                 tuple(norm_w),
-                length_m=length_m,
+                length_m=None if inset and closure_mode == "CLOSE" else length_m,
                 turn_direction=turn_direction,
                 turn_style=turn_style,
                 corner_placement=corner_placement,
                 fold_angle_deg=fold_angle_deg,
+                include_corner=include_corner,
             )
             if plan["swapped"]:
                 v_p0_c, v_p1_c = v1, v0
@@ -1195,9 +1219,16 @@ def turn_trim_strip(
             src_uv_key = int(src_face[layers[ATTR_FACE_UV]])
             src_smooth = bool(src_face.smooth)
 
-            if plan["turn_style"] == "SQUARE_CORNER" and plan["requires_inset_cut"]:
+            closure = None
+            if plan["requires_inset_cut"]:
+                if closure_mode != "OPEN":
+                    closure = find_turn_closure(src_face, e_end, plan, mw, layers)
+                    if closure and closure_mode == "AUTO" and plan["straight_m"] + 1e-5 < closure["gap"]:
+                        closure = None
+                    if not closure and closure_mode == "CLOSE":
+                        return {"ok": False, "error": "找不到对齐的矩形起边，请检查转折方向、带宽及两条对边的外沿总长"}
                 built = _build_turn_inset_square(
-                    bm, src_face, v_p0_c, v_p1_c, e_side_p0, e_side_p1, len_p0, len_p1, plan, layers, mw_inv
+                    bm, src_face, v_p0_c, v_p1_c, e_side_p0, e_side_p1, len_p0, len_p1, plan, layers, closure
                 )
             else:
                 built = _build_turn_direct(
@@ -1260,10 +1291,18 @@ def turn_trim_strip(
             verify_post_build_integrity(bm, prev_triple, sync_targets, layers, layout, uv_layer_name=uv_layer_name)
 
             far_edge = bm.edges.get((end_v0, end_v1)) if end_v0.is_valid and end_v1.is_valid else None
-            if far_edge is None or not far_edge.is_boundary:
+            if closure:
+                if far_edge is None or not far_edge.is_contiguous:
+                    return {"ok": False, "error": "未能生成连续的闭合接缝，已取消本次操作"}
+            elif far_edge is None or not far_edge.is_boundary:
                 return {"ok": False, "error": "无法保留转折末端边，已取消本次操作"}
             select_modeling_result(bm, "EDGE", [far_edge])
 
+            straight = plan.get("straight_m", 1.0 if length_m is None else float(length_m))
+            if closure:
+                straight = closure["gap"]
+            corners = (2 if closure else 1) if inset else 0
+            outer_length = straight + corners * plan["width_m"]
             _commit_modeling(obj, bm, fallback_img, uv_layer_name, fallback_mat_idx if used_fallback_mat else None)
             return {
                 "ok": True,
@@ -1271,7 +1310,10 @@ def turn_trim_strip(
                 "mapped_faces": mapped,
                 "mapped_uv": bool(layout is not None and mapped > 0),
                 "width_m": round(float(plan["width_m"]), 6),
-                "length_m": round(max(0.01, float(length_m)), 6),
+                "length_m": round(outer_length if include_corner else straight, 6),
+                "straight_m": round(straight, 6),
+                "outer_length_m": round(outer_length, 6),
+                "closed": bool(closure),
                 "turn_style": plan["turn_style"],
                 "turn_direction": plan["turn_direction"],
                 "corner_placement": plan["corner_placement"],

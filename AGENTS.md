@@ -22,7 +22,7 @@ TrimSheet_Studio/
 │   │   ├── calibration.py           # 纯 Python + NumPy：标定贴图绘制
 │   │   ├── quad_slicer.py           # 底层四边面环带切分、Follow Strip、闭合圆管环带与安全拆线
 │   │   ├── slice_engine.py          # 高层切分/同步协调器（重导出 quad_slicer）
-│   │   ├── modeling_preflight.py    # 建模统一预检、连通岛拆分、共面/冲突边检测、提交前守卫与共享网格管理
+│   │   ├── modeling_preflight.py    # 建模预检、矩形收口识别、连通岛拆分、冲突边检测、提交前守卫与共享网格管理
 │   │   ├── trim_modeling.py         # BMesh 快速转折、卷成圆管、Trim 实体化与公制世界倒角
 │   │   ├── transaction.py           # BMesh 草稿、整组提交与失败回滚
 │   │   ├── edit_mesh.py             # 在原 EditMesh 内重建拓扑、复制属性、恢复选择历史
@@ -64,7 +64,8 @@ TrimSheet_Studio/
 
 - `transaction._write(obj, bm)` 保持可插桩。编辑模式调用 `edit_mesh.write_edit_mesh`，保留原网格 ID、UV 通道与选择历史。不要通过临时 Mesh 或 `live.clear()` 重载编辑网格。新增属性层应在获取元素引用之前完成。`copy_from` 会使目标 Python 引用失效，恢复选区时重新读取元素。
 - F9 可在依赖图更新前进入 `execute`。依赖实际尺寸的操作在入口用 `operators.evaluated_active_object(context)` 刷新世界变换。避免在逐面计算或绘制回调里更新视图层。
-- 快速转折保留 `tss.strip_turn`，结果选中新端边。卷成圆管、增加厚度、Trim 倒角选中结果面。四者通过 `select_modeling_result` 和 `_finish_modeling` 对齐选区、活动元素与 Blender 选择模式。
+- 快速转折保留 `tss.strip_turn`，开口时选中新端边，闭合时选中两面共用的接缝。卷成圆管、增加厚度、Trim 倒角选中结果面。四者通过 `select_modeling_result` 和 `_finish_modeling` 对齐选区、活动元素与 Blender 选择模式。
+- 正交方角 + 末端内切默认按外沿总长计量，新增直段扣一次带宽。`include_corner=False` 沿用净延伸。矩形收口仅沿当前四边面链查找起边，复用起边方角的两个顶点，禁止全局按距离合并。`closure_mode` 支持 `AUTO`、`CLOSE`、`OPEN`，只影响本次转折。
 - 加厚和倒角在建模阶段只映射 UV，调用 `stage_sync` 时关闭拆线与切线。显式“更新模型与UV”保留规则切线。长条转折与圆管继续支持按周期切分。
 
 ## 3. 构建与测试命令
@@ -81,7 +82,7 @@ TrimSheet_Studio/
   ```bash
   python3 tests_tss/run_checks.py "<Blender 可执行文件路径>" --gui
   ```
-  - `test_v072_editmode_integrity.py` 检查属性、撤销、选区、加厚与倒角。`--gui` 还会执行 `test_quick_turn_gui.py`，从真实 F9 面板修改第二次转折的方向。用 `--report <临时报告目录> --strict-screenshots` 留存并检查截图。
+  - `test_v072_editmode_integrity.py` 检查属性、撤销、选区、加厚与倒角。`test_v073_quick_turn.py` 检查外沿尺寸、闭合拓扑、UV 和误焊保护。`--gui` 还会执行 `test_quick_turn_gui.py`，从真实 F9 面板修改第二次转折和第三次闭合后的方向。用 `--report <临时报告目录> --strict-screenshots` 留存并检查截图。
   - 可用环境变量 `TSS_SAMPLES_DIR` 复用已生成的样本目录。
   - 在无头 Linux/云端运行 `--gui` 时，使用 `Xvfb + openbox` 并对 Blender 5.x 传入 `--gpu-backend opengl`：
     ```bash
