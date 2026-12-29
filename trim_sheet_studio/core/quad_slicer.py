@@ -46,6 +46,7 @@ from .period_math import (
 )
 from .ring_topology import (
     trace_quad_ring,
+    square_turn_strips,
     sampling_spans,
     get_quad_frame,
     phase,
@@ -423,7 +424,7 @@ def _aligned(frame, edge, start):
     return axis, start == frame["corners"][(0, 1, 3, 0)[i]]
 
 
-def _tile(f, layers, mw, layout, sheets, region_maps, mode, anchor, repeat, keep, scale, offsets):
+def _tile(f, layers, mw, layout, sheets, region_maps, mode, anchor, repeat, keep, scale, offsets, turn_strip=False):
     sid = f[layers[ATTR_FACE_SHEET_ID]]
     rid = f[layers[ATTR_FACE_REGION_ID]]
     lay = resolve_layout_for_face(sid, layout, sheets)
@@ -438,6 +439,10 @@ def _tile(f, layers, mw, layout, sheets, region_maps, mode, anchor, repeat, keep
     if not fr or min(fr["len_u"], fr["len_v"]) < 1e-6:
         raise ValueError("需要有效的四边面")
     rules = reg.get("rules", {}) if reg else {}
+    # FIT_NEAREST would squeeze at least one whole period onto a small
+    # corner. Match Quick Turn's native crop, leaving explicit rules intact.
+    if turn_strip and reg and reg["tile_mode"] in {"TILE_U", "TILE_V"}:
+        mode = "STRICT_CROP"
     mode = rules.get("crop", mode)
     repeat = rules.get("repeat", repeat)
     spans = sampling_spans(
@@ -1637,6 +1642,8 @@ def stage_sync(
         if extra_scope:
             scope.update(extra_scope)
 
+    turns = square_turn_strips(scope, layers, mw) if remainder_mode == "FIT_NEAREST" else set()
+
     def tile_for(f):
         return _tile(
             f,
@@ -1651,6 +1658,7 @@ def stage_sync(
             keep_uv_in_01,
             strip_scale_mode,
             offsets or {},
+            turn_strip=f in turns,
         )
 
     bm.faces.index_update()

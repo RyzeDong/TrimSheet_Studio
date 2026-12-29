@@ -228,8 +228,12 @@ class TSS_OT_open_settings(bpy.types.Operator):
             if props.show_dock_ruler:
                 row_r.prop(props, "ruler_unit", text="")
         box_vis.prop(props, "id_opacity", text="彩色分区透明度", slider=True)
+        checker = box_vis.row(align=True)
+        checker.prop(props, "show_density_checker")
+        checker.prop(props, "checker_size_px")
+        box_vis.prop(props, "checker_opacity", slider=True)
         row_h = box_vis.row(align=True)
-        row_h.prop(props, "show_health_overlay", text="异常面标红提醒")
+        row_h.prop(props, "show_health_overlay", text="异常面红色虚线")
         row_h.prop(props, "drift_tolerance", text="容差")
 
         box_util = ui.box()

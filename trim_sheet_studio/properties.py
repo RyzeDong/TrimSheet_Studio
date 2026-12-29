@@ -393,6 +393,31 @@ class TSS_Settings(bpy.types.PropertyGroup):
         update=_on_overlay_update,
     )
 
+    show_density_checker: BoolProperty(
+        name="密度棋盘",
+        description="在贴图上叠加半透明棋盘，用等像素方格对比各面的密度和拉伸，不修改材质或 UV",
+        default=False,
+        update=_on_overlay_update,
+    )
+
+    checker_size_px: IntProperty(
+        name="每格像素",
+        description="每个方格在贴图中占用的像素数。32 px 在 512 px/m 下对应 6.25 cm",
+        default=32,
+        min=4,
+        max=256,
+        update=lambda self, context: tag_redraw_all(context),
+    )
+
+    checker_opacity: FloatProperty(
+        name="棋盘不透明度",
+        default=0.32,
+        min=0.05,
+        max=0.9,
+        subtype="FACTOR",
+        update=lambda self, context: tag_redraw_all(context),
+    )
+
     show_cut_preview: BoolProperty(
         name="绿线预览",
         description="开启/关闭绿色虚线预览：拖长模型时提前预告即将切分的位置",
@@ -402,7 +427,7 @@ class TSS_Settings(bpy.types.PropertyGroup):
 
     show_health_overlay: BoolProperty(
         name="异常面高亮提醒",
-        description="当某个面被拖歪产生拉伸或越界时，在 3D 视口用醒目橙红框标出",
+        description="当某个面被拖歪产生拉伸或越界时，在面内用红色虚线描边，区别于缝合边",
         default=True,
         update=_on_overlay_update,
     )
@@ -530,7 +555,8 @@ class TSS_Settings(bpy.types.PropertyGroup):
 
     target_uv_layer: StringProperty(
         name="目标 UV 通道",
-        description="留空表示自动使用当前激活 UV 层；可填 UVMap 防止误改 UV2 光照图",
+        description="留空时优先使用面绑定的 UV 层，否则使用活动层。可填 UVMap 防止误改 UV2 光照图",
+        update=_on_overlay_update,
         default="",
     )
 

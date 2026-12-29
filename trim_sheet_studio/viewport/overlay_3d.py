@@ -16,6 +16,8 @@ from ..utils.uv_compat import (
 )
 from .batch_cache import (
     get_draw_cache,
+    overlay_key,
+    overlays_enabled,
     ensure_gpu_batches_compiled,
     mark_dirty,
     cancel_pending_timer,
@@ -30,7 +32,7 @@ def _draw_3d_overlay():
     props = getattr(scene, "tss_settings", None) if scene else None
     if props is None:
         return
-    if not (props.show_id_overlay or props.show_cut_preview or props.show_health_overlay):
+    if not overlays_enabled(props):
         return
 
     obj = getattr(context, "active_object", None)
@@ -38,7 +40,13 @@ def _draw_3d_overlay():
         return
 
     cache = get_draw_cache()
-    expected_key = (scene.as_pointer(), obj.as_pointer(), obj.data.as_pointer(), obj.mode)
+    # Stop drawing immediately on the first edit, not after the debounce.
+    # This includes the ID overlay, cut previews, checker and diagnostic edges.
+    if cache["dirty"]:
+        if not cache["timer_scheduled"]:
+            mark_dirty(reset_debounce=False)
+        return
+    expected_key = overlay_key(scene, obj)
     if cache["cache_key"] != expected_key:
         # Never push back an already-pending debounce rebuild while the user orbits continuously
         mark_dirty(reset_debounce=False)
@@ -68,14 +76,18 @@ def _draw_3d_overlay():
                 fill_shader.uniform_float("color", (r, g, b, alpha))
                 batch.draw(fill_shader)
 
-        # 2. Pre-built issue / stretch warning batches
-        if props.show_health_overlay and cache["batch_issue_tris"] is not None:
-            fill_shader.bind()
-            fill_shader.uniform_float("color", (0.98, 0.22, 0.14, 0.30))
-            cache["batch_issue_tris"].draw(fill_shader)
+        if props.show_density_checker and cache["batch_checker"] is not None:
+            shader = cache["checker_shader"]
+            shader.bind()
+            shader.uniform_float("viewProjection", context.region_data.perspective_matrix)
+            shader.uniform_float("cellSize", float(props.checker_size_px))
+            shader.uniform_float("opacity", props.checker_opacity)
+            cache["batch_checker"].draw(shader)
 
-            if cache["batch_issue_lines"] is not None:
-                bind_line_shader(line_shader, is_poly, (1.0, 0.25, 0.15, 0.95), 2.5, vp_size)
+        # A dark keyline keeps the inset dashes legible over both seams and texture.
+        if props.show_health_overlay and cache["batch_issue_lines"] is not None:
+            for color, width in (((0.12, 0.01, 0.01, 0.85), 4.0), ((1.0, 0.12, 0.08, 1.0), 2.4)):
+                bind_line_shader(line_shader, is_poly, color, width, vp_size)
                 cache["batch_issue_lines"].draw(line_shader)
 
         # 3. Pre-built bright green dashed cut preview lines
@@ -112,7 +124,7 @@ def _on_depsgraph_update(scene, depsgraph):
     props = getattr(scene, "tss_settings", None)
     if props is None:
         return
-    if not (props.show_id_overlay or props.show_cut_preview or props.show_health_overlay):
+    if not overlays_enabled(props):
         return
     ctx = getattr(bpy, "context", None)
     obj = getattr(ctx, "active_object", None) if ctx else None

@@ -120,6 +120,7 @@ class TSS_OT_apply_trim_sync(bpy.types.Operator):
             else:
                 face_indices = list(range(len(obj.data.polygons)))
 
+        resize_mode = resize_mode_from_settings(props)
         res = apply_trim_sync_to_object(
             obj,
             layout,
@@ -133,7 +134,7 @@ class TSS_OT_apply_trim_sync(bpy.types.Operator):
             strip_scale_mode=props.strip_scale_mode,
             keep_uv_in_01=props.keep_uv_in_01,
             sheet_layouts=sheet_layouts,
-            resize_mode=resize_mode_from_settings(props),
+            resize_mode=resize_mode,
         )
         mark_dirty(immediate=True)
         tag_redraw_all(context)
@@ -145,6 +146,9 @@ class TSS_OT_apply_trim_sync(bpy.types.Operator):
         n_resized = len(res.get("resized") or [])
         resize_part = f"适配 {n_resized} 个面尺寸，" if n_resized else ""
         msg = f"完成：{resize_part}新切 {res['new_cut_edges']} 条线，已贴齐 {res['mapped_faces']} 个面"
+        if resize_mode == "NONE" and "pending" not in res:
+            # Updating UVs and cutting strips is valid with both sizing options off.
+            msg = f"未调整模型尺寸。如需适配，请勾选适配方式后重试。{msg}"
         if res.get("warnings"):
             self.report({"WARNING"}, f"{msg} | 提示：{res['warnings'][0]}")
         else:

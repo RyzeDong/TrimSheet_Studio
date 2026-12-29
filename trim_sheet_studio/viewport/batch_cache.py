@@ -4,7 +4,7 @@ Thread-safe, debounced 3D GPU Batch Cache for Trim Sheet Studio.
 
 ARCHITECTURE GUARANTEE:
 - The 3D POST_VIEW draw callback NEVER accesses BMesh, NEVER compiles batches synchronously on rebuild
-  starvation, and keys caches by `(scene_ptr, obj_ptr, data_ptr, mode)` so cross-file loads never
+  starvation, and keys caches by scene, object, mesh, mode and transform so cross-file loads never
   display stale geometry or health banners.
 - Handles non-uniform scale normals via inverse-transpose normal matrix and concave polygons via
   `mathutils.geometry.tessellate_polygon`.
@@ -15,6 +15,7 @@ import time
 import bpy
 from mathutils import Vector, geometry as geom_utils
 
+from . import density_checker
 from ..schema.mesh_attrs import (
     ATTR_FACE_SHEET_ID,
     ATTR_FACE_REGION_ID,
@@ -29,7 +30,7 @@ from ..core.transaction import bmesh_view, normal_matrix
 from ..utils.uv_compat import get_builtin_gpu_shader, get_line_shader, tag_redraw_all
 
 _LOG = logging.getLogger(__name__)
-DEBOUNCE_SEC = 0.12
+DEBOUNCE_SEC = 0.06
 
 _CACHE = {
     "dirty": True,
@@ -44,7 +45,8 @@ _CACHE = {
     "non_quad_lines": [],
     "lock_lines": [],
     "structure_lines": [],
-    "issue_tris": [],
+    "checker": None,
+    "checker_shader": None,
     "issue_lines": [],
     "health_report": None,
     "health_obj_ptr": 0,
@@ -53,9 +55,19 @@ _CACHE = {
     "batch_non_quad": None,
     "batch_lock_lines": None,
     "batch_structure_lines": None,
-    "batch_issue_tris": None,
+    "batch_checker": None,
     "batch_issue_lines": None,
 }
+
+
+def overlays_enabled(props):
+    return props.show_id_overlay or props.show_cut_preview or props.show_health_overlay or props.show_density_checker
+
+
+def overlay_key(scene, obj):
+    # Geometry batches are in world space. Detect a transform even before the
+    # depsgraph callback, without accessing EditMesh from a draw handler.
+    return (scene.as_pointer(), obj.as_pointer(), obj.data.as_pointer(), obj.mode, obj.matrix_world.copy())
 
 
 def get_draw_cache():
@@ -76,7 +88,8 @@ def _clear_gpu_batches():
     _CACHE["batch_non_quad"] = None
     _CACHE["batch_lock_lines"] = None
     _CACHE["batch_structure_lines"] = None
-    _CACHE["batch_issue_tris"] = None
+    _CACHE["batch_checker"] = None
+    _CACHE["checker_shader"] = None
     _CACHE["batch_issue_lines"] = None
     _CACHE["gpu_dirty"] = False
 
@@ -87,7 +100,7 @@ def _clear_geometry_data():
     _CACHE["non_quad_lines"] = []
     _CACHE["lock_lines"] = []
     _CACHE["structure_lines"] = []
-    _CACHE["issue_tris"] = []
+    _CACHE["checker"] = None
     _CACHE["issue_lines"] = []
 
 
@@ -131,11 +144,17 @@ def ensure_gpu_batches_compiled():
             if _CACHE["structure_lines"]
             else None
         )
-        _CACHE["batch_issue_tris"] = (
-            batch_for_shader(fill_shader, "TRIS", {"pos": _CACHE["issue_tris"]})
-            if _CACHE["issue_tris"]
-            else None
-        )
+        _CACHE["batch_checker"] = None
+        if _CACHE["checker"]:
+            try:
+                if _CACHE["checker_shader"] is None:
+                    _CACHE["checker_shader"] = density_checker.create_shader()
+                _CACHE["batch_checker"] = batch_for_shader(
+                    _CACHE["checker_shader"], "TRIS", _CACHE["checker"]
+                )
+            except Exception:
+                # A driver failing to compile this optional shader must not hide diagnostics.
+                _LOG.exception("Trim density checker unavailable")
         _CACHE["batch_issue_lines"] = (
             batch_for_shader(line_shader, "LINES", {"pos": _CACHE["issue_lines"]})
             if _CACHE["issue_lines"]
@@ -163,6 +182,17 @@ def _subdivide_to_dashes(p0, p1, dash_len=0.06, gap_len=0.04):
         out.append(p0 + direction * end)
         pos += step
     return out
+
+
+def _issue_outline(points):
+    """Inset red dashes leave actual seam edges visible, even on a tiny corner."""
+    center = sum(points, Vector()) / len(points)
+    inset = [p.lerp(center, 0.095) for p in points]
+    for a, b in zip(inset, inset[1:] + inset[:1]):
+        count = max(3, min(32, round((b - a).length / 0.08)))
+        for i in range(count):
+            yield a.lerp(b, (i + 0.18) / count)
+            yield a.lerp(b, (i + 0.82) / count)
 
 
 def _triangulate_face_pts(off_pts):
@@ -205,18 +235,18 @@ def rebuild_cache_safe(context=None):
         _clear_gpu_batches()
         return _CACHE
 
-    if not (props.show_id_overlay or props.show_cut_preview or props.show_health_overlay):
+    if not overlays_enabled(props):
         _clear_geometry_data()
         _CACHE["health_report"] = None
         _CACHE["health_obj_ptr"] = 0
-        _CACHE["cache_key"] = (scene.as_pointer(), obj.as_pointer(), obj.data.as_pointer(), obj.mode)
+        _CACHE["cache_key"] = overlay_key(scene, obj)
         _CACHE["obj_name"] = obj.name
         _CACHE["mode"] = obj.mode
         _clear_gpu_batches()
         return _CACHE
 
     region_tris = {}
-    issue_tris = []
+    checker = None
     issue_lines = []
     cut_dashes = []
     non_quad_lines = []
@@ -274,6 +304,10 @@ def rebuild_cache_safe(context=None):
             region_layer = bm.faces.layers.int.get(ATTR_FACE_REGION_ID)
             lock_layer = bm.edges.layers.int.get(ATTR_EDGE_LOCK)
             struct_layer = bm.edges.layers.int.get(ATTR_EDGE_STRUCTURE)
+            if props.show_density_checker:
+                checker = density_checker.checker_triangles(
+                    bm, layout, sheet_layouts, props.target_uv_layer, mw, n_mat, flip_sign
+                )
             offset_id = 0.0018
             offset_warn = 0.0030
             region_maps = {}
@@ -332,10 +366,7 @@ def rebuild_cache_safe(context=None):
 
                     if is_issue:
                         off_pts = [p + fn_w * offset_warn for p in pts]
-                        issue_tris.extend(_triangulate_face_pts(off_pts))
-                        for k in range(len(off_pts)):
-                            issue_lines.append(off_pts[k])
-                            issue_lines.append(off_pts[(k + 1) % len(off_pts)])
+                        issue_lines.extend(_issue_outline(off_pts))
     except Exception as exc:
         _LOG.debug("Trim Sheet Studio overlay cache rebuild skipped: %s", exc)
         _clear_geometry_data()
@@ -347,7 +378,7 @@ def rebuild_cache_safe(context=None):
         _CACHE["mode"] = ""
         return _CACHE
 
-    _CACHE["cache_key"] = (scene.as_pointer(), obj.as_pointer(), obj.data.as_pointer(), obj.mode)
+    _CACHE["cache_key"] = overlay_key(scene, obj)
     _CACHE["obj_name"] = obj.name
     _CACHE["mode"] = obj.mode
     _CACHE["health_report"] = health
@@ -357,7 +388,7 @@ def rebuild_cache_safe(context=None):
     _CACHE["non_quad_lines"] = non_quad_lines
     _CACHE["lock_lines"] = lock_lines
     _CACHE["structure_lines"] = structure_lines
-    _CACHE["issue_tris"] = issue_tris
+    _CACHE["checker"] = checker
     _CACHE["issue_lines"] = issue_lines
     _CACHE["gpu_dirty"] = True
     return _CACHE

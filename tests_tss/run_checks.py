@@ -216,6 +216,7 @@ if not args.install_only:
             "test_v071_modeling_safety",
             "test_v072_editmode_integrity",
             "test_v073_quick_turn",
+            "test_v074_corner_overlay",
             "test_assets",
         ):
             run(path / name, name, TSS_SAMPLES_DIR=str(samples_dir))

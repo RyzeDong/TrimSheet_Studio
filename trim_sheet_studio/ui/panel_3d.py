@@ -118,9 +118,10 @@ class TSS_PT_main_3d(bpy.types.Panel):
 
         # High-frequency visual & cleanup helpers
         row_aux = box_act.row(align=True)
-        row_aux.operator("tss.clear_autocuts", text="撤回切线", icon="LOOP_BACK")
-        row_aux.prop(props, "show_id_overlay", text="彩色视图", toggle=True, icon="HIDE_OFF")
-        row_aux.prop(props, "show_cut_preview", text="绿线预览", toggle=True, icon="OUTLINER_OB_LIGHTPROBE")
+        row_aux.operator("tss.clear_autocuts", text="撤回切线")
+        row_aux.prop(props, "show_id_overlay", text="彩色", toggle=True)
+        row_aux.prop(props, "show_density_checker", text="棋盘", toggle=True, icon="TEXTURE")
+        row_aux.prop(props, "show_cut_preview", text="绿线", toggle=True)
 
         # Compact UV Orientation & Clear Tag row
         row_ori = box_act.row(align=True)

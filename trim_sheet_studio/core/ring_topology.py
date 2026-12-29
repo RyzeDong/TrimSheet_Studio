@@ -13,7 +13,7 @@ Key invariants:
 
 from mathutils import Vector
 
-from ..schema.mesh_attrs import decode_orient
+from ..schema.mesh_attrs import ATTR_FACE_REGION_ID, ATTR_FACE_SHEET_ID, decode_orient
 from .transaction import normal_matrix
 from .period_math import (  # re-exported for backward compatibility
     get_face_cut_period,
@@ -331,3 +331,65 @@ def trace_quad_ring(start_face, axis, matrix_world, orient_layer=None):
         "hit_non_quad": hit_non_quad,
         "invalid_topology": invalid_topology,
     }
+
+
+def _is_square_corner(face, pivot, linear):
+    # A rectangular grid also has square faces with two neighbours. Its
+    # interior vertex has a fourth coplanar face where a turn has a gap.
+    if len(pivot.link_faces) != 3:
+        return False
+    edges = [linear @ (e.verts[0].co - e.verts[1].co) for e in face.edges]
+    width = edges[0].length
+    tol = max(1e-5, width * 1e-4)
+    return (
+        width > tol
+        and abs(edges[0].dot(edges[1])) <= tol * width
+        and all(abs(edge.length - width) <= tol for edge in edges[1:])
+    )
+
+
+def square_turn_strips(scope, layers, mw):
+    """Find planar strips containing a square turn, including unmarked 0.7.3 meshes.
+
+    Inspect neighbours even for a single-face repair. Never expand the write
+    scope. Opposite shared edges continue a strip, adjacent ones must turn.
+    """
+    sheet = layers[ATTR_FACE_SHEET_ID]
+    region = layers[ATTR_FACE_REGION_ID]
+    linear = mw.to_3x3()
+    visited = set()
+    turns = set()
+    for seed in scope:
+        if seed in visited:
+            continue
+        binding = (seed[sheet], seed[region])
+        stack = [seed]
+        members = set()
+        has_turn = False
+        while stack:
+            face = stack.pop()
+            if face in visited:
+                continue
+            visited.add(face)
+            links = {}
+            for edge in face.edges:
+                if not edge.is_contiguous:
+                    continue
+                other = next(f for f in edge.link_faces if f != face)
+                if (len(other.verts) == 4 and (other[sheet], other[region]) == binding
+                        and face.normal.dot(other.normal) > 0.99999):
+                    links[edge] = other
+            if not links or len(links) > 2:
+                continue
+            if len(links) == 2:
+                a, b = links
+                pivot = next((v for v in a.verts if v in b.verts), None)
+                if pivot is not None:
+                    if not _is_square_corner(face, pivot, linear):
+                        continue
+                    has_turn = True
+            members.add(face)
+            stack.extend(links.values())
+        if has_turn:
+            turns.update(members & scope)
+    return turns

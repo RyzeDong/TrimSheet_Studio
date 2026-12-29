@@ -1227,6 +1227,14 @@ def turn_trim_strip(
                         closure = None
                     if not closure and closure_mode == "CLOSE":
                         return {"ok": False, "error": "找不到对齐的矩形起边，请检查转折方向、带宽及两条对边的外沿总长"}
+                # A rotated object's default world-aligned frame can run across
+                # the strip. The selected tip defines its width unambiguously.
+                orient = layers[ATTR_FACE_ORIENT]
+                if src_face[orient] == 0 and tile_mode in {"TILE_U", "TILE_V"}:
+                    frame = get_quad_frame(src_face, mw, 0)
+                    along_u = e_end in frame["edges"][::2]
+                    if along_u == (tile_mode == "TILE_U"):
+                        src_face[orient] = encode_orient(1)
                 built = _build_turn_inset_square(
                     bm, src_face, v_p0_c, v_p1_c, e_side_p0, e_side_p1, len_p0, len_p1, plan, layers, closure
                 )
