@@ -201,7 +201,7 @@ def check_object_trim_health(
 
             if len(f.verts) == 4:
                 orient = int(f[orient_layer]) if orient_layer is not None else 0
-                frame = get_quad_frame(f, mw, orient)
+                frame = get_quad_frame(f, mw, orient, rim_layer=rim_layer)
                 if frame is not None:
                     # Check 1: Snapshot stretch drift (after vertex drag)
                     drifted = False

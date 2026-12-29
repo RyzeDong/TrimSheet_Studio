@@ -51,7 +51,7 @@ from .modeling_preflight import (
     validate_faces_layouts,
     verify_post_build_integrity,
 )
-from .quad_slicer import stage_sync, _find_dissolvable_autocut_edges
+from .quad_slicer import stage_sync, _find_dissolvable_autocut_edges, dissolve_autocut_edges_in_bm
 from .ring_topology import get_quad_frame
 from .transaction import draft, commit_group, material_slot, metric_matrix, unit_scale
 from .trim_modeling_math import (
@@ -1109,6 +1109,37 @@ def _build_turn_direct(bm, src_face, v_p0_c, v_p1_c, e_side_p0, e_side_p1, min_s
     }
 
 
+def prepare_turn_end(bm, edge, layers):
+    # Only the terminal run may have been dragged back across a periodic cut.
+    # Do not dissolve cuts continuing through a neighbouring strip or shell.
+    face = edge.link_faces[0]
+    cut = layers[ATTR_EDGE_AUTOCUT]
+    if not any(e[cut] for e in face.edges):
+        return face
+    edges, scope = _find_dissolvable_autocut_edges(bm, layers, [face])
+    if not edges or any(f.hide or len(f.verts) != 4 or f[layers[ATTR_FACE_RIM]] for f in scope):
+        return face
+    # Require a single straight chain, including in the folded-back case.
+    eligible = set(edges)
+    current, entry = face, edge
+    while eligible:
+        cross = next(e for e in current.edges if not any(v in entry.verts for v in e.verts))
+        if cross not in eligible or any(not e.is_boundary for e in current.edges if e not in (entry, cross)):
+            return face
+        if any(len(v.link_edges) != 3 or not v.is_boundary for v in cross.verts):
+            return face
+        eligible.remove(cross)
+        current = next(f for f in cross.link_faces if f != current)
+        entry = cross
+    if any(not e.is_boundary and any(v in entry.verts for v in e.verts) for e in current.edges if e != entry):
+        return face
+    dissolve_autocut_edges_in_bm(bm, layers, [face])
+    bm.normal_update()
+    if not edge.is_valid or not edge.is_boundary or len(edge.link_faces[0].verts) != 4:
+        raise ValueError("无法安全整理末端切线，已保留原网格")
+    return edge.link_faces[0]
+
+
 def turn_trim_strip(
     obj,
     layout=None,
@@ -1120,6 +1151,7 @@ def turn_trim_strip(
     fold_angle_deg=90.0,
     include_corner=True,
     closure_mode="AUTO",
+    interactive=False,
     region_id=0,
     image=None,
     uv_layer_name="",
@@ -1161,6 +1193,8 @@ def turn_trim_strip(
             e_end, src_face, sel_err = _select_turn_boundary_edge(bm)
             if sel_err:
                 return {"ok": False, "error": sel_err}
+            if interactive and turn_style == "SQUARE_CORNER" and corner_placement == "INSET":
+                src_face = prepare_turn_end(bm, e_end, layers)
             lay_err = validate_faces_layouts([src_face], layers, layout, sheets)
             if lay_err:
                 return {"ok": False, "error": lay_err}
@@ -1223,11 +1257,20 @@ def turn_trim_strip(
             closure = None
             if plan["requires_inset_cut"]:
                 if closure_mode != "OPEN":
-                    closure = find_turn_closure(src_face, e_end, plan, mw, layers)
-                    if closure and closure_mode == "AUTO" and plan["straight_m"] + 1e-5 < closure["gap"]:
-                        closure = None
+                    snap = min(.001, .01 * plan["width_m"]) if interactive else 0.0
+                    closure = find_turn_closure(src_face, e_end, plan, mw, layers, snap=snap)
                     if not closure and closure_mode == "CLOSE":
                         return {"ok": False, "error": "找不到对齐的矩形起边，请检查转折方向、带宽及两条对边的外沿总长"}
+                    if closure and closure["offset"].length > 1e-5:
+                        shift = linear.inverted() @ closure["offset"]
+                        if min(len_p0, len_p1) + closure["offset"].dot(side0.normalized()) <= plan["width_m"]:
+                            return {"ok": False, "error": "末段过短，请先对齐端边"}
+                        for v in e_end.verts:
+                            v.co += shift
+                        len_p0 = (linear @ (v_p0_c.co - e_side_p0.other_vert(v_p0_c).co)).length
+                        len_p1 = (linear @ (v_p1_c.co - e_side_p1.other_vert(v_p1_c).co)).length
+                    if closure and closure_mode == "AUTO" and plan["straight_m"] + max(1e-5, snap) < closure["gap"]:
+                        closure = None
                 # A rotated object's default world-aligned frame can run across
                 # the strip. The selected tip defines its width unambiguously.
                 orient = layers[ATTR_FACE_ORIENT]
@@ -1271,7 +1314,10 @@ def turn_trim_strip(
 
             sync_targets = []
             seen_sync = set()
-            for f in list(modified_faces) + list(created_faces):
+            # Include the entire verified rectangle so the period starts at the
+            # same corner as a later whole-frame update, including both caps.
+            path = closure["path"] if closure else ()
+            for f in list(modified_faces) + list(created_faces) + list(path):
                 if f.is_valid and int(f[layers[ATTR_FACE_REGION_ID]]) > 0 and f not in seen_sync:
                     seen_sync.add(f)
                     sync_targets.append(f)
@@ -1293,7 +1339,7 @@ def turn_trim_strip(
                     anchor_mode=anchor_mode,
                     strip_scale_mode=strip_scale_mode,
                     keep_uv_in_01=keep_uv_in_01,
-                    dissolve=False,
+                    dissolve=bool(closure),
                     sheet_layouts=sheets,
                 )
 

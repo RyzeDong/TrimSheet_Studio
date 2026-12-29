@@ -219,6 +219,7 @@ if not args.install_only:
             "test_v074_corner_overlay",
             "test_v075_continuity",
             "test_v076_solid_rim",
+            "test_v077_quick_edit",
             "test_assets",
         ):
             run(path / name, name, TSS_SAMPLES_DIR=str(samples_dir))
@@ -227,6 +228,7 @@ if not args.install_only:
         if args.gui:
             run(path / "test_uv_transform_gui", "test_uv_transform_gui", gui=True)
             run(path / "test_quick_turn_gui", "test_quick_turn_gui", gui=True)
+            run(path / "test_quick_edit_gui", "test_quick_edit_gui", gui=True)
             run(path / "test_gui", "test_gui", gui=True, TSS_SAMPLES_DIR=str(samples_dir))
             run(
                 path / "test_mapping_gui",

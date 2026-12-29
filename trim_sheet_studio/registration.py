@@ -16,6 +16,7 @@ from .operators import (
     uv_canvas_ops,
     sheet_ops,
     modeling_ops,
+    quick_edit,
 )
 from .ui import panel_3d, panel_uv
 from .utils.uv_compat import tag_redraw_all
@@ -35,6 +36,7 @@ ALL_CLASSES = (
     *uv_canvas_ops.CLASSES,
     *sheet_ops.CLASSES,
     *modeling_ops.CLASSES,
+    *quick_edit.CLASSES,
     *panel_3d.CLASSES,
     *panel_uv.CLASSES,
 )
@@ -55,6 +57,7 @@ def _on_policy_published(scene, img, _changed, _result):
 @bpy.app.handlers.persistent
 def _on_load_pre(_dummy=None):
     """Reset all transient runtime caches and modal states across .blend file loads."""
+    quick_edit.reset()
     clear_pending()
     clear_layout_cache()
     reset_cache()
@@ -69,6 +72,10 @@ def _register_keymaps():
     addon_kc = getattr(kc, "addon", None) if kc else None
     if addon_kc is None:
         return
+
+    mesh = addon_kc.keymaps.new(name="Mesh", space_type="EMPTY")
+    for key in ("E", "ESC"):
+        _ADDON_KEYMAPS.append((mesh, mesh.keymap_items.new("tss.quick_key", key, "PRESS", head=True)))
 
     km = addon_kc.keymaps.new(name="3D View Generic", space_type="VIEW_3D")
     kmi_click = km.keymap_items.new("tss.dock_map_click", "LEFTMOUSE", "PRESS")
@@ -101,6 +108,9 @@ def register():
     for cls in ALL_CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.tss_settings = bpy.props.PointerProperty(type=TSS_Settings)
+    bpy.types.WindowManager.tss_end_length = bpy.props.FloatProperty(
+        name="外沿总长", subtype="DISTANCE", default=1.0, min=.0001, precision=3, options={"SKIP_SAVE"})
+    bpy.types.VIEW3D_HT_header.prepend(panel_3d.draw_quick_mode)
     _register_keymaps()
     register_post_publish_hook(_on_policy_published)
 
@@ -119,6 +129,10 @@ def register():
 
 def unregister():
     global _IS_REGISTERED
+    bpy.types.VIEW3D_HT_header.remove(panel_3d.draw_quick_mode)
+    quick_edit.reset(restore=True)
+    if hasattr(bpy.types.WindowManager, "tss_end_length"):
+        del bpy.types.WindowManager.tss_end_length
     unregister_picker_overlay()
     unregister_uv_overlay()
     unregister_3d_overlay()

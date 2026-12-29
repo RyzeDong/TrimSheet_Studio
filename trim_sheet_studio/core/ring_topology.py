@@ -28,7 +28,7 @@ from .period_math import (  # re-exported for backward compatibility
 # Local Quad Frame (world-consistent U+ right, V+ up + user orientation memory)
 # ---------------------------------------------------------------------------
 
-def get_quad_frame(face, matrix_world, orient_mask=0):
+def get_quad_frame(face, matrix_world, orient_mask=0, *, rim_layer=None):
     """
     Compute oriented corners & edges of a quad BMFace in world space.
     Returns dict:
@@ -107,8 +107,18 @@ def get_quad_frame(face, matrix_world, orient_mask=0):
     len_left = vec_l.length
     len_right = vec_r.length
 
+    # A solidified tube end consists of trapezoids between two rims.
+    # Rectify along the mean chord, preserving each shared radial edge.
+    # Ordinary architectural miters must retain their projected coordinates.
     miter = None
-    if len_bottom > 1e-6 and len_top > 1e-6 and len_left > 1e-6 and len_right > 1e-6:
+    rim_strip = False
+    if rim_layer is not None and face[rim_layer]:
+        def joins_rim(edge):
+            return any(other != face and other[rim_layer] == face[rim_layer]
+                       and other.normal.dot(face.normal) > 0.99999 for other in edge.link_faces)
+        rim_strip = ((joins_rim(e_left) and joins_rim(e_right))
+                     or (joins_rim(e_top) and joins_rim(e_bottom)))
+    if not rim_strip and len_bottom > 1e-6 and len_top > 1e-6 and len_left > 1e-6 and len_right > 1e-6:
         par_u = (vec_b / len_bottom).dot(vec_t / len_top) > 0.995
         par_v = (vec_l / len_left).dot(vec_r / len_right) > 0.995
         try_u = par_u and (not par_v or max(len_bottom, len_top) >= max(len_left, len_right))

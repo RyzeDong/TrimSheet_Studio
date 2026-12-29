@@ -5,7 +5,7 @@ import bmesh
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty
 
-from . import evaluated_active_object
+from . import evaluated_active_object, quick_edit
 from ..core.layout_service import get_layout
 from ..core.modeling_preflight import (
     count_mesh_instances,
@@ -247,7 +247,7 @@ class TSS_OT_create_trim_frame(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class TSS_OT_trim_bevel(bpy.types.Operator):
+class TSS_OT_trim_bevel(quick_edit.QuickParameters, bpy.types.Operator):
     bl_idname = "tss.trim_bevel"
     bl_label = "Trim 倒角"
     bl_description = "在编辑模式下对选中边执行世界空间精确倒角：宽度可自动吸附当前区块带宽，新倒角面匹配 UV，需按周期切线时使用“更新模型与UV”"
@@ -292,7 +292,7 @@ class TSS_OT_trim_bevel(bpy.types.Operator):
         try:
             layout = get_layout(scene=context.scene)
         except ValueError as exc:
-            self.report({"WARNING"}, str(exc))
+            quick_edit.report(self, context, {"WARNING"}, str(exc))
             return {"CANCELLED"}
 
         detached, affected, orig_data = detach_linked_mesh_if_requested(obj, self.make_single_user)
@@ -317,19 +317,19 @@ class TSS_OT_trim_bevel(bpy.types.Operator):
         if not res.get("ok"):
             if detached:
                 restore_linked_mesh_copy(obj, orig_data)
-            self.report({"WARNING"}, res.get("error", "Trim 倒角失败"))
+            quick_edit.report(self, context, {"WARNING"}, res.get("error", "Trim 倒角失败"))
             return {"CANCELLED"}
 
         _finish_modeling(context, obj)
         inst_txt = _format_instance_suffix(detached, affected)
         if res.get("clamped"):
             lo, hi = res.get("actual_width_range_m", [res["width_m"], res["width_m"]])
-            self.report(
+            quick_edit.report(self, context,
                 {"WARNING"},
                 f"已完成 Trim 倒角：新增 {res['bevel_faces']} 面（目标 {res['width_m']*100:g}cm，受相邻几何限制已夹紧至 {lo*100:g}~{hi*100:g}cm，分区 #{res['region_id']}{inst_txt}）",
             )
         else:
-            self.report(
+            quick_edit.report(self, context,
                 {"INFO"},
                 f"已完成 Trim 倒角：新增 {res['bevel_faces']} 个面（宽 {res['width_m']*100:g}cm，分区 #{res['region_id']}{inst_txt}）",
             )
@@ -432,14 +432,14 @@ class TSS_OT_mirror_trim(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class TSS_OT_strip_turn(bpy.types.Operator):
+class TSS_OT_strip_turn(quick_edit.QuickParameters, bpy.types.Operator):
     bl_idname = "tss.strip_turn"
     bl_label = "快速转折"
     bl_description = "选中条带端边转折。默认按外沿总长内切方角，回到矩形起边时自动闭合。F9 可调整尺寸、方向和收口方式"
     bl_options = {"REGISTER", "UNDO"}
 
     length_m: FloatProperty(
-        name="延伸长度",
+        name="转折长度",
         description="勾选“长度包含拐角”时，从转角最外沿量到新端边。否则只量新增直段",
         default=1.0,
         min=0.02,
@@ -508,7 +508,7 @@ class TSS_OT_strip_turn(bpy.types.Operator):
         inset = self.turn_style == "SQUARE_CORNER" and self.corner_placement == "INSET"
         length = col.row()
         length.enabled = not (inset and self.closure_mode == "CLOSE")
-        length.prop(self, "length_m", text="外沿总长" if inset and self.include_corner else "延伸长度")
+        length.prop(self, "length_m", text="转折长度（含拐角）" if inset and self.include_corner else "直段长度")
         row_dir = col.row(align=True)
         row_dir.prop(self, "turn_direction", expand=True)
         col.prop(self, "turn_style")
@@ -523,7 +523,7 @@ class TSS_OT_strip_turn(bpy.types.Operator):
             sizing.prop(self, "include_corner")
             col.prop(self, "closure_mode")
             if self.closed_length_m:
-                col.label(text=f"已闭合 · 实际外沿 {self.closed_length_m:g} m", icon="CHECKMARK")
+                col.label(text=f"已闭合 · 含两端拐角 {self.closed_length_m:g} m", icon="CHECKMARK")
         _draw_linked_mesh_notice(col, context, self)
 
     def execute(self, context):
@@ -531,7 +531,7 @@ class TSS_OT_strip_turn(bpy.types.Operator):
         props = context.scene.tss_settings
         lay_res = resolve_modeling_layout(context.scene, obj)
         if not lay_res.get("ok"):
-            self.report({"WARNING"}, lay_res.get("error", "贴图布局不可读"))
+            quick_edit.report(self, context, {"WARNING"}, lay_res.get("error", "贴图布局不可读"))
             return {"CANCELLED"}
         layout = lay_res["layout"]
         has_trim = lay_res["has_trim"]
@@ -544,6 +544,7 @@ class TSS_OT_strip_turn(bpy.types.Operator):
             length_m=self.length_m if self.properties.is_property_set("length_m") else None,
             include_corner=self.include_corner,
             closure_mode=self.closure_mode,
+            interactive=quick_edit.active_tool(context) == "strip_turn",
             turn_direction=self.turn_direction,
             turn_style=self.turn_style,
             corner_placement=self.corner_placement,
@@ -562,10 +563,11 @@ class TSS_OT_strip_turn(bpy.types.Operator):
                 restore_linked_mesh_copy(obj, orig_data)
             if res.get("conflict_edge_indices"):
                 _highlight_conflict_edges_in_edit_mode(context, obj, res["conflict_edge_indices"])
-            self.report({"WARNING"}, res.get("error", "快速转折失败"))
+            quick_edit.report(self, context, {"WARNING"}, res.get("error", "快速转折失败"))
             return {"CANCELLED"}
 
         _finish_modeling(context, obj)
+        quick_edit.record_turn(context, self, res)
         self.closed_length_m = res["outer_length_m"] if res["closed"] else 0
         if not self.properties.is_property_set("length_m") or self.closure_mode == "CLOSE":
             self.length_m = res["length_m"]
@@ -576,11 +578,11 @@ class TSS_OT_strip_turn(bpy.types.Operator):
             details = f"已闭合，外沿 {res['outer_length_m']:g} m，已选中接缝"
         else:
             details = f"新增直段 {res['straight_m']:g} m，已选中新端边可继续转折"
-        self.report({"INFO"}, f"快速转折（{place_txt}，带宽 {res['width_m']:g} m，{details}，{uv_txt}{inst_txt}）")
+        quick_edit.report(self, context, {"INFO"}, f"快速转折（{place_txt}，带宽 {res['width_m']:g} m，{details}，{uv_txt}{inst_txt}）")
         return {"FINISHED"}
 
 
-class TSS_OT_strip_to_tube(bpy.types.Operator):
+class TSS_OT_strip_to_tube(quick_edit.QuickParameters, bpy.types.Operator):
     bl_idname = "tss.strip_to_tube"
     bl_label = "卷成圆管"
     bl_description = "把平面矩形贴图条带就地卷成 1:1 等像素密度的闭合圆管/圆柱（多根独立条带分别成管不合并，左下角浮窗可调分段、整圈数与封口）"
@@ -635,7 +637,7 @@ class TSS_OT_strip_to_tube(bpy.types.Operator):
         props = context.scene.tss_settings
         lay_res = resolve_modeling_layout(context.scene, obj)
         if not lay_res.get("ok"):
-            self.report({"WARNING"}, lay_res.get("error", "贴图布局不可读"))
+            quick_edit.report(self, context, {"WARNING"}, lay_res.get("error", "贴图布局不可读"))
             return {"CANCELLED"}
         layout = lay_res["layout"]
         has_trim = lay_res["has_trim"]
@@ -663,7 +665,7 @@ class TSS_OT_strip_to_tube(bpy.types.Operator):
         if not res.get("ok"):
             if detached:
                 restore_linked_mesh_copy(obj, orig_data)
-            self.report({"WARNING"}, res.get("error", "卷成圆管失败"))
+            quick_edit.report(self, context, {"WARNING"}, res.get("error", "卷成圆管失败"))
             return {"CANCELLED"}
 
         _finish_modeling(context, obj)
@@ -674,7 +676,7 @@ class TSS_OT_strip_to_tube(bpy.types.Operator):
             msg = f"已独立卷成 {tube_cnt} 根 {res['segments']} 段圆管（首根直径 {res['diameter_m']*100:.1f}cm，长 {res['axial_length_m']:g}m，{uv_txt}{inst_txt}）"
         else:
             msg = f"已卷成 {res['segments']} 段圆管（直径 {res['diameter_m']*100:.1f}cm，长 {res['axial_length_m']:g}m，{uv_txt}{inst_txt}）"
-        self.report({"INFO"}, msg)
+        quick_edit.report(self, context, {"INFO"}, msg)
         return {"FINISHED"}
 
 
@@ -717,16 +719,16 @@ class TSS_OT_select_rim(bpy.types.Operator):
         indices = [i for i, f in enumerate(bm.faces) if not f.hide and (not scope or f in scope)
                    and (f[rim] in roles if rim else f in legacy and self.part == "ALL")]
         if not indices:
-            self.report({"WARNING"}, "未找到对应侧壁。旧版闭合框请使用“选中侧壁”选择整圈")
+            quick_edit.report(self, context, {"WARNING"}, "未找到对应侧壁。旧版闭合框请使用“选中侧壁”选择整圈")
             return {"CANCELLED"}
         select_faces_by_indices(obj, indices)
         mark_dirty(immediate=True)
         tag_redraw_all(context)
-        self.report({"INFO"}, f"已选中 {len(indices)} 个侧壁面，请点击贴图区块替换")
+        quick_edit.report(self, context, {"INFO"}, f"已选中 {len(indices)} 个侧壁面，请点击贴图区块替换")
         return {"FINISHED"}
 
 
-class TSS_OT_trim_solidify(bpy.types.Operator):
+class TSS_OT_trim_solidify(quick_edit.QuickParameters, bpy.types.Operator):
     bl_idname = "tss.trim_solidify"
     bl_label = "增加厚度"
     bl_description = "给平面条带、折弯面片或框结构一键增加等厚实体（默认外/内圈厚度一致、背面封口开启，左下角浮窗可分开调厚、选侧面带并自动匹配 UV）。需按周期切线时使用“更新模型与UV”"
@@ -825,7 +827,7 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
         props = context.scene.tss_settings
         lay_res = resolve_modeling_layout(context.scene, obj)
         if not lay_res.get("ok"):
-            self.report({"WARNING"}, lay_res.get("error", "贴图布局不可读"))
+            quick_edit.report(self, context, {"WARNING"}, lay_res.get("error", "贴图布局不可读"))
             return {"CANCELLED"}
         layout = lay_res["layout"]
         has_trim = lay_res["has_trim"]
@@ -858,7 +860,7 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
                 restore_linked_mesh_copy(obj, orig_data)
             if res.get("conflict_edge_indices"):
                 _highlight_conflict_edges_in_edit_mode(context, obj, res["conflict_edge_indices"])
-            self.report({"WARNING"}, res.get("error", "增加厚度失败"))
+            quick_edit.report(self, context, {"WARNING"}, res.get("error", "增加厚度失败"))
             return {"CANCELLED"}
 
         _finish_modeling(context, obj)
@@ -877,7 +879,7 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
         extra_parts.append(hints[0] if hints else _format_uv_status(res.get("mapped_uv"), has_trim, label="UV 已映射"))
         extra_txt = "，".join(extra_parts)
         inst_txt = _format_instance_suffix(detached, affected)
-        self.report(
+        quick_edit.report(self, context,
             {"WARNING"} if hints else {"INFO"},
             f"已增加厚度（{thick_txt}，{back_txt}，新增 {res['rim_faces']} 侧壁面 + {res['back_faces']} 背面，{extra_txt}{inst_txt}）",
         )

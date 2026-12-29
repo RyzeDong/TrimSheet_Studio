@@ -149,7 +149,7 @@ def validate_faces_layouts(faces, layers, layout, sheets):
     return ""
 
 
-def find_turn_closure(face, entry, plan, mw, layers):
+def find_turn_closure(face, entry, plan, mw, layers, *, attached=None, snap=0.0):
     """Trace a simple rectangular U backwards, including any straight UV subdivisions."""
     width = plan["width_m"]
     tol = max(1e-5, width * 1e-5)
@@ -181,7 +181,7 @@ def find_turn_closure(face, entry, plan, mw, layers):
                 or (linear @ (d.co - b.co) - step).length > tol):
             return None
 
-        onward = [e for e in face.edges if e != entry and not e.is_boundary]
+        onward = [e for e in face.edges if e != entry and e != attached and not e.is_boundary]
         if not onward:
             if leg != 2 or depth < width - tol or any(len(v.link_edges) != 2 for v in (c, d)):
                 return None
@@ -189,10 +189,12 @@ def find_turn_closure(face, entry, plan, mw, layers):
             near, far = sorted((c, d), key=lambda v: (linear @ (v.co - origin)).dot(turn))
             delta = linear @ (near.co - origin) - Vector(plan["inset_edge_points"][1])
             gap = delta.dot(turn)
-            if (gap <= tol or (delta - gap * turn).length > tol
+            offset = delta - gap * turn
+            if (gap <= tol or offset.length > max(tol, snap)
+                    or (offset - offset.dot(fwd) * fwd).length > tol
                     or (linear @ (far.co - near.co) - width * turn).length > tol):
                 return None
-            return {"face": face, "near": near, "far": far, "depth": depth, "gap": gap}
+            return {"face": face, "near": near, "far": far, "depth": depth, "gap": gap, "path": seen, "offset": offset}
         if len(onward) != 1 or not onward[0].is_contiguous:
             return None
         exit_edge = onward[0]

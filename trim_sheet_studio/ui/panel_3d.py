@@ -8,9 +8,11 @@
 """
 
 import bpy
+import unicodedata
 
 from ..core.layout_service import get_layout, list_trim_sheet_images
 from ..core.placement import pending
+from ..operators.quick_edit import TOOLS, active_tool, feedback, settings_operator
 from ..utils.uv_compat import get_scene_conflicts
 from ..viewport.batch_cache import get_cached_health_report
 from ..viewport.overlay_picker_3d import mark_dock_panel_visible, get_dock_map_rects
@@ -180,6 +182,13 @@ class TSS_PT_main_3d(bpy.types.Panel):
             spacer_col.label(text="")
 
 
+def draw_quick_mode(self, context):
+    tool = active_tool(context)
+    if tool:
+        label = next(t[1] for t in TOOLS if t[0] == tool)
+        self.layout.operator("tss.quick_mode", text=label, icon="X").tool = "EXIT"
+
+
 class TSS_PT_modeling_3d(bpy.types.Panel):
     """Ultra-clean 4-button Quick Modeling sub-panel strictly below the docked Trim Map."""
 
@@ -194,24 +203,73 @@ class TSS_PT_modeling_3d(bpy.types.Panel):
     def draw(self, _context):
         ui = self.layout
         col = ui.column(align=True)
-        row1 = col.row(align=True)
-        row1.scale_y = 1.25
-        row1.operator("tss.strip_turn", text="快速转折", icon="CURVE_PATH")
-        row1.operator("tss.strip_to_tube", text="卷成圆管", icon="MESH_CYLINDER")
+        tool = active_tool(_context)
+        grid = col.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        grid.scale_y = 1.25
+        for key, label, hint, icon in TOOLS:
+            grid.operator("tss.quick_mode", text=label, icon=icon, depress=key == tool).tool = key
 
-        row2 = col.row(align=True)
-        row2.scale_y = 1.25
-        row2.operator("tss.trim_solidify", text="增加厚度", icon="MOD_SOLIDIFY")
-        row2.operator("tss.trim_bevel", text="Trim 倒角", icon="MOD_BEVEL")
-        if _context.mode == "EDIT_MESH":
+
+
+def _message_lines(message, width):
+    line, used = "", 0
+    for ch in message:
+        size = 2 if unicodedata.east_asian_width(ch) in "WFA" else 1
+        if used + size > width or ch == "\n":
+            yield line
+            line, used = "", 0
+        if ch != "\n":
+            line += ch
+            used += size
+    if line:
+        yield line
+
+
+class TSS_PT_quick_action(bpy.types.Panel):
+    bl_label = "操作"
+    bl_idname = "TSS_PT_quick_action"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Trim 贴图"
+    bl_order = 2
+
+    @classmethod
+    def poll(cls, context):
+        return bool(active_tool(context))
+
+    def draw_header(self, context):
+        self.layout.label(text=next(t[1] for t in TOOLS if t[0] == active_tool(context)))
+
+    def draw(self, context):
+        tool = active_tool(context)
+        label = {"strip_turn": "转折", "strip_to_tube": "变圆管",
+                 "trim_solidify": "加厚度", "trim_bevel": "倒角"}[tool]
+        col = self.layout.column(align=True)
+        col.scale_y = 1.0
+        col.operator("tss." + tool, text=f"执行<{label}>", icon="PLAY")
+        settings = settings_operator(context)
+        button = col.operator(settings, text="参数设置", icon="PREFERENCES")
+        if settings == "tss." + tool:
+            button.show_settings = True
+        if tool == "trim_solidify":
             row = col.row(align=True)
-            row.operator("tss.select_rim", text="选中侧壁", icon="FACESEL").part = "ALL"
+            row.operator("tss.select_rim", text="选中侧壁").part = "ALL"
             row.operator("tss.select_rim", text="外圈").part = "OUTER"
             row.operator("tss.select_rim", text="内圈").part = "INNER"
+        col.operator("tss.quick_mode", text="退出操作", icon="X").tool = "EXIT"
+        message, error = feedback(context)
+        box = self.layout.box().column(align=True)
+        box.alert = error
+        box.scale_y = .92
+        width = max(12, int(context.region.width / context.preferences.system.ui_scale / 7) - 10)
+        for i, line in enumerate(_message_lines(message or "等待执行", width)):
+            icon = ("ERROR" if error else "CHECKMARK" if message else "INFO") if not i else "BLANK1"
+            box.label(text=line, icon=icon)
 
 
 CLASSES = (
     TSS_MT_assembly,
     TSS_PT_main_3d,
     TSS_PT_modeling_3d,
+    TSS_PT_quick_action,
 )

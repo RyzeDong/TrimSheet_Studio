@@ -463,7 +463,7 @@ def _tile(f, layers, mw, layout, sheets, region_maps, mode, anchor, repeat, keep
     reg = rmap.get(rid) if rid else None
     if rid and not reg:
         raise ValueError(f"图组或区块引用失效 {sid}/{rid}")
-    fr = get_quad_frame(f, mw, f[layers[ATTR_FACE_ORIENT]])
+    fr = get_quad_frame(f, mw, f[layers[ATTR_FACE_ORIENT]], rim_layer=layers[ATTR_FACE_RIM])
     if not fr or min(fr["len_u"], fr["len_v"]) < 1e-6:
         raise ValueError("需要有效的四边面")
     rules = reg.get("rules", {}) if reg else {}
@@ -582,7 +582,7 @@ def _build_tube_cross_rings(
                 or nf[zone_layer] in offset_zones
             ):
                 return None
-            nf_fr = get_quad_frame(nf, mw, nf[orient_layer])
+            nf_fr = get_quad_frame(nf, mw, nf[orient_layer], rim_layer=layers[ATTR_FACE_RIM])
             if nf_fr is None:
                 return None
             ne, na, nb = _edge_spec(nf_fr, in_side)
@@ -600,7 +600,7 @@ def _build_tube_cross_rings(
         for seed in ordered_seeds:
             if seed in visited or not seed.is_valid:
                 continue
-            seed_fr = get_quad_frame(seed, mw, seed[orient_layer])
+            seed_fr = get_quad_frame(seed, mw, seed[orient_layer], rim_layer=layers[ATTR_FACE_RIM])
             seed_key = _ring_key(seed, seed_fr)
             if seed_key is None:
                 continue
@@ -765,7 +765,7 @@ def _build_continuous_strips(
                 return None
             if decode_orient(f[orient_layer])[1:] != decode_orient(other[orient_layer])[1:]:
                 return None
-            adjacent = get_quad_frame(other, mw, other[orient_layer])
+            adjacent = get_quad_frame(other, mw, other[orient_layer], rim_layer=layers[ATTR_FACE_RIM])
             if _edge_spec(adjacent, "entry" if side == "exit" else "exit") != (edge, a, b):
                 return None
             layer = uv_for_face(other)
@@ -827,7 +827,7 @@ def _build_continuous_strips(
                 return None
             if cur[rim_layer] != nf[rim_layer]:
                 return None
-            nf_fr = get_quad_frame(nf, mw, nf[orient_layer])
+            nf_fr = get_quad_frame(nf, mw, nf[orient_layer], rim_layer=layers[ATTR_FACE_RIM])
             if nf_fr is not None:
                 ne, na, nb = _edge_spec(nf_fr, in_side)
                 if ne == e_shared and na == v_a and nb == v_b and _strip_key(nf, nf_fr) == cur_key:
@@ -856,7 +856,7 @@ def _build_continuous_strips(
         for seed in ordered_seeds:
             if seed in visited or not seed.is_valid:
                 continue
-            seed_fr = get_quad_frame(seed, mw, seed[orient_layer])
+            seed_fr = get_quad_frame(seed, mw, seed[orient_layer], rim_layer=layers[ATTR_FACE_RIM])
             seed_key = _strip_key(seed, seed_fr)
             if seed_key is None:
                 continue
@@ -995,7 +995,7 @@ def _slice_axis(
         miter_axes_by_face = {}
         has_miter_cut = False
         for i, face in enumerate(ring["faces"]):
-            frame = get_quad_frame(face, mw, face[orient])
+            frame = get_quad_frame(face, mw, face[orient], rim_layer=layers[ATTR_FACE_RIM])
             edge, start, _ = ring["edges"][i]
             dim, forward = _aligned(frame, edge, start)
             tile = cells.get(face) or tile_for(face)
@@ -1652,9 +1652,15 @@ def stage_sync(
     strict_resize=False,
     allow_cuts=True,
 ):
+    layers = ensure_bmesh_layers(bm)
+    # Restore the physical end even when a recut replaces its edge.
+    tip_pair = None
+    if obj.mode == "EDIT" and bm.select_mode == {"EDGE"} and obj.data.total_edge_sel == 1:
+        chosen = [e for e in bm.edges if e.select]
+        if len(chosen) == 1 and chosen[0].is_boundary:
+            tip_pair = tuple(chosen[0].verts)
     eff_resize_mode = normalize_resize_mode(resize_mode)
     keep_uv_in_01 = uv_limit_for_mode(eff_resize_mode, keep_uv_in_01)
-    layers = ensure_bmesh_layers(bm)
     previous = non_quad_guard_map(bm, layers, allow_autocut_tris=dissolve, target_faces=targets)
     if not targets or any(f in previous for f in targets):
         raise ValueError("请先选中已分配的四边面")
@@ -1857,6 +1863,12 @@ def stage_sync(
             )
         report["mapped_faces"] += 1
     report["segments"] = [tuple(obj.matrix_world @ v.co for v in e.verts) for e in edges]
+    if tip_pair and all(v.is_valid for v in tip_pair):
+        tip = bm.edges.get(tip_pair)
+        if tip and tip.is_boundary and not tip.hide:
+            tip.select_set(True)
+            bm.select_history.clear()
+            bm.select_history.add(tip)
     if not report["mapped_faces"]:
         raise ValueError("没有可更新的区块")
     return report

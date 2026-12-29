@@ -124,6 +124,31 @@ class SolidRim(unittest.TestCase):
         self.assign(6)
         self.assertTrue(self.report()["healthy"])
 
+    def test_tube_ends_unroll_as_two_rectangular_strips(self):
+        fixture = continuity.ContinuousMapping()
+        fixture.setUp()
+        fixture.props.auto_resize_continuous = True
+        fixture.strip([0, 4])
+        fixture.sync()
+        bpy.ops.mesh.select_mode(type="FACE")
+        bpy.ops.mesh.select_all(action="SELECT")
+        self.assertEqual(bpy.ops.tss.strip_to_tube(segments=12, circumference_repeats=6), {"FINISHED"})
+        self.assertEqual(bpy.ops.tss.trim_solidify(thickness_m=.125, side_region_id=6), {"FINISHED"})
+        for attempt in range(3):
+            if attempt:
+                fixture.sync()
+            bm = live()
+            rim = get_bmesh_layers(bm)[ATTR_FACE_RIM]
+            uv = bm.loops.layers.uv.active
+            faces = {f for f in bm.faces if f[rim]}
+            self.assertEqual(len(faces), 24)
+            for f in faces:
+                self.assertEqual(len({round(lp[uv].uv.x, 6) for lp in f.loops}), 2)
+                self.assertEqual({lp[uv].uv.y for lp in f.loops}, {.625 + 2/2048, .65625 - 2/2048})
+            joins = [e for e in bm.edges if e.is_contiguous and all(f in faces for f in e.link_faces)]
+            self.assertEqual(len(joins), 24)
+            self.assertEqual(sum(a != b for a, b in (continuity.shared_uv(e, uv) for e in joins)), 2)
+
     def test_missing_band_warns_without_moving_the_wall(self):
         self.solid(.10)
         before = snapshot()
