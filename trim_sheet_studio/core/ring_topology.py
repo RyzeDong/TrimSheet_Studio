@@ -336,7 +336,7 @@ def trace_quad_ring(start_face, axis, matrix_world, orient_layer=None):
 def _is_square_corner(face, pivot, linear):
     # A rectangular grid also has square faces with two neighbours. Its
     # interior vertex has a fourth coplanar face where a turn has a gap.
-    if len(pivot.link_faces) != 3:
+    if sum(face.normal.dot(f.normal) > 0.99999 for f in pivot.link_faces) != 3:
         return False
     edges = [linear @ (e.verts[0].co - e.verts[1].co) for e in face.edges]
     width = edges[0].length

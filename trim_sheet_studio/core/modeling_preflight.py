@@ -496,10 +496,20 @@ def recommend_side_region_for_thickness(layout, thickness_m, fallback_width=0.25
     best_w = 0.0
     best_diff = float("inf")
     for reg in layout["regions"]:
+        if reg.get("tile_mode") not in ("TILE_U", "TILE_V"):
+            continue
         w_m = resolve_region_strip_width(reg, fallback=fallback_width)
-        diff = abs(w_m - target) / max(w_m, 1e-4)
+        # Same relative density deviation as the post-padding health check.
+        diff = abs(w_m / target - 1.0)
         if diff < best_diff - 1e-6 or (abs(diff - best_diff) <= 1e-6 and best_reg is None):
             best_diff = diff
             best_reg = reg
             best_w = w_m
     return best_reg, best_w, best_diff
+
+
+def side_band_hint(layout, thickness_m, tolerance):
+    reg, width, error = recommend_side_region_for_thickness(layout, thickness_m)
+    if reg is None or error > tolerance:
+        return f"请单独规划 {thickness_m * 100:g} cm 侧面带"
+    return f"可选 #{reg['id']}（{width * 100:g} cm，偏差 {error:.1%}）"

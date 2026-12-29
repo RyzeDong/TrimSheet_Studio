@@ -14,6 +14,7 @@ from mathutils import Matrix, Vector
 
 from ..schema.layout_schema import get_region_by_id, index_regions_by_id
 from ..schema.mesh_attrs import (
+    ATTR_FACE_RIM,
     ATTR_FACE_SHEET_ID,
     ATTR_FACE_REGION_ID,
     ATTR_FACE_ORIENT,
@@ -1851,12 +1852,13 @@ def _build_island_solidify_geometry(
                 rim_tile_mode = str(rim_reg.get("tile_mode") or "TILE_U") if rim_reg else "TILE_U"
 
             rf[zone_layer] = rim_zone
+            rf[layers[ATTR_FACE_RIM]] = 1 if edge_roles[e] == 'OUTER' else 2
             if f_uv_key and not uv_layer_name:
                 rf[uv_key_layer] = f_uv_key
             rf.smooth = f_smooth
             if len(rf.verts) == 4:
                 rf[orient_layer] = _pick_orient_for_world_axis(
-                    rf, mw, (mw @ v1.co) - (mw @ v0.co), tile_mode=rim_tile_mode
+                    rf, mw, mw.to_3x3() @ (v1.co - v0.co), tile_mode=rim_tile_mode, exact_sign=True
                 )
             rim_faces.append(rf)
             if edge_roles[e] == "OUTER":
@@ -1894,6 +1896,21 @@ def _build_island_solidify_geometry(
                     bf, mw, front_u_dirs[f], match_axis="U", exact_sign=False
                 )
             back_faces.append(bf)
+
+    # A period cut that used to end at a free boundary now runs around
+    # the extrusion. Mark its new continuations, never the original outline.
+    auto = layers[ATTR_EDGE_AUTOCUT]
+    for edge in {e for f in island for e in f.edges if e[auto] and e not in edge_roles}:
+        a, b = edge.verts
+        if fill_back:
+            back = bm.edges.get((back_map[a], back_map[b]))
+            if back is not None:
+                back[auto] = 1
+        for v in edge.verts:
+            if v in back_map and back_map[v] != v:
+                side = bm.edges.get((v, back_map[v]))
+                if side is not None and all(f[layers[ATTR_FACE_RIM]] for f in side.link_faces):
+                    side[auto] = 1
 
     if flip_direction:
         bmesh.ops.reverse_faces(bm, faces=list(island))

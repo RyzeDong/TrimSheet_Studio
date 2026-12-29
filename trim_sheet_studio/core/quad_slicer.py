@@ -13,6 +13,7 @@ import math
 import bmesh
 
 from ..schema.mesh_attrs import (
+    ATTR_FACE_RIM,
     ATTR_FACE_SHEET_ID,
     ATTR_FACE_REGION_ID,
     ATTR_FACE_ORIENT,
@@ -53,6 +54,7 @@ from .ring_topology import (
     breakpoints,
 )
 from .uv_mapper import map_quad_face_uv, map_miter_tri_face_uv
+from .solid_rim import adopt_legacy_rims
 from .transaction import metric_matrix, has_active_links
 
 
@@ -207,7 +209,7 @@ def _find_dissolvable_autocut_edges(bm, layers, target_faces=None):
             or f0.material_index != f1.material_index
             or any(
                 f0[layers[key]] != f1[layers[key]]
-                for key in (ATTR_FACE_ZONE, ATTR_FACE_ORIENT, ATTR_FACE_UV, ATTR_FACE_WEIGHT)
+                for key in (ATTR_FACE_RIM, ATTR_FACE_ZONE, ATTR_FACE_ORIENT, ATTR_FACE_UV, ATTR_FACE_WEIGHT)
             )
         ):
             continue
@@ -219,7 +221,24 @@ def _find_dissolvable_autocut_edges(bm, layers, target_faces=None):
                     or not f0[layers[ATTR_FACE_ZONE]]):
                 continue
         edges_to_dissolve.append(e)
-    return edges_to_dissolve, scope_faces
+    # Never dissolve only the cap of an extruded cut. Legacy shells have
+    # unmarked walls, and a lock, seam or changed binding may interrupt a
+    # newer ring. The resulting T-junction would leave an n-gon.
+    rim = layers[ATTR_FACE_RIM]
+    allowed = set(edges_to_dissolve)
+    pending = [v for e in allowed for v in e.verts if not v.is_boundary and any(f[rim] for f in v.link_faces)]
+    while pending:
+        v = pending.pop()
+        adjacent = [e for e in v.link_edges if e[autocut_layer]]
+        if len(adjacent) == 2 and all(e in allowed for e in adjacent):
+            continue
+        for e in adjacent:
+            if e in allowed:
+                allowed.remove(e)
+                other = e.other_vert(v)
+                if not other.is_boundary:
+                    pending.append(other)
+    return [e for e in edges_to_dissolve if e in allowed], scope_faces
 
 
 def dissolve_autocut_edges_in_bm(bm, layers, target_faces=None):
@@ -450,8 +469,14 @@ def _tile(f, layers, mw, layout, sheets, region_maps, mode, anchor, repeat, keep
     rules = reg.get("rules", {}) if reg else {}
     # FIT_NEAREST would squeeze at least one whole period onto a small
     # corner. Match Quick Turn's native crop, leaving explicit rules intact.
-    if turn_strip and reg and reg["tile_mode"] in {"TILE_U", "TILE_V"}:
-        mode = "STRICT_CROP"
+    if reg and reg["tile_mode"] in {"TILE_U", "TILE_V"}:
+        # Fit the artwork across the thickness only. Its length, phase and
+        # cut spacing must not depend on the depth of an extruded wall.
+        rim = f[layers[ATTR_FACE_RIM]]
+        if rim:
+            scale = "STRICT_TD"
+        if turn_strip or (rim and mode == "FIT_NEAREST"):
+            mode = "STRICT_CROP"
     mode = rules.get("crop", mode)
     repeat = rules.get("repeat", repeat)
     spans = sampling_spans(
@@ -709,6 +734,7 @@ def _build_continuous_strips(
     lock_layer = layers[ATTR_EDGE_LOCK]
     offset_zones = offsets or {}
     cross_override = cross_len_override or {}
+    rim_layer = layers[ATTR_FACE_RIM]
 
     for axis_idx, axis in ((0, "U"), (1, "V")):
         valid_modes = ("TILE_U", "TILE_UV") if axis == "U" else ("TILE_V", "TILE_UV")
@@ -735,7 +761,7 @@ def _build_continuous_strips(
             other = next(n for n in edge.link_faces if n != f)
             if other in scope or len(other.verts) != 4 or other.material_index != f.material_index:
                 return None
-            if any(f[key] != other[key] for key in (sheet_layer, region_layer, uv_key_layer)):
+            if any(f[key] != other[key] for key in (sheet_layer, region_layer, uv_key_layer, rim_layer)):
                 return None
             if decode_orient(f[orient_layer])[1:] != decode_orient(other[orient_layer])[1:]:
                 return None
@@ -758,7 +784,7 @@ def _build_continuous_strips(
                 and mode == "STRICT_CROP"
                 and eff_len_v < phys_h - 1e-5
             )
-            eff_scale = "STRICT_TD" if crop_height else strip_scale_mode
+            eff_scale = "STRICT_TD" if crop_height or (face is not None and face[rim_layer]) else strip_scale_mode
             return get_face_cut_period(reg, axis, True, eff_scale, eff_len_u, eff_len_v)
 
         def _strip_key(f, fr):
@@ -788,7 +814,7 @@ def _build_continuous_strips(
             out_side = "exit" if forward else "entry"
             in_side = "entry" if forward else "exit"
             e_shared, v_a, v_b = _edge_spec(cur_fr, out_side)
-            if len(e_shared.link_faces) != 2 or e_shared[lock_layer]:
+            if len(e_shared.link_faces) != 2 or e_shared[lock_layer] or e_shared.seam:
                 return None
             nf = e_shared.link_faces[0] if e_shared.link_faces[1] == cur else e_shared.link_faces[1]
             if (
@@ -799,13 +825,15 @@ def _build_continuous_strips(
                 or nf[zone_layer] in offset_zones
             ):
                 return None
+            if cur[rim_layer] != nf[rim_layer]:
+                return None
             nf_fr = get_quad_frame(nf, mw, nf[orient_layer])
             if nf_fr is not None:
                 ne, na, nb = _edge_spec(nf_fr, in_side)
                 if ne == e_shared and na == v_a and nb == v_b and _strip_key(nf, nf_fr) == cur_key:
                     return nf, nf_fr
             # Auto-align unrotated horizontal/arch turns along the strip when user hasn't explicitly rotated nf
-            if nf != allow_seed and int(nf[orient_layer]) == 0 and cur_key[6] == (0, 0):
+            if not nf[rim_layer] and nf != allow_seed and int(nf[orient_layer]) == 0 and cur_key[6] == (0, 0):
                 for rot in (1, 2, 3):
                     mask = encode_orient(rot, 0, 0)
                     cand_fr = get_quad_frame(nf, mw, mask)
@@ -869,8 +897,12 @@ def _build_continuous_strips(
             visited.update(f for f, _ in chain)
 
             if closed:
-                # Start closed rings deterministically at the lowest-index face
-                start_idx = min(range(len(chain)), key=lambda i: chain[i][0].index)
+                # BMesh renumbers faces on dissolve. Keep a solid's seam at
+                # the same physical corner even after a cut / undo / recut.
+                if seed[rim_layer]:
+                    start_idx = min(range(len(chain)), key=lambda i: chain[i][1]["corners"][0].co[:])
+                else:
+                    start_idx = min(range(len(chain)), key=lambda i: chain[i][0].index)
                 chain = chain[start_idx:] + chain[:start_idx]
 
             lens = [float(fr["len_u" if axis == "U" else "len_v"]) for _, fr in chain]
@@ -1331,6 +1363,8 @@ def resize_panel_grid(
     if not needs_any_change:
         return [], [], [], set()
 
+    if any(f[layers[ATTR_FACE_RIM]] for f in island):
+        return _skip_all("加厚结构保留轮廓与厚度，仅适配 UV")
     if obj.data.users > 1:
         return _skip_all("共享网格无法自动调尺寸，已跳过并保留原尺寸")
     if has_active_links(obj):
@@ -1630,6 +1664,7 @@ def stage_sync(
     # Resolve the scene default lazily, only for faces with no existing binding.
     uv = None if prefer_bindings else ensure_bmesh_uv_layer(bm, uv_layer_name)
     sheets = sheet_layouts if sheet_layouts is not None else build_sheet_layout_map()
+    adopt_legacy_rims(obj, bm, layers, mw, layout, sheets)
     if dissolve:
         recover_fit_zones(obj, bm, layers, targets, sheets)
     removed, raw_scope = dissolve_autocut_edges_in_bm(bm, layers, targets) if dissolve else (0, targets)
@@ -1815,7 +1850,7 @@ def stage_sync(
                 v_cycle=v[2],
                 repeat_mode=repeat,
                 fit_mode=mode,
-                strip_scale_mode=strip_scale_mode,
+                strip_scale_mode="STRICT_TD" if f[layers[ATTR_FACE_RIM]] else strip_scale_mode,
                 keep_uv_in_01=eff_keep,
                 u_wrap_span=f_wrap[0] if f_wrap else None,
                 v_wrap_span=f_wrap[1] if f_wrap else None,

@@ -113,6 +113,11 @@ class TSS_OT_fix_issues(bpy.types.Operator):
             self.report({"INFO"}, "当前没有需要修复的异常面")
             return {"FINISHED"}
 
+        if report.get("rim_hints") and issues == report["rim_width_only"]:
+            # Recutting an already correct longitudinal repeat cannot fix a
+            # cross-strip density mismatch. Avoid touching the cap topology.
+            self.report({"WARNING"}, report["rim_hints"][0] + "。请选中侧壁后更换区块")
+            return {"CANCELLED"}
         resize_mode = resize_mode_from_settings(props)
         from .sync_ops import _default_frame_remainder_mode
 
@@ -150,7 +155,9 @@ class TSS_OT_fix_issues(bpy.types.Operator):
         )
         if not after.get("healthy"):
             n_rem = len(after.get("issue_face_indices", []))
-            if res.get("resize_skipped") and res.get("warnings"):
+            if after.get("rim_hints"):
+                self.report({"WARNING"}, after["rim_hints"][0] + "。请选中侧壁后更换区块")
+            elif res.get("resize_skipped") and res.get("warnings"):
                 self.report({"WARNING"}, f"复检仍有 {n_rem} 个异常面（{res['warnings'][0]}）")
             elif resize_mode == "NONE" and after.get("density_errors"):
                 self.report(

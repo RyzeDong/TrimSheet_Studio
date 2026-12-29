@@ -164,6 +164,8 @@ class TSS_PT_main_3d(bpy.types.Panel):
                     parts.append(f"压扁 {n_deg}")
                 alert.label(text=f"发现 {len(issues)} 个异常面（{'/'.join(parts)}）", icon="ERROR")
 
+                for hint in health.get("rim_hints", [])[:2]:
+                    box_err.label(text=hint, icon="INFO")
                 act = box_err.row(align=True)
                 act.operator("tss.select_issues", text="选中异常面", icon="RESTRICT_SELECT_OFF")
                 act.operator("tss.fix_issues", text="一键修好", icon="FILE_REFRESH")
@@ -201,6 +203,11 @@ class TSS_PT_modeling_3d(bpy.types.Panel):
         row2.scale_y = 1.25
         row2.operator("tss.trim_solidify", text="增加厚度", icon="MOD_SOLIDIFY")
         row2.operator("tss.trim_bevel", text="Trim 倒角", icon="MOD_BEVEL")
+        if _context.mode == "EDIT_MESH":
+            row = col.row(align=True)
+            row.operator("tss.select_rim", text="选中侧壁", icon="FACESEL").part = "ALL"
+            row.operator("tss.select_rim", text="外圈").part = "OUTER"
+            row.operator("tss.select_rim", text="内圈").part = "INNER"
 
 
 CLASSES = (

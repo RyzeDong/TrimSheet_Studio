@@ -11,9 +11,11 @@ Trim Health Checker: detects real production issues on assigned faces:
 
 import math
 
+from .modeling_preflight import side_band_hint
 from .transaction import bmesh_view, metric_matrix
 from ..utils.uv_compat import bound_uv, uv_channels
 from ..schema.mesh_attrs import (
+    ATTR_FACE_RIM,
     ATTR_FACE_SHEET_ID,
     ATTR_FACE_REGION_ID,
     ATTR_FACE_ORIENT,
@@ -122,6 +124,9 @@ def check_object_trim_health(
         aspect_stretch = []
         max_aspect_ratio = 1.0
         density_errors = []
+        rim_layer = layers.get(ATTR_FACE_RIM)
+        rim_hints = {}
+        rim_width_only = []
         density_advisories = []
         incomplete_fit = []
         fit_groups = {}
@@ -279,6 +284,18 @@ def check_object_trim_health(
                             fit_groups[fit_key][3].append((f_idx, uvs, off_target))
                         elif off_target:
                             density_errors.append(f_idx)
+                            if rim_layer and f[rim_layer] and tile_mode in ("TILE_U", "TILE_V"):
+                                depth = frame["len_v" if tile_mode == "TILE_U" else "len_u"]
+                                width = h_m if tile_mode == "TILE_U" else w_m
+                                if abs(width / depth - 1) > tol:
+                                    along, across = (adj_td_u, adj_td_v) if tile_mode == "TILE_U" else (adj_td_v, adj_td_u)
+                                    if (abs(along / target - 1.0) <= tol
+                                            and abs(across / target - width / depth) < 1e-4):
+                                        rim_width_only.append(f_idx)
+                                    key = (sid, rid, round(depth, 5))
+                                    if key not in rim_hints:
+                                        hint = side_band_hint(f_lay, key[2], tol)
+                                        rim_hints[key] = f"侧壁 {key[2] * 100:g} cm，{hint}"
 
                         if adj_td_u > 1e-4 and adj_td_v > 1e-4:
                             ratio = max(adj_td_u, adj_td_v) / min(adj_td_u, adj_td_v)
@@ -395,6 +412,8 @@ def check_object_trim_health(
             "assigned_faces": assigned,
             "unassigned_faces": unassigned,
             "density_errors": density_errors,
+            "rim_hints": list(rim_hints.values()),
+            "rim_width_only": rim_width_only,
             "density_advisories": sorted(density_advisories),
             "density_px_per_m": density,
             "incomplete_fit": incomplete_fit,

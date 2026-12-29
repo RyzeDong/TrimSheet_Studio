@@ -10,7 +10,7 @@ from ..core.layout_service import get_layout
 from ..core.modeling_preflight import (
     count_mesh_instances,
     detach_linked_mesh_if_requested,
-    recommend_side_region_for_thickness,
+    side_band_hint,
     resolve_modeling_layout,
     restore_linked_mesh_copy,
 )
@@ -24,10 +24,12 @@ from ..core.trim_modeling import (
     turn_trim_strip,
     wrap_strip_to_tube,
 )
+from ..core.region_assign import select_faces_by_indices
+from ..core.solid_rim import legacy_rim_fronts
 from ..core.trim_modeling_math import resolve_region_strip_width
-from ..schema.layout_schema import get_region_by_id
+from ..schema.mesh_attrs import ATTR_FACE_RIM, get_bmesh_layers
 from ..utils.uv_compat import tag_redraw_all
-from ..viewport.batch_cache import mark_dirty
+from ..viewport.batch_cache import get_cached_health_report, mark_dirty
 
 _SOLIDIFY_SIDE_REGION_ITEMS = [("0", "跟随原区块", "侧壁自动继承正面所属 Trim 区块与材质")]
 
@@ -681,6 +683,49 @@ def _on_solidify_thickness_update(self, _context):
         self.inner_thickness_m = self.thickness_m
 
 
+class TSS_OT_select_rim(bpy.types.Operator):
+    bl_idname = "tss.select_rim"
+    bl_label = "选中侧壁"
+    bl_description = "在所选连通结构中单独选中加厚侧壁，再点击贴图区块替换。未选择时检查整个物体"
+    bl_options = {"REGISTER", "UNDO"}
+
+    part: EnumProperty(
+        name="范围",
+        items=[("ALL", "全部侧壁", ""), ("OUTER", "外圈", ""), ("INNER", "内圈", "")],
+        default="ALL",
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "EDIT_MESH" and context.active_object is not None
+
+    def execute(self, context):
+        obj = context.active_object
+        bm = bmesh.from_edit_mesh(obj.data)
+        layers = get_bmesh_layers(bm)
+        rim = layers[ATTR_FACE_RIM]
+        legacy = legacy_rim_fronts(bm, layers) if rim is None else {}
+        scope = {f for f in bm.faces if f.select}
+        stack = list(scope)
+        while stack:
+            for edge in stack.pop().edges:
+                for other in edge.link_faces:
+                    if other not in scope:
+                        scope.add(other)
+                        stack.append(other)
+        roles = {"ALL": (1, 2, 3), "OUTER": (1,), "INNER": (2,)}[self.part]
+        indices = [i for i, f in enumerate(bm.faces) if not f.hide and (not scope or f in scope)
+                   and (f[rim] in roles if rim else f in legacy and self.part == "ALL")]
+        if not indices:
+            self.report({"WARNING"}, "未找到对应侧壁。旧版闭合框请使用“选中侧壁”选择整圈")
+            return {"CANCELLED"}
+        select_faces_by_indices(obj, indices)
+        mark_dirty(immediate=True)
+        tag_redraw_all(context)
+        self.report({"INFO"}, f"已选中 {len(indices)} 个侧壁面，请点击贴图区块替换")
+        return {"FINISHED"}
+
+
 class TSS_OT_trim_solidify(bpy.types.Operator):
     bl_idname = "tss.trim_solidify"
     bl_label = "增加厚度"
@@ -765,27 +810,14 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
             layout = get_layout(scene=context.scene)
         except ValueError:
             layout = None
-        if layout and layout.get("regions") and self.thickness_m > 1e-4:
-            best_reg, best_w, _best_diff = recommend_side_region_for_thickness(layout, self.thickness_m)
-            enum_rid = int(self.side_region_enum) if str(self.side_region_enum).isdigit() else 0
-            eff_side_rid = int(self.side_region_id) if int(self.side_region_id) > 0 else enum_rid
-            if best_reg is not None:
-                best_id = int(best_reg["id"])
-                best_name = str(best_reg.get("name") or f"区块 {best_id}")
-                if eff_side_rid > 0:
-                    cur_reg = get_region_by_id(layout, eff_side_rid)
-                    cur_w = resolve_region_strip_width(cur_reg, fallback=0.25) if cur_reg else 0.0
-                    if cur_w > 1e-4 and abs(cur_w - self.thickness_m) / cur_w > 0.15 and best_id != eff_side_rid:
-                        hint_box = col.box()
-                        hint_box.label(
-                            text=f"建议改选 #{best_id} {best_name} ({best_w * 100:g}cm)",
-                            icon="INFO",
-                        )
-                else:
-                    col.label(
-                        text=f"推荐侧面带: #{best_id} {best_name} ({best_w * 100:g}cm)",
-                        icon="INFO",
-                    )
+        if layout and layout.get("regions"):
+            tolerance = context.scene.tss_settings.drift_tolerance * 0.01
+            depths = [("外圈" if self.split_outer_inner else "侧壁", self.thickness_m)]
+            if self.split_outer_inner:
+                depths.append(("内圈", self.inner_thickness_m))
+            for label, depth in depths:
+                if depth > 1e-4:
+                    col.label(text=f"{label} · {side_band_hint(layout, depth, tolerance)}", icon="INFO")
         _draw_linked_mesh_notice(col, context, self)
 
     def execute(self, context):
@@ -841,11 +873,12 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
         skipped_closed = int(res.get("skipped_closed_islands", 0))
         if skipped_closed > 0:
             extra_parts.append(f"已跳过 {skipped_closed} 个封闭立体")
-        extra_parts.append(_format_uv_status(res.get("mapped_uv"), has_trim, label="UV 已匹配"))
+        hints = (get_cached_health_report(obj) or {}).get("rim_hints")
+        extra_parts.append(hints[0] if hints else _format_uv_status(res.get("mapped_uv"), has_trim, label="UV 已映射"))
         extra_txt = "，".join(extra_parts)
         inst_txt = _format_instance_suffix(detached, affected)
         self.report(
-            {"INFO"},
+            {"WARNING"} if hints else {"INFO"},
             f"已增加厚度（{thick_txt}，{back_txt}，新增 {res['rim_faces']} 侧壁面 + {res['back_faces']} 背面，{extra_txt}{inst_txt}）",
         )
         return {"FINISHED"}
@@ -854,6 +887,7 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
 CLASSES = (
     TSS_OT_strip_turn,
     TSS_OT_strip_to_tube,
+    TSS_OT_select_rim,
     TSS_OT_trim_solidify,
     TSS_OT_trim_bevel,
     TSS_OT_create_trim_frame,

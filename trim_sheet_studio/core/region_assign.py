@@ -5,6 +5,7 @@ import bpy
 import bmesh
 
 from ..schema.mesh_attrs import (
+    ATTR_FACE_RIM,
     ATTR_FACE_SHEET_ID,
     ATTR_FACE_REGION_ID,
     ATTR_FACE_ORIENT,
@@ -31,6 +32,7 @@ from .ring_topology import get_quad_frame, sampling_spans, breakpoints, phase
 from .transaction import bmesh_view, snapshot, commit_group, material_slot, metric_matrix
 from .quad_slicer import stage_sync
 from .placement import propose, cancel
+from .solid_rim import adopt_legacy_rims
 
 
 def _initial_uv(face, reg, mw, orient, keep, scale):
@@ -105,7 +107,17 @@ def assign_region_to_faces(
             return {"ok": False, "error": "请先选中至少一个面"}
 
         cancel(obj)
-        if region_id and map_uv_immediately:
+        mw = metric_matrix(obj)
+        rim_layer = layers[ATTR_FACE_RIM]
+        sheets = None
+        if reg and map_uv_immediately and (
+            reg["tile_mode"] == "FIT_LOCKED" or any(f[rim_layer] or f[zone_layer] for f in targets)
+        ):
+            sheets = build_sheet_layout_map()
+            adopt_legacy_rims(obj, bm, layers, mw, layout, sheets)
+        # An existing wall already has a physical thickness. Fixed-height
+        # placement would split the shell instead of replacing its artwork.
+        if region_id and map_uv_immediately and not all(f[rim_layer] for f in targets):
             proposal = propose(
                 obj,
                 bm,
@@ -124,8 +136,7 @@ def assign_region_to_faces(
 
         # Compute sheet_id without persisting until all staging validations succeed
         sheet_id = get_image_sheet_id(img, persist=False) if img and region_id else 0
-        mw = metric_matrix(obj)
-
+        rim_quads = []
         # Detect partial reassignment of an existing zone so different regions never share one zone ID
         target_set = set(targets)
         zone_counts = {}
@@ -167,13 +178,25 @@ def assign_region_to_faces(
                     next_zone += 1
                 f[zone_layer] = split_zone_map[cur_z]
 
-            f[uv_key_layer] = channel_id(uv_layer.name) if uv_layer else 0
+            is_rim = (map_uv_immediately and f[rim_layer] and len(f.verts) == 4
+                      and reg["tile_mode"] in ("TILE_U", "TILE_V"))
+            if is_rim:
+                rim_quads.append(f)
+                if orient is None:
+                    old = resolve_layout_for_face(f[sheet_layer], layout, sheets)
+                    old_reg = get_region_by_id(old, f[region_layer])
+                    old_vertical = old_reg is not None and old_reg["tile_mode"] == "TILE_V"
+                    new_vertical = reg["tile_mode"] == "TILE_V"
+                    rot, fu, fv = decode_orient(f[orient_layer])
+                    f[orient_layer] = encode_orient(rot + int(old_vertical) - int(new_vertical), fu, fv)
+            if not (is_rim and not uv_layer_name and f[uv_key_layer]):
+                f[uv_key_layer] = channel_id(uv_layer.name) if uv_layer else 0
             f[region_layer] = int(region_id)
             f[sheet_layer] = int(sheet_id)
             if orient is not None:
                 f[orient_layer] = int(orient)
 
-            if map_uv_immediately and reg is not None and reg["tile_mode"] != "FIT_LOCKED":
+            if map_uv_immediately and reg["tile_mode"] != "FIT_LOCKED" and not is_rim:
                 if len(f.verts) == 4:
                     map_quad_face_uv(
                         f,
@@ -190,11 +213,10 @@ def assign_region_to_faces(
                     map_non_quad_face_uv(f, reg, layout, mw, uv_layer, layers)
 
         resized = []
-        if map_uv_immediately and reg and reg["tile_mode"] == "FIT_LOCKED":
-            quad_targets = [f for f in targets if len(f.verts) == 4]
-            non_quad_targets = [f for f in targets if len(f.verts) != 4]
+        if map_uv_immediately and reg and (rim_quads or reg["tile_mode"] == "FIT_LOCKED"):
+            quad_targets = rim_quads or [f for f in targets if len(f.verts) == 4]
+            non_quad_targets = [] if rim_quads else [f for f in targets if len(f.verts) != 4]
             if quad_targets:
-                sheets = build_sheet_layout_map()
                 if sheets.get(sheet_id, {}).get("ambiguous"):
                     raise ValueError("图组身份重复，请先核对图组")
                 sheets[sheet_id] = layout
@@ -208,6 +230,8 @@ def assign_region_to_faces(
                     strip_scale_mode=strip_scale_mode,
                     keep_uv_in_01=keep_uv_in_01,
                     resize_mode="NONE",
+                    dissolve=not rim_quads,
+                    allow_cuts=not rim_quads,
                 )
                 resized = res["resized"]
             for nf in non_quad_targets:
