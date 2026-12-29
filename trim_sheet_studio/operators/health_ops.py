@@ -42,7 +42,7 @@ class TSS_OT_select_issues(bpy.types.Operator):
             layout,
             tolerance=float(props.drift_tolerance) / 100.0,
             uv_layer_name=props.target_uv_layer,
-            keep_uv_in_01=props.keep_uv_in_01,
+            keep_uv_in_01=props.effective_uv_limit,
             sheet_layouts=sheet_layouts,
         )
         if not report["ok"]:
@@ -102,7 +102,7 @@ class TSS_OT_fix_issues(bpy.types.Operator):
             layout,
             tolerance=float(props.drift_tolerance) / 100.0,
             uv_layer_name=props.target_uv_layer,
-            keep_uv_in_01=props.keep_uv_in_01,
+            keep_uv_in_01=props.effective_uv_limit,
             sheet_layouts=sheet_layouts,
         )
         if not report["ok"]:
@@ -130,7 +130,7 @@ class TSS_OT_fix_issues(bpy.types.Operator):
             anchor_mode=props.anchor_mode,
             uv_layer_name=props.target_uv_layer,
             strip_scale_mode=props.strip_scale_mode,
-            keep_uv_in_01=props.keep_uv_in_01,
+            keep_uv_in_01=props.effective_uv_limit,
             sheet_layouts=sheet_layouts,
             resize_mode=resize_mode,
         )
@@ -145,7 +145,7 @@ class TSS_OT_fix_issues(bpy.types.Operator):
             layout,
             float(props.drift_tolerance) / 100.0,
             props.target_uv_layer,
-            props.keep_uv_in_01,
+            props.effective_uv_limit,
             sheet_layouts,
         )
         if not after.get("healthy"):

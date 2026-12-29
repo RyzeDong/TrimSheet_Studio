@@ -266,7 +266,7 @@ def rebuild_cache_safe(context=None):
             layout,
             tolerance=float(props.drift_tolerance) / 100.0,
             uv_layer_name=props.target_uv_layer,
-            keep_uv_in_01=props.keep_uv_in_01,
+            keep_uv_in_01=props.effective_uv_limit,
             sheet_layouts=sheet_layouts,
         )
         issue_set = set(health.get("issue_face_indices", [])) if (health and health.get("ok")) else set()
@@ -288,7 +288,7 @@ def rebuild_cache_safe(context=None):
                 repeat_mode=props.repeat_mode,
                 anchor_mode=props.anchor_mode,
                 uv_layer_name=props.target_uv_layer,
-                keep_uv_in_01=props.keep_uv_in_01,
+                keep_uv_in_01=props.effective_uv_limit,
                 strip_scale_mode=props.strip_scale_mode,
                 sheet_layouts=sheet_layouts,
                 resize_mode=resize_mode_from_settings(props),
@@ -394,6 +394,18 @@ def rebuild_cache_safe(context=None):
     return _CACHE
 
 
+def _editing_uv_transform(context):
+    """Do not access EditMesh while Blender owns live transform data in a UV workspace."""
+    wm = getattr(context, "window_manager", None)
+    for window in getattr(wm, "windows", ()):
+        screen = window.screen
+        if screen and any(a.type == "IMAGE_EDITOR" and a.ui_type == "UV" for a in screen.areas):
+            if any(op.bl_idname.startswith(("TRANSFORM_OT_", "UV_OT_"))
+                   for op in getattr(window, "modal_operators", ())):
+                return True
+    return False
+
+
 def _debounced_timer_cb():
     """Main-thread timer callback: waits until interactive drags pause for DEBOUNCE_SEC, then rebuilds safely."""
     now = time.monotonic()
@@ -401,6 +413,8 @@ def _debounced_timer_cb():
     if elapsed < DEBOUNCE_SEC:
         return max(0.03, DEBOUNCE_SEC - elapsed)
 
+    if _CACHE["dirty"] and _editing_uv_transform(bpy.context):
+        return DEBOUNCE_SEC
     _CACHE["timer_scheduled"] = False
     if _CACHE["dirty"]:
         rebuild_cache_safe()

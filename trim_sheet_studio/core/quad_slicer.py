@@ -31,7 +31,7 @@ from ..schema.mesh_attrs import (
     encode_orient,
 )
 from ..schema.layout_schema import index_regions_by_id
-from ..schema.rules import normalize_resize_mode
+from ..schema.rules import normalize_resize_mode, uv_limit_for_mode
 from ..utils.uv_compat import ensure_bmesh_uv_layer, channel_id, uv_channels, bound_uv
 from .layout_service import build_sheet_layout_map, resolve_layout_for_face
 from .period_math import (
@@ -202,13 +202,22 @@ def _find_dissolvable_autocut_edges(bm, layers, target_faces=None):
         if (
             e[lock_layer]
             or e[struct_layer]
+            or e.seam
+            or not e.smooth
             or f0.material_index != f1.material_index
             or any(
                 f0[layers[key]] != f1[layers[key]]
-                for key in (ATTR_FACE_ZONE, ATTR_FACE_ORIENT, ATTR_FACE_FIT_MODE, ATTR_FACE_UV)
+                for key in (ATTR_FACE_ZONE, ATTR_FACE_ORIENT, ATTR_FACE_UV, ATTR_FACE_WEIGHT)
             )
         ):
             continue
+        # Quick Turn crops the end fragments, while the middle may still
+        # record FIT_NEAREST. A prior sampling result is not a design break.
+        if f0[layers[ATTR_FACE_FIT_MODE]] != f1[layers[ATTR_FACE_FIT_MODE]]:
+            if (len(f0.verts) != 4 or len(f1.verts) != 4
+                    or f0.normal.dot(f1.normal) < 0.99999
+                    or not f0[layers[ATTR_FACE_ZONE]]):
+                continue
         edges_to_dissolve.append(e)
     return edges_to_dissolve, scope_faces
 
@@ -684,6 +693,7 @@ def _build_continuous_strips(
     keep_uv_in_01,
     strip_scale_mode,
     offsets,
+    uv_for_face,
     cross_len_override=None,
 ):
     """
@@ -715,6 +725,28 @@ def _build_continuous_strips(
             if side == "exit":
                 return edges[2], corners[3], corners[2]  # e_top: TL -> TR
             return edges[0], corners[0], corners[1]  # e_bottom: BL -> BR
+
+        def _outside_phase(item, side):
+            # A partial update must meet the UV already on the untouched end.
+            f, frame = item
+            edge, a, b = _edge_spec(frame, side)
+            if not edge.is_contiguous or edge[lock_layer] or edge.seam:
+                return None
+            other = next(n for n in edge.link_faces if n != f)
+            if other in scope or len(other.verts) != 4 or other.material_index != f.material_index:
+                return None
+            if any(f[key] != other[key] for key in (sheet_layer, region_layer, uv_key_layer)):
+                return None
+            if decode_orient(f[orient_layer])[1:] != decode_orient(other[orient_layer])[1:]:
+                return None
+            adjacent = get_quad_frame(other, mw, other[orient_layer])
+            if _edge_spec(adjacent, "entry" if side == "exit" else "exit") != (edge, a, b):
+                return None
+            layer = uv_for_face(other)
+            if layer is None:
+                return None
+            x, y = (loop[layer].uv[axis_idx] for loop in other.loops if loop.vert in (a, b))
+            return x if math.isfinite(x) and abs(x - y) < 1e-5 else None
 
         def _effective_period(reg, mode, fr, face=None):
             rules = reg.get("rules", {}) if reg else {}
@@ -831,7 +863,9 @@ def _build_continuous_strips(
 
             chain = list(reversed(bwd)) + [(seed, seed_fr)] + fwd
             if len(chain) < 2:
-                continue
+                reg, _, _, repeat, _ = cells[seed]
+                if keep_uv_in_01 or repeat == "MIRROR" or not reg.get("full_span_" + axis.lower()):
+                    continue
             visited.update(f for f, _ in chain)
 
             if closed:
@@ -863,11 +897,23 @@ def _build_continuous_strips(
                     cells[f_i] = (r_i, l_i, m_i, rep_i, new_sp)
                     cum += seg_len
             else:
-                cum = 0.0
+                # Flip the whole strip once. Reversing each face independently
+                # produces a jump at every shared edge for unequal lengths.
+                flipped = seed_key[6][axis_idx]
+                direction = -1 if flipped else 1
+                start = None if closed else _outside_phase(chain[0], "entry")
+                if start is None:
+                    end = None if closed else _outside_phase(chain[-1], "exit")
+                    if end is not None:
+                        start = end - direction * total_len / period
+                    else:
+                        start = total_len / period if flipped else 0.0
                 for (f_i, _fr_i), seg_len in zip(chain, lens):
+                    end = start + direction * seg_len / period
+                    # map_quad_face_uv applies the stored flip after reading the interval.
                     entry = wrap_map.setdefault(f_i, [None, None])
-                    entry[axis_idx] = (cum / period, (cum + seg_len) / period)
-                    cum += seg_len
+                    entry[axis_idx] = (end, start) if flipped else (start, end)
+                    start = end
 
 
 def _normalize_miter_span_if_straddling(span_val, a, b, eps=1e-5):
@@ -1573,6 +1619,7 @@ def stage_sync(
     allow_cuts=True,
 ):
     eff_resize_mode = normalize_resize_mode(resize_mode)
+    keep_uv_in_01 = uv_limit_for_mode(eff_resize_mode, keep_uv_in_01)
     layers = ensure_bmesh_layers(bm)
     previous = non_quad_guard_map(bm, layers, allow_autocut_tris=dissolve, target_faces=targets)
     if not targets or any(f in previous for f in targets):
@@ -1675,6 +1722,11 @@ def stage_sync(
         strip_scale_mode,
         offsets,
     )
+    def uv_for_face(face):
+        if uv_layer_name and not prefer_bindings:
+            return uv
+        return bound_uv(face, layers, channels, uv)
+
     _build_continuous_strips(
         scope,
         cells,
@@ -1686,6 +1738,7 @@ def stage_sync(
         keep_uv_in_01,
         strip_scale_mode,
         offsets,
+        uv_for_face=uv_for_face,
         cross_len_override=cross_len_override,
     )
     miter_tri_frames = {}

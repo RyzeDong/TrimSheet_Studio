@@ -768,8 +768,8 @@ class TestV063Regressions(unittest.TestCase):
             self.assertAlmostEqual(wall2.dimensions.z, 1.25, places=4)
             self.assertTrue(self.api.check_trim_health(wall2.name, image_name=img_ult.name)["healthy"])
 
-            # Scale to 7.5m x (0.6m + 2.3m) -> CONTINUOUS snaps BOTH to 8.0m wide & slices cleanly!
-            # (#1 in ULTIMATE_TRIM is TILE_U 4.0x1.0m -> height snaps to 1.0m, total 0.25 + 1.0 = 1.25m, 2x2=4 quads)
+            # Scale to 7.5m x (0.6m + 2.3m) -> CONTINUOUS snaps BOTH to 8.0m wide and wraps across two periods.
+            # (#1 in ULTIMATE_TRIM is TILE_U 4.0x1.0m -> height snaps to 1.0m, total 0.25 + 1.0 = 1.25m, two original quads)
             for v in wall2.data.vertices:
                 v.co.x *= 7.5 / 4.0
                 if abs(v.co.z - 0.25) < 1e-4:
@@ -778,12 +778,15 @@ class TestV063Regressions(unittest.TestCase):
                     v.co.z = 2.9
             props.auto_resize_continuous = True
             r2 = self.api.apply_trim_sync(wall2.name, image_name=img_ult.name)
-            self.assertTrue(r2["ok"] and len(r2["resized"]) == 2 and r2["new_cut_edges"] > 0, r2)
+            self.assertTrue(r2["ok"] and len(r2["resized"]) == 2 and r2["new_cut_edges"] == 0, r2)
             bpy.context.view_layer.update()
             self.assertAlmostEqual(wall2.dimensions.x, 8.0, places=4)
             self.assertAlmostEqual(wall2.dimensions.z, 1.25, places=4)  # 0.25m + 1.0m (TILE_U)
-            self.assertEqual(len(wall2.data.polygons), 4)  # 2 cols x 2 rows
-            self.assertTrue(self.api.check_trim_health(wall2.name, image_name=img_ult.name)["healthy"])
+            self.assertEqual(len(wall2.data.polygons), 2)
+            for poly in wall2.data.polygons:
+                us = [wall2.data.uv_layers.active.data[i].uv.x for i in poly.loop_indices]
+                self.assertAlmostEqual(max(us) - min(us), 2.0, places=5)
+            self.assertTrue(self.api.check_trim_health(wall2.name, image_name=img_ult.name, keep_uv_in_01=False)["healthy"])
 
             # Switching back to SINGLE dissolves autocuts and returns cleanly to 4.0 x 1.25m (2 quads)
             props.auto_resize_single = True
@@ -808,7 +811,7 @@ class TestV063Regressions(unittest.TestCase):
             bpy.context.view_layer.update()
             self.assertAlmostEqual(wall_uv.dimensions.x, 8.0, places=4)
             self.assertAlmostEqual(wall_uv.dimensions.z, 2.25, places=4)  # 0.25m + 2x1.0m
-            self.assertTrue(self.api.check_trim_health(wall_uv.name, image_name=img_ult.name)["healthy"])
+            self.assertTrue(self.api.check_trim_health(wall_uv.name, image_name=img_ult.name, keep_uv_in_01=False)["healthy"])
 
             # 2) Different periods (1.0m baseboard + 2.0m wall, current width 5.3m):
             #    CONTINUOUS uses rational LCM=2.0m -> snaps to 6.0m wide; BOTH 100% healthy!

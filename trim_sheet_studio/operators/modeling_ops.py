@@ -222,7 +222,7 @@ class TSS_OT_create_trim_frame(bpy.types.Operator):
             repeat_mode=props.repeat_mode,
             anchor_mode=props.anchor_mode,
             strip_scale_mode=props.strip_scale_mode,
-            keep_uv_in_01=props.keep_uv_in_01,
+            keep_uv_in_01=props.effective_uv_limit,
             auto_assign_material=props.auto_assign_material,
         )
         if not res.get("ok"):
@@ -309,7 +309,7 @@ class TSS_OT_trim_bevel(bpy.types.Operator):
             repeat_mode=props.repeat_mode,
             anchor_mode=props.anchor_mode,
             strip_scale_mode=props.strip_scale_mode,
-            keep_uv_in_01=props.keep_uv_in_01,
+            keep_uv_in_01=props.effective_uv_limit,
             auto_assign_material=props.auto_assign_material,
         )
         if not res.get("ok"):
@@ -370,7 +370,7 @@ class TSS_OT_snap_rotate(bpy.types.Operator):
             repeat_mode=props.repeat_mode,
             anchor_mode=props.anchor_mode,
             strip_scale_mode=props.strip_scale_mode,
-            keep_uv_in_01=props.keep_uv_in_01,
+            keep_uv_in_01=props.effective_uv_limit,
         )
         if not res.get("ok"):
             self.report({"WARNING"}, res.get("error", "旋转失败"))
@@ -417,7 +417,7 @@ class TSS_OT_mirror_trim(bpy.types.Operator):
             repeat_mode=props.repeat_mode,
             anchor_mode=props.anchor_mode,
             strip_scale_mode=props.strip_scale_mode,
-            keep_uv_in_01=props.keep_uv_in_01,
+            keep_uv_in_01=props.effective_uv_limit,
         )
         if not res.get("ok"):
             self.report({"WARNING"}, res.get("error", "镜像失败"))
@@ -552,7 +552,7 @@ class TSS_OT_strip_turn(bpy.types.Operator):
             repeat_mode=props.repeat_mode,
             anchor_mode=props.anchor_mode,
             strip_scale_mode=props.strip_scale_mode,
-            keep_uv_in_01=props.keep_uv_in_01,
+            keep_uv_in_01=props.effective_uv_limit,
             auto_assign_material=props.auto_assign_material,
         )
         if not res.get("ok"):
@@ -655,7 +655,7 @@ class TSS_OT_strip_to_tube(bpy.types.Operator):
             repeat_mode=props.repeat_mode,
             anchor_mode=props.anchor_mode,
             strip_scale_mode=props.strip_scale_mode,
-            keep_uv_in_01=props.keep_uv_in_01,
+            keep_uv_in_01=props.effective_uv_limit,
             auto_assign_material=props.auto_assign_material,
         )
         if not res.get("ok"):
@@ -818,7 +818,7 @@ class TSS_OT_trim_solidify(bpy.types.Operator):
             repeat_mode=props.repeat_mode,
             anchor_mode=props.anchor_mode,
             strip_scale_mode=props.strip_scale_mode,
-            keep_uv_in_01=props.keep_uv_in_01,
+            keep_uv_in_01=props.effective_uv_limit,
             auto_assign_material=props.auto_assign_material,
         )
         if not res.get("ok"):

@@ -176,7 +176,7 @@ def run(folder, name, gui=False, restart=False, extra_args=(), **config):
             elif name == "test_mapping_gui":
                 for stem in ("Fit_before", "Mapping", "Fit_after"):
                     shutil.copy2(folder / (stem + ".png"), args.report / (stem + ".png"))
-            else:
+            elif name == "test_gui":
                 shutil.copy2(folder / "rules.png", args.report / "Rule_editor.png")
     print("[OK]" if passed else "[FAIL]", label, flush=True)
     if not passed:
@@ -217,12 +217,14 @@ if not args.install_only:
             "test_v072_editmode_integrity",
             "test_v073_quick_turn",
             "test_v074_corner_overlay",
+            "test_v075_continuity",
             "test_assets",
         ):
             run(path / name, name, TSS_SAMPLES_DIR=str(samples_dir))
         if args.views:
             run(path / "test_views", "test_views", TSS_SAMPLES_DIR=str(samples_dir))
         if args.gui:
+            run(path / "test_uv_transform_gui", "test_uv_transform_gui", gui=True)
             run(path / "test_quick_turn_gui", "test_quick_turn_gui", gui=True)
             run(path / "test_gui", "test_gui", gui=True, TSS_SAMPLES_DIR=str(samples_dir))
             run(

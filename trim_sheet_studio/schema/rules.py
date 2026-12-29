@@ -29,6 +29,15 @@ def normalize_resize_mode(value):
     return mode
 
 
+def uv_limit_for_mode(mode, fallback):
+    """A full-span repeat can wrap in continuous mode. Other axes stay bounded."""
+    if mode == "CONTINUOUS":
+        return False
+    if mode == "SINGLE":
+        return True
+    return fallback
+
+
 def resize_mode_from_settings(props):
     """Read active resize mode ('NONE', 'SINGLE', 'CONTINUOUS') from scene TSS_Settings."""
     if props is None:

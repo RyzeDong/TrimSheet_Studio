@@ -58,7 +58,7 @@ class TSS_OT_assign_region(bpy.types.Operator):
             map_uv_immediately=True,
             uv_layer_name=props.target_uv_layer,
             strip_scale_mode=props.strip_scale_mode,
-            keep_uv_in_01=props.keep_uv_in_01,
+            keep_uv_in_01=props.effective_uv_limit,
             image=props.active_image,
             auto_assign_material=props.auto_assign_material,
         )
@@ -108,7 +108,7 @@ class TSS_OT_clear_region_tag(bpy.types.Operator):
             map_uv_immediately=False,
             uv_layer_name=props.target_uv_layer,
             strip_scale_mode=props.strip_scale_mode,
-            keep_uv_in_01=props.keep_uv_in_01,
+            keep_uv_in_01=props.effective_uv_limit,
             image=props.active_image,
             auto_assign_material=False,
         )
@@ -185,7 +185,7 @@ class TSS_OT_transform_orient(bpy.types.Operator):
             toggle_flip_v=self.flip_v,
             uv_layer_name=props.target_uv_layer,
             strip_scale_mode=props.strip_scale_mode,
-            keep_uv_in_01=props.keep_uv_in_01,
+            keep_uv_in_01=props.effective_uv_limit,
             sheet_layouts=sheet_layouts,
         )
         if not res.get("ok"):

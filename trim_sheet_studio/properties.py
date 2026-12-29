@@ -12,7 +12,7 @@ from bpy.props import (
     StringProperty,
 )
 
-from .schema.rules import CROP_ITEMS, REPEAT_ITEMS, TILE_MODE_ITEMS, ANCHOR_ITEMS
+from .schema.rules import uv_limit_for_mode, resize_mode_from_settings, CROP_ITEMS, REPEAT_ITEMS, TILE_MODE_ITEMS, ANCHOR_ITEMS
 from .schema.presets import PRESET_ITEMS
 from .schema.layout_schema import get_region_by_id, compute_effective_pixel_size
 from .core.layout_service import (
@@ -503,6 +503,10 @@ class TSS_Settings(bpy.types.PropertyGroup):
         update=_on_overlay_update,
     )
 
+    @property
+    def effective_uv_limit(self):
+        return uv_limit_for_mode(resize_mode_from_settings(self), self.keep_uv_in_01)
+
     keep_uv_in_01: BoolProperty(
         name="限制在第一象限（全宽也切线）",
         description="开启后，哪怕是占满全宽的条带，只要模型拉长超过贴图周期也会自动加线，把所有 UV 严格叠在 0–1 第一象限内（绝不越界）",
@@ -518,14 +522,14 @@ class TSS_Settings(bpy.types.PropertyGroup):
 
     auto_resize_single: BoolProperty(
         name="适配单块尺寸",
-        description="自动根据贴图规定尺寸将模型调整为 1 块标准大小（支持共面焊接的相邻矩形面联动调整，如踢脚线与墙面同步伸缩；与“适配连续尺寸”互斥）",
+        description="UV 限制在 0–1 内，按需切线。自动根据贴图规定尺寸将模型调整为 1 块标准大小（支持共面焊接的相邻矩形面联动调整，如踢脚线与墙面同步伸缩；与“适配连续尺寸”互斥）",
         default=False,
         update=_on_auto_resize_single_update,
     )
 
     auto_resize_continuous: BoolProperty(
         name="适配连续尺寸",
-        description="自动根据贴图规定尺寸将模型调整为整周期连续大小并切好线（支持共面焊接的相邻矩形面按公共周期联动调整；与“适配单块尺寸”互斥）",
+        description="按整周期适配尺寸。通栏重复沿平铺方向连续展开，允许 UV 超出 0–1。局部图块和镜像重复按需切线",
         default=False,
         update=_on_auto_resize_continuous_update,
     )

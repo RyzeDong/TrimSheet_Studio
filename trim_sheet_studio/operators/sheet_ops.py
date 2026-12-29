@@ -214,7 +214,12 @@ class TSS_OT_open_settings(bpy.types.Operator):
         box_auto = ui.box()
         box_auto.label(text="默认自动规则（建议保持开启）", icon="PREFERENCES")
         box_auto.prop(props, "auto_assign_material", text="分块时自动赋对应材质球")
-        box_auto.prop(props, "keep_uv_in_01", text="限制 UV 在 0–1 第一象限（全宽也切线）")
+        if props.auto_resize_continuous:
+            box_auto.label(text="连续尺寸 · 通栏重复可跨越 0–1，局部图块和镜像按需切线")
+        elif props.auto_resize_single:
+            box_auto.label(text="单块尺寸 · UV 限制在 0–1 内，按需切线")
+        else:
+            box_auto.prop(props, "keep_uv_in_01", text="限制 UV 在 0–1（全宽也切线）")
         box_auto.prop(props, "strip_scale_mode", text="比例模式")
         box_auto.prop(props, "remainder_mode", text="铺不整时")
         box_auto.prop(props, "repeat_mode", text="图案方向")
