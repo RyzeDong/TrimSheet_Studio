@@ -16,6 +16,7 @@ from ..core.modeling_preflight import (
 )
 from ..core.trim_modeling import (
     bevel_trim_edges,
+    create_path_strip,
     create_trim_frame_object,
     mirror_trim_object,
     select_modeling_result,
@@ -886,12 +887,131 @@ class TSS_OT_trim_solidify(quick_edit.QuickParameters, bpy.types.Operator):
         return {"FINISHED"}
 
 
+class TSS_OT_path_strip(bpy.types.Operator):
+    bl_idname = "tss.path_strip"
+    bl_label = "路径条带"
+    bl_description = "沿选中的曲线物体或编辑模式连续边链一键生成等宽纯四边 Trim 条带（支持拱门/S 形曲线/闭合环，UV 自动打直无接缝）"
+    bl_options = {"REGISTER", "UNDO"}
+
+    snap_to_region_width: BoolProperty(
+        name="宽度吸附区块",
+        description="自动采用当前选中 Trim 区块的物理带宽作为条带宽度",
+        default=True,
+    )
+    width_m: FloatProperty(
+        name="条带宽度",
+        default=0.25,
+        min=0.005,
+        max=5.0,
+        precision=3,
+        subtype="DISTANCE",
+        unit="LENGTH",
+    )
+    align: EnumProperty(
+        name="路径对齐",
+        items=[
+            ("CENTER", "居中", "路径位于条带中心线"),
+            ("LEFT", "偏左", "条带铺在路径左侧"),
+            ("RIGHT", "偏右", "条带铺在路径右侧"),
+        ],
+        default="CENTER",
+    )
+    flip_normal: BoolProperty(name="翻转法线", default=False)
+    curve_resolution: IntProperty(
+        name="曲线分段",
+        description="为 0 时沿用曲线自身分辨率；大于 0 时按指定段数重采样曲线",
+        default=0,
+        min=0,
+        max=64,
+    )
+    make_single_user: BoolProperty(
+        name="仅作用于当前物体（独立网格）",
+        description="编辑模式下共用网格时，勾选后先复制为独立网格再生成",
+        default=False,
+    )
+    region_id: IntProperty(name="区块 ID", default=0, min=0, options={"HIDDEN"})
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return bool(obj is not None and obj.type in ("CURVE", "MESH"))
+
+    def draw(self, context):
+        col = self.layout.column(align=True)
+        col.prop(self, "snap_to_region_width")
+        sub = col.column(align=True)
+        sub.enabled = not self.snap_to_region_width
+        sub.prop(self, "width_m")
+        row_al = col.row(align=True)
+        row_al.prop(self, "align", expand=True)
+        col.prop(self, "flip_normal")
+        obj = getattr(context, "active_object", None)
+        if obj is not None and obj.type == "CURVE":
+            col.prop(self, "curve_resolution")
+        elif obj is not None and obj.mode == "EDIT":
+            _draw_linked_mesh_notice(col, context, self)
+
+    def execute(self, context):
+        obj = evaluated_active_object(context)
+        props = context.scene.tss_settings
+        lay_res = resolve_modeling_layout(context.scene, obj if (obj and obj.type == "MESH") else None)
+        if not lay_res.get("ok"):
+            self.report({"WARNING"}, lay_res.get("error", "贴图布局不可读"))
+            return {"CANCELLED"}
+        layout = lay_res["layout"]
+        has_trim = lay_res["has_trim"]
+
+        detached, affected, orig_data = (
+            detach_linked_mesh_if_requested(obj, self.make_single_user)
+            if (obj and obj.type == "MESH" and obj.mode == "EDIT")
+            else (False, 1, None)
+        )
+        rid = int(self.region_id) if int(self.region_id) > 0 else int(props.active_region_id)
+        res = create_path_strip(
+            context,
+            obj,
+            layout,
+            width_m=self.width_m,
+            snap_to_region_width=self.snap_to_region_width,
+            align=self.align,
+            flip_normal=self.flip_normal,
+            curve_resolution=self.curve_resolution,
+            region_id=rid,
+            image=props.active_image,
+            uv_layer_name=props.target_uv_layer,
+            repeat_mode=props.repeat_mode,
+            anchor_mode=props.anchor_mode,
+            strip_scale_mode=props.strip_scale_mode,
+            keep_uv_in_01=props.effective_uv_limit,
+            auto_assign_material=props.auto_assign_material,
+        )
+        if not res.get("ok"):
+            if detached:
+                restore_linked_mesh_copy(obj, orig_data)
+            self.report({"WARNING"}, res.get("error", "路径条带生成失败"))
+            return {"CANCELLED"}
+
+        if context.active_object is not None and context.active_object.type == "MESH":
+            _finish_modeling(context, context.active_object)
+        else:
+            mark_dirty(immediate=True)
+            tag_redraw_all(context)
+        uv_txt = _format_uv_status(res.get("mapped_uv"), has_trim, label="UV 已打直")
+        inst_txt = _format_instance_suffix(detached, affected)
+        self.report(
+            {"INFO"},
+            f"已沿路径生成 {res['face_count']} 面条带（宽 {res['width_m']*100:g}cm，总长 {res['total_length_m']:g}m，{uv_txt}{inst_txt}）",
+        )
+        return {"FINISHED"}
+
+
 CLASSES = (
     TSS_OT_strip_turn,
     TSS_OT_strip_to_tube,
     TSS_OT_select_rim,
     TSS_OT_trim_solidify,
     TSS_OT_trim_bevel,
+    TSS_OT_path_strip,
     TSS_OT_create_trim_frame,
     TSS_OT_snap_rotate,
     TSS_OT_mirror_trim,

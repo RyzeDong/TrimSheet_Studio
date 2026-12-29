@@ -13,6 +13,7 @@ import math
 import bmesh
 
 from ..schema.mesh_attrs import (
+    ATTR_FACE_BEVEL,
     ATTR_FACE_RIM,
     ATTR_FACE_SHEET_ID,
     ATTR_FACE_REGION_ID,
@@ -50,12 +51,38 @@ from .ring_topology import (
     square_turn_strips,
     sampling_spans,
     get_quad_frame,
+    is_adjacent_same_region_planar_bevel,
     phase,
     breakpoints,
 )
-from .uv_mapper import map_quad_face_uv, map_miter_tri_face_uv
+from .uv_mapper import map_quad_face_uv, map_miter_tri_face_uv, map_non_quad_face_uv
 from .solid_rim import adopt_legacy_rims
 from .transaction import metric_matrix, has_active_links
+
+
+def _quad_frame(face, mw, orient_mask, layers):
+    return get_quad_frame(
+        face,
+        mw,
+        orient_mask,
+        rim_layer=layers[ATTR_FACE_RIM],
+        bevel_layer=layers[ATTR_FACE_BEVEL],
+        sheet_layer=layers[ATTR_FACE_SHEET_ID],
+        region_layer=layers[ATTR_FACE_REGION_ID],
+    )
+
+
+def _is_bevel_non_quad(face, bevel_layer):
+    """Return True for bevel-created corner caps or non-quads directly adjacent to bevel faces."""
+    if len(face.verts) == 4 or bevel_layer is None:
+        return False
+    if face[bevel_layer]:
+        return True
+    return any(
+        other != face and other[bevel_layer]
+        for e in face.edges
+        for other in e.link_faces
+    )
 
 
 def _expand_via_autocuts(seed_faces, autocut_layer):
@@ -209,7 +236,14 @@ def _find_dissolvable_autocut_edges(bm, layers, target_faces=None):
             or f0.material_index != f1.material_index
             or any(
                 f0[layers[key]] != f1[layers[key]]
-                for key in (ATTR_FACE_RIM, ATTR_FACE_ZONE, ATTR_FACE_ORIENT, ATTR_FACE_UV, ATTR_FACE_WEIGHT)
+                for key in (
+                    ATTR_FACE_RIM,
+                    ATTR_FACE_BEVEL,
+                    ATTR_FACE_ZONE,
+                    ATTR_FACE_ORIENT,
+                    ATTR_FACE_UV,
+                    ATTR_FACE_WEIGHT,
+                )
             )
         ):
             continue
@@ -221,12 +255,16 @@ def _find_dissolvable_autocut_edges(bm, layers, target_faces=None):
                     or not f0[layers[ATTR_FACE_ZONE]]):
                 continue
         edges_to_dissolve.append(e)
-    # Never dissolve only the cap of an extruded cut. Legacy shells have
-    # unmarked walls, and a lock, seam or changed binding may interrupt a
-    # newer ring. The resulting T-junction would leave an n-gon.
+    # Never dissolve only the cap of an extruded cut or bevel boundary.
+    # Legacy shells have unmarked walls, and a lock, seam or changed binding may
+    # interrupt a newer ring. The resulting T-junction would leave an n-gon.
     rim = layers[ATTR_FACE_RIM]
+    bevel = layers[ATTR_FACE_BEVEL]
     allowed = set(edges_to_dissolve)
-    pending = [v for e in allowed for v in e.verts if not v.is_boundary and any(f[rim] for f in v.link_faces)]
+    pending = [
+        v for e in allowed for v in e.verts
+        if not v.is_boundary and any(f[rim] or f[bevel] for f in v.link_faces)
+    ]
     while pending:
         v = pending.pop()
         adjacent = [e for e in v.link_edges if e[autocut_layer]]
@@ -463,19 +501,21 @@ def _tile(f, layers, mw, layout, sheets, region_maps, mode, anchor, repeat, keep
     reg = rmap.get(rid) if rid else None
     if rid and not reg:
         raise ValueError(f"图组或区块引用失效 {sid}/{rid}")
-    fr = get_quad_frame(f, mw, f[layers[ATTR_FACE_ORIENT]], rim_layer=layers[ATTR_FACE_RIM])
+    fr = _quad_frame(f, mw, f[layers[ATTR_FACE_ORIENT]], layers)
     if not fr or min(fr["len_u"], fr["len_v"]) < 1e-6:
         raise ValueError("需要有效的四边面")
     rules = reg.get("rules", {}) if reg else {}
     # FIT_NEAREST would squeeze at least one whole period onto a small
-    # corner. Match Quick Turn's native crop, leaving explicit rules intact.
+    # corner or bevel strip. Keep lengthwise density independent of rim/bevel cross width.
     if reg and reg["tile_mode"] in {"TILE_U", "TILE_V"}:
-        # Fit the artwork across the thickness only. Its length, phase and
-        # cut spacing must not depend on the depth of an extruded wall.
         rim = f[layers[ATTR_FACE_RIM]]
-        if rim:
+        bevel = f[layers[ATTR_FACE_BEVEL]]
+        adj_bevel = is_adjacent_same_region_planar_bevel(
+            f, layers[ATTR_FACE_BEVEL], layers[ATTR_FACE_SHEET_ID], layers[ATTR_FACE_REGION_ID]
+        )
+        if rim or bevel in (1, 2, 4) or adj_bevel:
             scale = "STRICT_TD"
-        if turn_strip or (rim and mode == "FIT_NEAREST"):
+        if turn_strip or ((rim or bevel in (1, 2, 4) or adj_bevel) and mode == "FIT_NEAREST"):
             mode = "STRICT_CROP"
     mode = rules.get("crop", mode)
     repeat = rules.get("repeat", repeat)
@@ -707,6 +747,165 @@ def _build_tube_cross_rings(
     return cross_len_override
 
 
+def _build_bevel_cross_strips(
+    scope,
+    cells,
+    wrap_map,
+    layers,
+    mw,
+    tile_for,
+    anchor_mode,
+    keep_uv_in_01,
+    strip_scale_mode,
+    offsets,
+    cross_len_override=None,
+):
+    """
+    Map multi-segment 3D edge bevel profiles (`tss_bevel == 2`) seamlessly across 0..1 of the
+    Trim band's cross-axis so rounded fillets never squash/repeat the strip on every facet and
+    stay 100% seam-free between bevel profile segments.
+    """
+    orient_layer = layers[ATTR_FACE_ORIENT]
+    sheet_layer = layers[ATTR_FACE_SHEET_ID]
+    region_layer = layers[ATTR_FACE_REGION_ID]
+    uv_key_layer = layers[ATTR_FACE_UV]
+    zone_layer = layers[ATTR_FACE_ZONE]
+    lock_layer = layers[ATTR_EDGE_LOCK]
+    bevel_layer = layers[ATTR_FACE_BEVEL]
+    offset_zones = offsets or {}
+    if cross_len_override is None:
+        cross_len_override = {}
+
+    for cross_idx, cross_axis, valid_modes in (
+        (1, "V", ("TILE_U", "FIT_LOCKED")),
+        (0, "U", ("TILE_V", "FIT_LOCKED")),
+    ):
+        visited = set()
+
+        def _edge_spec(fr, side):
+            corners = fr["corners"]
+            edges = fr["edges"]
+            if cross_axis == "U":
+                if side == "exit":
+                    return edges[1], corners[1], corners[2]
+                return edges[3], corners[0], corners[3]
+            if side == "exit":
+                return edges[2], corners[3], corners[2]
+            return edges[0], corners[0], corners[1]
+
+        def _key(f, fr):
+            if f not in scope or f not in cells or f[zone_layer] in offset_zones or f[bevel_layer] != 2:
+                return None
+            if f in cross_len_override:
+                return None
+            reg, _lay, mode, repeat, _spans = cells[f]
+            if reg is None or reg.get("tile_mode", "TILE_U") not in valid_modes:
+                return None
+            if fr is None or fr.get("miter") is not None:
+                return None
+            _rot, fu, fv = decode_orient(f[orient_layer])
+            return (
+                int(f[sheet_layer]),
+                int(f[region_layer]),
+                int(f.material_index),
+                int(f[uv_key_layer]),
+                mode,
+                repeat,
+                (fu, fv),
+            )
+
+        def _step(cur, cur_fr, cur_key, forward, seen, active_chain):
+            out_side = "exit" if forward else "entry"
+            in_side = "entry" if forward else "exit"
+            e_shared, v_a, v_b = _edge_spec(cur_fr, out_side)
+            if len(e_shared.link_faces) != 2 or e_shared[lock_layer] or e_shared.seam:
+                return None
+            nf = e_shared.link_faces[0] if e_shared.link_faces[1] == cur else e_shared.link_faces[1]
+            if (
+                nf in seen
+                or nf in active_chain
+                or nf not in scope
+                or nf not in cells
+                or nf[zone_layer] in offset_zones
+                or nf[bevel_layer] != 2
+                or nf in cross_len_override
+            ):
+                return None
+            nf_fr = _quad_frame(nf, mw, nf[orient_layer], layers)
+            if nf_fr is not None:
+                ne, na, nb = _edge_spec(nf_fr, in_side)
+                if ne == e_shared and na == v_a and nb == v_b and _key(nf, nf_fr) == cur_key:
+                    return nf, nf_fr
+            # Auto-align bevel segment orientation so profile segments never flip 90 deg mid-fillet
+            fu, fv = cur_key[6]
+            for rot in (0, 1, 2, 3):
+                mask = encode_orient(rot, fu, fv)
+                cand_fr = _quad_frame(nf, mw, mask, layers)
+                if cand_fr is None:
+                    continue
+                ne, na, nb = _edge_spec(cand_fr, in_side)
+                if ne == e_shared and na == v_a and nb == v_b:
+                    prev_mask = nf[orient_layer]
+                    nf[orient_layer] = mask
+                    if _key(nf, cand_fr) == cur_key:
+                        cells[nf] = tile_for(nf)
+                        return nf, cand_fr
+                    nf[orient_layer] = prev_mask
+            return None
+
+        ordered_seeds = sorted((f for f in scope if f.is_valid and f[bevel_layer] == 2), key=lambda f: f.index)
+        for seed in ordered_seeds:
+            if seed in visited or not seed.is_valid:
+                continue
+            seed_fr = _quad_frame(seed, mw, seed[orient_layer], layers)
+            seed_key = _key(seed, seed_fr)
+            if seed_key is None:
+                continue
+
+            chain_set = {seed}
+            fwd = []
+            cur, cur_fr = seed, seed_fr
+            while True:
+                nxt = _step(cur, cur_fr, seed_key, True, visited, chain_set)
+                if nxt is None:
+                    break
+                nf, nf_fr = nxt
+                chain_set.add(nf)
+                fwd.append((nf, nf_fr))
+                cur, cur_fr = nf, nf_fr
+
+            bwd = []
+            cur, cur_fr = seed, seed_fr
+            while True:
+                nxt = _step(cur, cur_fr, seed_key, False, visited, chain_set)
+                if nxt is None:
+                    break
+                nf, nf_fr = nxt
+                chain_set.add(nf)
+                bwd.append((nf, nf_fr))
+                cur, cur_fr = nf, nf_fr
+
+            chain = list(reversed(bwd)) + [(seed, seed_fr)] + fwd
+            if len(chain) < 2:
+                continue
+            visited.update(f for f, _ in chain)
+            lens = [float(fr["len_v" if cross_idx == 1 else "len_u"]) for _, fr in chain]
+            total_w = sum(lens)
+            if total_w < 1e-6:
+                continue
+
+            cum = 0.0
+            for (f_i, fr_i), seg_w in zip(chain, lens):
+                r_i, l_i, m_i, rep_i, sp_i = cells[f_i]
+                new_sp = list(sp_i)
+                new_sp[cross_idx] = (cum / total_w, seg_w / total_w)
+                cells[f_i] = (r_i, l_i, m_i, rep_i, tuple(new_sp))
+                cross_len_override[f_i] = total_w
+                cum += seg_w
+
+    return cross_len_override
+
+
 def _build_continuous_strips(
     scope,
     cells,
@@ -723,8 +922,8 @@ def _build_continuous_strips(
 ):
     """
     Follow Strip (Core 2): trace connected same-region quad strips along U or V (including 90-degree
-    wall corners, curved corners, arches, and closed 360-degree cylinders) so texture phase carries
-    continuously across welded strip segments and turned horizontal/arch faces auto-align seamlessly.
+    wall corners, curved corners, arches, bevel ribbons, and closed 360-degree cylinders) so texture
+    phase carries continuously across welded strip segments and turned horizontal/arch faces auto-align seamlessly.
     """
     orient_layer = layers[ATTR_FACE_ORIENT]
     sheet_layer = layers[ATTR_FACE_SHEET_ID]
@@ -732,6 +931,7 @@ def _build_continuous_strips(
     uv_key_layer = layers[ATTR_FACE_UV]
     zone_layer = layers[ATTR_FACE_ZONE]
     lock_layer = layers[ATTR_EDGE_LOCK]
+    bevel_layer = layers[ATTR_FACE_BEVEL]
     offset_zones = offsets or {}
     cross_override = cross_len_override or {}
     rim_layer = layers[ATTR_FACE_RIM]
@@ -763,9 +963,11 @@ def _build_continuous_strips(
                 return None
             if any(f[key] != other[key] for key in (sheet_layer, region_layer, uv_key_layer, rim_layer)):
                 return None
+            if (f[bevel_layer] == 2) != (other[bevel_layer] == 2):
+                return None
             if decode_orient(f[orient_layer])[1:] != decode_orient(other[orient_layer])[1:]:
                 return None
-            adjacent = get_quad_frame(other, mw, other[orient_layer], rim_layer=layers[ATTR_FACE_RIM])
+            adjacent = _quad_frame(other, mw, other[orient_layer], layers)
             if _edge_spec(adjacent, "entry" if side == "exit" else "exit") != (edge, a, b):
                 return None
             layer = uv_for_face(other)
@@ -784,7 +986,12 @@ def _build_continuous_strips(
                 and mode == "STRICT_CROP"
                 and eff_len_v < phys_h - 1e-5
             )
-            eff_scale = "STRICT_TD" if crop_height or (face is not None and face[rim_layer]) else strip_scale_mode
+            strict_strip = face is not None and (
+                face[rim_layer]
+                or face[bevel_layer] in (1, 2, 4)
+                or is_adjacent_same_region_planar_bevel(face, bevel_layer, sheet_layer, region_layer)
+            )
+            eff_scale = "STRICT_TD" if crop_height or strict_strip else strip_scale_mode
             return get_face_cut_period(reg, axis, True, eff_scale, eff_len_u, eff_len_v)
 
         def _strip_key(f, fr):
@@ -808,7 +1015,19 @@ def _build_continuous_strips(
                 repeat,
                 (fu, fv),
                 round(float(period), 4),
+                1 if f[bevel_layer] == 2 else 0,
             )
+
+        def _keys_compatible(cur, nf, cur_key, nf_key):
+            if cur_key is None or nf_key is None:
+                return False
+            if cur_key == nf_key:
+                return True
+            # Planar 2D corner bevels (tss_bevel == 1) join seamlessly with coplanar straight bars
+            # even if a scaled bar uses KEEP_ASPECT period while the bevel defaults to STRICT_TD.
+            if (cur[bevel_layer] == 1 or nf[bevel_layer] == 1) and cur.normal.dot(nf.normal) > 0.9995:
+                return cur_key[:4] == nf_key[:4] and cur_key[5:7] == nf_key[5:7] and cur_key[8] == nf_key[8]
+            return False
 
         def _step(cur, cur_fr, cur_key, forward, seen, active_chain, allow_seed=None):
             out_side = "exit" if forward else "entry"
@@ -827,23 +1046,33 @@ def _build_continuous_strips(
                 return None
             if cur[rim_layer] != nf[rim_layer]:
                 return None
-            nf_fr = get_quad_frame(nf, mw, nf[orient_layer], rim_layer=layers[ATTR_FACE_RIM])
+            if (cur[bevel_layer] == 2) != (nf[bevel_layer] == 2):
+                return None
+            nf_fr = _quad_frame(nf, mw, nf[orient_layer], layers)
             if nf_fr is not None:
                 ne, na, nb = _edge_spec(nf_fr, in_side)
-                if ne == e_shared and na == v_a and nb == v_b and _strip_key(nf, nf_fr) == cur_key:
+                if ne == e_shared and na == v_a and nb == v_b and _keys_compatible(cur, nf, cur_key, _strip_key(nf, nf_fr)):
                     return nf, nf_fr
-            # Auto-align unrotated horizontal/arch turns along the strip when user hasn't explicitly rotated nf
-            if not nf[rim_layer] and nf != allow_seed and int(nf[orient_layer]) == 0 and cur_key[6] == (0, 0):
-                for rot in (1, 2, 3):
-                    mask = encode_orient(rot, 0, 0)
-                    cand_fr = get_quad_frame(nf, mw, mask)
+            # Auto-align unrotated horizontal/arch turns, and always align bevel/path faces along the strip
+            # (Blender's native bevel copies parent tss_orient which can jump 90 deg past 45 deg).
+            is_bevel_or_path = nf[bevel_layer] in (1, 2, 4)
+            allow_auto_rot = (
+                not nf[rim_layer]
+                and nf != allow_seed
+                and (is_bevel_or_path or (int(nf[orient_layer]) == 0 and cur_key[6] == (0, 0)))
+            )
+            if allow_auto_rot:
+                fu, fv = cur_key[6]
+                for rot in ((0, 1, 2, 3) if is_bevel_or_path else (1, 2, 3)):
+                    mask = encode_orient(rot, fu, fv)
+                    cand_fr = _quad_frame(nf, mw, mask, layers)
                     if cand_fr is None:
                         continue
                     ne, na, nb = _edge_spec(cand_fr, in_side)
                     if ne == e_shared and na == v_a and nb == v_b:
                         prev_mask = nf[orient_layer]
                         nf[orient_layer] = mask
-                        if _strip_key(nf, cand_fr) == cur_key:
+                        if _keys_compatible(cur, nf, cur_key, _strip_key(nf, cand_fr)):
                             cells[nf] = tile_for(nf)
                             return nf, cand_fr
                         nf[orient_layer] = prev_mask
@@ -851,12 +1080,15 @@ def _build_continuous_strips(
 
         ordered_seeds = sorted(
             (f for f in scope if f.is_valid),
-            key=lambda f: (0 if int(f[orient_layer]) != 0 else 1, f.index),
+            key=lambda f: (
+                0 if (f[bevel_layer] == 0 and int(f[orient_layer]) != 0) else (1 if f[bevel_layer] == 0 else 2),
+                f.index,
+            ),
         )
         for seed in ordered_seeds:
             if seed in visited or not seed.is_valid:
                 continue
-            seed_fr = get_quad_frame(seed, mw, seed[orient_layer], rim_layer=layers[ATTR_FACE_RIM])
+            seed_fr = _quad_frame(seed, mw, seed[orient_layer], layers)
             seed_key = _strip_key(seed, seed_fr)
             if seed_key is None:
                 continue
@@ -899,7 +1131,7 @@ def _build_continuous_strips(
             if closed:
                 # BMesh renumbers faces on dissolve. Keep a solid's seam at
                 # the same physical corner even after a cut / undo / recut.
-                if seed[rim_layer]:
+                if seed[rim_layer] or seed[bevel_layer]:
                     start_idx = min(range(len(chain)), key=lambda i: chain[i][1]["corners"][0].co[:])
                 else:
                     start_idx = min(range(len(chain)), key=lambda i: chain[i][0].index)
@@ -909,8 +1141,15 @@ def _build_continuous_strips(
             total_len = sum(lens)
             if total_len < 1e-6:
                 continue
-            reg, _lay, mode, repeat, _ = cells[chain[0][0]]
-            period = _effective_period(reg, mode, chain[0][1], face=chain[0][0])
+            # Prefer a straight non-bevel bar in the chain as period reference so scaled bars and
+            # planar 2D bevel corners stay 100% matched in scale with zero seams.
+            ref_face, ref_fr = next(
+                ((f_c, fr_c) for f_c, fr_c in chain if f_c[bevel_layer] == 0
+                 and not is_adjacent_same_region_planar_bevel(f_c, bevel_layer, sheet_layer, region_layer)),
+                chain[0],
+            )
+            reg, _lay, mode, repeat, _ = cells[ref_face]
+            period = _effective_period(reg, mode, ref_fr, face=ref_face)
             if not period:
                 continue
 
@@ -974,12 +1213,18 @@ def _slice_axis(
     wrap_map=None,
     miter_tri_frames=None,
     visited_axes=None,
+    uncut_faces=None,
+    skip_faces=None,
 ):
     if visited_axes is None:
         visited_axes = set()
+    if uncut_faces is None:
+        uncut_faces = set()
+    skip_set = skip_faces or ()
     target_dim = (0 if axis == "U" else 1) if isinstance(axis, str) else int(axis)
     axis_label = "U" if target_dim == 0 else "V"
     orient = layers[ATTR_FACE_ORIENT]
+    bevel_layer = layers[ATTR_FACE_BEVEL]
     ordered_seeds = sorted((f for f in slice_seeds if f.is_valid), key=lambda face: face.index)
     for f in ordered_seeds:
         if not f.is_valid or len(f.verts) != 4 or (f, target_dim) in visited_axes:
@@ -989,13 +1234,22 @@ def _slice_axis(
         ring = trace_quad_ring(f, raw_axis, mw)
         if not ring:
             raise ValueError("无法识别四边面环带")
+        if skip_set and any(face in skip_set for face in ring["faces"]):
+            for face in ring["faces"]:
+                if face in cells:
+                    uncut_faces.add(face)
+                    visited_axes.add((face, target_dim))
+            msg = "检测到退化/重叠倒角面，已跳过切分并建议调小倒角宽度或开启“钳制重叠”"
+            if msg not in report["warnings"]:
+                report["warnings"].append(msg)
+            continue
         parts = {}
         face_raw_bps = {}
         edge_bounds = [None] * len(ring["edges"])
         miter_axes_by_face = {}
         has_miter_cut = False
         for i, face in enumerate(ring["faces"]):
-            frame = get_quad_frame(face, mw, face[orient], rim_layer=layers[ATTR_FACE_RIM])
+            frame = _quad_frame(face, mw, face[orient], layers)
             edge, start, _ = ring["edges"][i]
             dim, forward = _aligned(frame, edge, start)
             tile = cells.get(face) or tile_for(face)
@@ -1036,7 +1290,7 @@ def _slice_axis(
                 positions.append(fs + rf * (fe - fs))
 
         cuts = []
-        length = get_quad_frame(f, mw)["len_" + raw_axis.lower()]
+        length = _quad_frame(f, mw, 0, layers)["len_" + raw_axis.lower()]
         epsilon = min(1e-5, 1e-5 / max(length, 1e-6))
         for t in sorted(positions):
             if t < epsilon or 1.0 - t < epsilon:
@@ -1053,6 +1307,19 @@ def _slice_axis(
                     sp_list[dim] = _normalize_miter_span_if_straddling(sp_list[dim], 0.0, 1.0)
                     cells[orig] = (*tile[:-1], sp_list)
         if not cuts:
+            continue
+        if (
+            ring["hit_non_quad"]
+            and not ring.get("invalid_topology")
+            and not any(len(e.link_faces) > 2 for e, _, _ in ring["edges"])
+            and all(_is_bevel_non_quad(nf, bevel_layer) for nf in ring["hit_non_quad"])
+        ):
+            # Bevel-born cap polygons (e.g. 5-gons/corner tris) must not block UV updates
+            # or receive T-junction splits: keep the ring uncut and map its UVs cleanly.
+            uncut_faces.update(parts.keys())
+            msg = "部分切线遇倒角封口面已跳过切分，已同步更新 UV"
+            if msg not in report["warnings"]:
+                report["warnings"].append(msg)
             continue
         if len(cuts) > 8192 or len(bm.faces) + len(cuts) * len(parts) > 1000000:
             raise ValueError("切线数量过大，请检查单位")
@@ -1365,6 +1632,8 @@ def resize_panel_grid(
 
     if any(f[layers[ATTR_FACE_RIM]] for f in island):
         return _skip_all("加厚结构保留轮廓与厚度，仅适配 UV")
+    if any(f[layers[ATTR_FACE_BEVEL]] for f in island):
+        return _skip_all("倒角或路径结构保留轮廓，仅适配 UV")
     if obj.data.users > 1:
         return _skip_all("共享网格无法自动调尺寸，已跳过并保留原尺寸")
     if has_active_links(obj):
@@ -1661,8 +1930,12 @@ def stage_sync(
             tip_pair = tuple(chosen[0].verts)
     eff_resize_mode = normalize_resize_mode(resize_mode)
     keep_uv_in_01 = uv_limit_for_mode(eff_resize_mode, keep_uv_in_01)
+    bevel_layer = layers[ATTR_FACE_BEVEL]
     previous = non_quad_guard_map(bm, layers, allow_autocut_tris=dissolve, target_faces=targets)
-    if not targets or any(f in previous for f in targets):
+    bevel_non_quads = [f for f in (targets or ()) if f in previous and _is_bevel_non_quad(f, bevel_layer)]
+    bevel_nq_set = set(bevel_non_quads)
+    quad_targets = [f for f in (targets or ()) if f not in bevel_nq_set]
+    if not targets or any(f in previous for f in quad_targets):
         raise ValueError("请先选中已分配的四边面")
     mw = metric_matrix(obj)
     channels = uv_channels(bm)
@@ -1671,9 +1944,9 @@ def stage_sync(
     uv = None if prefer_bindings else ensure_bmesh_uv_layer(bm, uv_layer_name)
     sheets = sheet_layouts if sheet_layouts is not None else build_sheet_layout_map()
     adopt_legacy_rims(obj, bm, layers, mw, layout, sheets)
-    if dissolve:
-        recover_fit_zones(obj, bm, layers, targets, sheets)
-    removed, raw_scope = dissolve_autocut_edges_in_bm(bm, layers, targets) if dissolve else (0, targets)
+    if dissolve and quad_targets:
+        recover_fit_zones(obj, bm, layers, quad_targets, sheets)
+    removed, raw_scope = dissolve_autocut_edges_in_bm(bm, layers, quad_targets) if (dissolve and quad_targets) else (0, quad_targets)
     check_quads(bm, previous)
     region_maps = {}
     sheet_layer = layers[ATTR_FACE_SHEET_ID]
@@ -1682,11 +1955,7 @@ def stage_sync(
     zone_layer = layers[ATTR_FACE_ZONE]
     autocut_layer = layers[ATTR_EDGE_AUTOCUT]
 
-    # Restrict staged scope strictly to valid quad faces
-    scope = {f for f in raw_scope if f.is_valid and len(f.verts) == 4 and int(f[region_layer]) > 0}
-    if not scope:
-        raise ValueError("请先选中已分配的四边面")
-
+    # Restrict staged quad scope strictly to valid quad faces; guard degenerate bevel slivers cleanly
     report = dict(
         ok=True,
         rings=[],
@@ -1698,7 +1967,27 @@ def stage_sync(
         resized=[],
         resize_skipped=[],
     )
-    if eff_resize_mode != "NONE":
+    scope = set()
+    degen_bevel_faces = set()
+    for f in raw_scope:
+        if not f.is_valid or len(f.verts) != 4 or int(f[region_layer]) <= 0:
+            continue
+        if f[bevel_layer]:
+            fr_chk = _quad_frame(f, mw, f[layers[ATTR_FACE_ORIENT]], layers)
+            if fr_chk is None or min(fr_chk["len_u"], fr_chk["len_v"]) < 1e-6 or f.calc_area() < 1e-10:
+                degen_bevel_faces.add(f)
+                previous[f] = set(f.verts)
+                msg = "检测到退化/重叠倒角面，已跳过并建议调小倒角宽度或开启“钳制重叠”"
+                if msg not in report["warnings"]:
+                    report["warnings"].append(msg)
+                continue
+        scope.add(f)
+
+    valid_bevel_nq = [f for f in bevel_non_quads if f.is_valid and int(f[region_layer]) > 0]
+    if not scope and not valid_bevel_nq:
+        raise ValueError("请先选中已分配的四边面")
+
+    if eff_resize_mode != "NONE" and scope:
         bm.faces.index_update()
         visited_islands = set()
         extra_scope = set()
@@ -1730,7 +2019,31 @@ def stage_sync(
         if extra_scope:
             scope.update(extra_scope)
 
-    turns = square_turn_strips(scope, layers, mw) if remainder_mode == "FIT_NEAREST" else set()
+    turns = square_turn_strips(scope, layers, mw) if (remainder_mode == "FIT_NEAREST" and scope) else set()
+    # Propagate STRICT_CROP across coplanar same-region strips connected to a 2D corner bevel or path strip
+    if remainder_mode == "FIT_NEAREST" and scope:
+        bevel_seeds = [f for f in scope if f[bevel_layer] in (1, 4)]
+        if bevel_seeds:
+            seen_b = set(bevel_seeds)
+            stack_b = list(bevel_seeds)
+            while stack_b:
+                cur_b = stack_b.pop()
+                turns.add(cur_b)
+                b_key = (cur_b[sheet_layer], cur_b[region_layer], cur_b[layers[ATTR_FACE_RIM]])
+                for e in cur_b.edges:
+                    if not e.is_contiguous:
+                        continue
+                    for nb in e.link_faces:
+                        if (
+                            nb != cur_b
+                            and nb in scope
+                            and nb not in seen_b
+                            and nb[bevel_layer] != 2
+                            and (nb[sheet_layer], nb[region_layer], nb[layers[ATTR_FACE_RIM]]) == b_key
+                            and nb.normal.dot(cur_b.normal) > 0.9995
+                        ):
+                            seen_b.add(nb)
+                            stack_b.append(nb)
 
     def tile_for(f):
         return _tile(
@@ -1763,12 +2076,7 @@ def stage_sync(
         strip_scale_mode,
         offsets,
     )
-    def uv_for_face(face):
-        if uv_layer_name and not prefer_bindings:
-            return uv
-        return bound_uv(face, layers, channels, uv)
-
-    _build_continuous_strips(
+    _build_bevel_cross_strips(
         scope,
         cells,
         wrap_map,
@@ -1779,11 +2087,32 @@ def stage_sync(
         keep_uv_in_01,
         strip_scale_mode,
         offsets,
-        uv_for_face=uv_for_face,
         cross_len_override=cross_len_override,
     )
+
+    def uv_for_face(face):
+        if uv_layer_name and not prefer_bindings:
+            return uv
+        return bound_uv(face, layers, channels, uv)
+
+    if scope:
+        _build_continuous_strips(
+            scope,
+            cells,
+            wrap_map,
+            layers,
+            mw,
+            tile_for,
+            anchor_mode,
+            keep_uv_in_01,
+            strip_scale_mode,
+            offsets,
+            uv_for_face=uv_for_face,
+            cross_len_override=cross_len_override,
+        )
     miter_tri_frames = {}
-    if allow_cuts:
+    uncut_faces = set()
+    if allow_cuts and scope:
         visited_axes = set()
         slice_seeds = set(scope)
         for target_dim in (0, 1):
@@ -1800,6 +2129,8 @@ def stage_sync(
                 wrap_map=wrap_map,
                 miter_tri_frames=miter_tri_frames,
                 visited_axes=visited_axes,
+                uncut_faces=uncut_faces,
+                skip_faces=degen_bevel_faces,
             )
     check_quads(bm, previous, allowed_miter_tris=set(miter_tri_frames.keys()))
 
@@ -1811,7 +2142,8 @@ def stage_sync(
         if reg is None:
             continue
         # A single quad cannot represent a discontinuous atlas wrap.
-        u, v = [phase(s, 0.0, 1.0) if allow_cuts else uncut_phase(s) for s in spans]
+        use_cut_phase = allow_cuts and (f not in uncut_faces)
+        u, v = [phase(s, 0.0, 1.0) if use_cut_phase else uncut_phase(s) for s in spans]
         if prefer_bindings and f[uv_key_layer]:
             target = bound_uv(f, layers, channels, None)
         else:
@@ -1821,6 +2153,11 @@ def stage_sync(
         f[uv_key_layer] = channel_id(target.name)
         f_wrap = wrap_map.get(f)
         eff_keep = keep_uv_in_01 or repeat == "MIRROR" or f[zone_layer] in (offsets or {})
+        strict_td_face = bool(
+            f[layers[ATTR_FACE_RIM]]
+            or f[bevel_layer] in (1, 2, 4)
+            or is_adjacent_same_region_planar_bevel(f, bevel_layer, sheet_layer, region_layer)
+        )
         if len(f.verts) == 3 and f in miter_tri_frames:
             ax_u, ax_v = miter_tri_frames[f]
             map_miter_tri_face_uv(
@@ -1856,12 +2193,37 @@ def stage_sync(
                 v_cycle=v[2],
                 repeat_mode=repeat,
                 fit_mode=mode,
-                strip_scale_mode="STRICT_TD" if f[layers[ATTR_FACE_RIM]] else strip_scale_mode,
+                strip_scale_mode="STRICT_TD" if strict_td_face else strip_scale_mode,
                 keep_uv_in_01=eff_keep,
                 u_wrap_span=f_wrap[0] if f_wrap else None,
                 v_wrap_span=f_wrap[1] if f_wrap else None,
             )
         report["mapped_faces"] += 1
+
+    for nf in valid_bevel_nq:
+        if not nf.is_valid:
+            continue
+        rid = int(nf[region_layer])
+        if rid <= 0:
+            continue
+        lay = resolve_layout_for_face(nf[sheet_layer], layout, sheets)
+        rmap = region_maps.get(id(lay))
+        if rmap is None:
+            rmap = index_regions_by_id(lay)
+            region_maps[id(lay)] = rmap
+        reg = rmap.get(rid)
+        if reg is None:
+            continue
+        if prefer_bindings and nf[uv_key_layer]:
+            target = bound_uv(nf, layers, channels, None)
+        else:
+            if uv is None:
+                uv = ensure_bmesh_uv_layer(bm, uv_layer_name)
+            target = uv if uv_layer_name else bound_uv(nf, layers, channels, uv)
+        nf[uv_key_layer] = channel_id(target.name)
+        if map_non_quad_face_uv(nf, reg, lay, mw, target, layers):
+            report["mapped_faces"] += 1
+
     report["segments"] = [tuple(obj.matrix_world @ v.co for v in e.verts) for e in edges]
     if tip_pair and all(v.is_valid for v in tip_pair):
         tip = bm.edges.get(tip_pair)

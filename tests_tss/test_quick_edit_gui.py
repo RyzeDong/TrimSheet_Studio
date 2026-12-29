@@ -132,36 +132,62 @@ def scenario():
     event("ESC")
     yield
     assert len(bmesh.from_edit_mesh(ctx.object.data).faces) > 8
-    for tool, primitive in (("strip_to_tube", "plane"), ("trim_solidify", "plane"), ("trim_bevel", "cube")):
+    for tool, primitive in (("strip_to_tube", "plane"), ("trim_solidify", "plane")):
         bpy.ops.object.mode_set(mode="OBJECT")
-        if primitive == "cube":
-            bpy.ops.mesh.primitive_cube_add()
-        else:
-            bpy.ops.mesh.primitive_plane_add(size=1)
-            ctx.object.scale.x = 4
-            ctx.object.scale.y = .25
+        bpy.ops.mesh.primitive_plane_add(size=1)
+        ctx.object.scale.x = 4
+        ctx.object.scale.y = .25
         target = ctx.object
         ctx.view_layer.update()
         assert api.assign_faces_region(target.name, list(range(len(target.data.polygons))), 4, image_name=img.name)["ok"]
         bpy.ops.object.mode_set(mode="EDIT")
         bpy.ops.tss.quick_mode(tool=tool)
         bpy.ops.mesh.select_all(action="SELECT")
-        if primitive == "cube":
-            bpy.ops.mesh.select_all(action="DESELECT")
-            bm = bmesh.from_edit_mesh(target.data)
-            edge = next(iter(bm.edges))
-            edge.select_set(True)
-            bm.select_history.add(edge)
-            bmesh.update_edit_mesh(target.data)
         yield
         event("E")
         yield
         status()
         assert ctx.window_manager.operators[-1].bl_idname == "TSS_OT_" + tool
-        assert len(bmesh.from_edit_mesh(target.data).faces) > (6 if primitive == "cube" else 1)
+        assert len(bmesh.from_edit_mesh(target.data).faces) > 1
         event("ESC")
         yield
         assert not active_tool(ctx)
+
+    # Native interactive Bevel mode: Ctrl+B drag -> confirm -> native MESH_OT_bevel stays in F9 -> cancel_bevel restores cube
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.ops.mesh.primitive_cube_add()
+    cube = ctx.object
+    ctx.view_layer.update()
+    assert api.assign_faces_region(cube.name, list(range(len(cube.data.polygons))), 4, image_name=img.name)["ok"]
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.tss.quick_mode(tool="trim_bevel")
+    bpy.ops.mesh.select_all(action="DESELECT")
+    bm = bmesh.from_edit_mesh(cube.data)
+    edge = next(iter(bm.edges))
+    edge.select_set(True)
+    bm.select_history.add(edge)
+    bmesh.update_edit_mesh(cube.data)
+    yield
+    win.event_simulate(type="MOUSEMOVE", value="NOTHING", x=540, y=414)
+    win.event_simulate(type="B", value="PRESS", x=540, y=414, ctrl=True)
+    win.event_simulate(type="B", value="RELEASE", x=540, y=414, ctrl=True)
+    yield
+    win.event_simulate(type="MOUSEMOVE", value="NOTHING", x=620, y=414)
+    yield
+    win.event_simulate(type="LEFTMOUSE", value="PRESS", x=620, y=414)
+    win.event_simulate(type="LEFTMOUSE", value="RELEASE", x=620, y=414)
+    yield
+    status()
+    assert ctx.window_manager.operators[-1].bl_idname == "MESH_OT_bevel", ctx.window_manager.operators[-1].bl_idname
+    bm = bmesh.from_edit_mesh(cube.data)
+    assert len(bm.faces) > 6
+    assert any(f[bm.faces.layers.int["tss_bevel"]] == 2 for f in bm.faces)
+    assert bpy.ops.tss.cancel_bevel() == {"FINISHED"}
+    yield
+    assert len(bmesh.from_edit_mesh(cube.data).faces) == 6
+    event("ESC")
+    yield
+    assert not active_tool(ctx)
     plugin.unregister()
     log("END")
     bpy.ops.wm.quit_blender()

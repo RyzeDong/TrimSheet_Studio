@@ -15,6 +15,7 @@ from .modeling_preflight import side_band_hint
 from .transaction import bmesh_view, metric_matrix
 from ..utils.uv_compat import bound_uv, uv_channels
 from ..schema.mesh_attrs import (
+    ATTR_FACE_BEVEL,
     ATTR_FACE_RIM,
     ATTR_FACE_SHEET_ID,
     ATTR_FACE_REGION_ID,
@@ -26,7 +27,7 @@ from ..schema.mesh_attrs import (
 )
 from ..schema.layout_schema import index_regions_by_id, compute_padded_rect_uv
 from .layout_service import resolve_layout_for_face
-from .ring_topology import get_quad_frame
+from .ring_topology import get_quad_frame, is_adjacent_same_region_planar_bevel
 
 
 def _uv_polygon_area(uvs):
@@ -125,6 +126,7 @@ def check_object_trim_health(
         max_aspect_ratio = 1.0
         density_errors = []
         rim_layer = layers.get(ATTR_FACE_RIM)
+        bevel_layer = layers.get(ATTR_FACE_BEVEL)
         rim_hints = {}
         rim_width_only = []
         density_advisories = []
@@ -201,7 +203,15 @@ def check_object_trim_health(
 
             if len(f.verts) == 4:
                 orient = int(f[orient_layer]) if orient_layer is not None else 0
-                frame = get_quad_frame(f, mw, orient, rim_layer=rim_layer)
+                frame = get_quad_frame(
+                    f,
+                    mw,
+                    orient,
+                    rim_layer=rim_layer,
+                    bevel_layer=bevel_layer,
+                    sheet_layer=sheet_layer,
+                    region_layer=region_layer,
+                )
                 if frame is not None:
                     # Check 1: Snapshot stretch drift (after vertex drag)
                     drifted = False
@@ -278,7 +288,24 @@ def check_object_trim_health(
                         w_m, h_m = reg["physical_size_m"]
                         adj_td_u = td_u * (w_m * target / max((x1 - x0) * res_w, 1e-6))
                         adj_td_v = td_v * (h_m * target / max((y1 - y0) * res_h, 1e-6))
-                        off_target = max(abs(adj_td_u / target - 1.0), abs(adj_td_v / target - 1.0)) > tol
+                        bevel_val = int(f[bevel_layer]) if bevel_layer is not None else 0
+                        adj_planar_bevel = is_adjacent_same_region_planar_bevel(
+                            f, bevel_layer, sheet_layer, region_layer
+                        )
+                        is_planar_miter_bevel = (
+                            tile_mode in ("TILE_U", "TILE_V")
+                            and (bevel_val in (1, 4) or adj_planar_bevel)
+                        )
+                        if is_planar_miter_bevel:
+                            along, across = (adj_td_u, adj_td_v) if tile_mode == "TILE_U" else (adj_td_v, adj_td_u)
+                            # Equal-offset 45-deg bevels widen geometrically up to sqrt(2)*W across the diagonal.
+                            off_target = (
+                                abs(along / target - 1.0) > tol
+                                or across < target * 0.55
+                                or across > target * 1.55
+                            )
+                        else:
+                            off_target = max(abs(adj_td_u / target - 1.0), abs(adj_td_v / target - 1.0)) > tol
 
                         if tile_mode == "FIT_LOCKED":
                             fit_groups[fit_key][3].append((f_idx, uvs, off_target))
@@ -296,11 +323,21 @@ def check_object_trim_health(
                                     if key not in rim_hints:
                                         hint = side_band_hint(f_lay, key[2], tol)
                                         rim_hints[key] = f"侧壁 {key[2] * 100:g} cm，{hint}"
+                            elif bevel_val == 2 and tile_mode in ("TILE_U", "TILE_V"):
+                                along, across = (adj_td_u, adj_td_v) if tile_mode == "TILE_U" else (adj_td_v, adj_td_u)
+                                width = h_m if tile_mode == "TILE_U" else w_m
+                                if across > 1e-4 and abs(along / target - 1.0) <= tol:
+                                    bevel_w = width * target / across
+                                    key = ("bevel", sid, rid, round(bevel_w, 5))
+                                    if key not in rim_hints:
+                                        hint = side_band_hint(f_lay, key[3], tol)
+                                        rim_hints[key] = f"倒角宽 {key[3] * 100:g} cm，{hint}"
 
                         if adj_td_u > 1e-4 and adj_td_v > 1e-4:
                             ratio = max(adj_td_u, adj_td_v) / min(adj_td_u, adj_td_v)
                             max_aspect_ratio = max(max_aspect_ratio, ratio)
-                            if (ratio - 1.0) > (tol if tile_mode == "FIT_LOCKED" else aspect_tol):
+                            eff_aspect_tol = 0.55 if is_planar_miter_bevel else (tol if tile_mode == "FIT_LOCKED" else aspect_tol)
+                            if (ratio - 1.0) > eff_aspect_tol:
                                 aspect_stretch.append(f_idx)
                         else:
                             degenerate_uv.append(f_idx)

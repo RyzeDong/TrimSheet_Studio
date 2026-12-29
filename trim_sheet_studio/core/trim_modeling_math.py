@@ -682,3 +682,197 @@ def classify_boundary_loops_2d(loops_2d):
     stats[outer_idx]["role"] = "OUTER"
     return stats
 
+
+VALID_PATH_ALIGNS = ("CENTER", "LEFT", "RIGHT")
+
+
+def _rotate_vec_around_axis(vec, axis, cos_a, sin_a):
+    """Rodrigues rotation of `vec` around unit `axis` by angle `(cos_a, sin_a)`."""
+    k_dot_v = _v_dot(axis, vec)
+    k_cross_v = _v_cross(axis, vec)
+    return _v_add(
+        _v_add(_v_scale(vec, cos_a), _v_scale(k_cross_v, sin_a)),
+        _v_scale(axis, k_dot_v * (1.0 - cos_a)),
+    )
+
+
+def compute_path_strip_geometry(
+    points,
+    width_m=0.25,
+    *,
+    closed=False,
+    ref_normal=None,
+    align="CENTER",
+    flip_normal=False,
+    miter_limit=2.5,
+):
+    """
+    Pure-Python geometry solver that sweeps an equal-width pure-quad Trim strip along an
+    open polyline or closed 2D/3D path (arches, S-curves, cornices, edge loops).
+
+    Uses Newell plane detection for planar paths and Rotation-Minimizing (Parallel Transport)
+    frames for 3D space curves so S-curves never suffer Frenet twist flips.
+    """
+    al = str(align or "CENTER").upper()
+    if al not in VALID_PATH_ALIGNS:
+        raise ValueError(f"不支持的路径对齐方式: {align}")
+    w = float(width_m)
+    if w <= 1e-4:
+        raise ValueError("条带宽度必须大于 0")
+    mlim = max(1.0, float(miter_limit))
+
+    # Deduplicate consecutive coincident points
+    pts = []
+    for raw in points or ():
+        p = (float(raw[0]), float(raw[1]), float(raw[2]))
+        if not pts or _v_len(_v_sub(p, pts[-1])) > 1e-6:
+            pts.append(p)
+    if closed and len(pts) > 1 and _v_len(_v_sub(pts[-1], pts[0])) <= 1e-6:
+        pts.pop()
+    min_pts = 3 if closed else 2
+    if len(pts) < min_pts:
+        raise ValueError("路径有效顶点数不足，无法生成条带")
+
+    m = len(pts)
+    seg_count = m if closed else (m - 1)
+    seg_dirs = []
+    seg_lens = []
+    for i in range(seg_count):
+        j = (i + 1) % m
+        dv = _v_sub(pts[j], pts[i])
+        ln = _v_len(dv)
+        if ln <= 1e-6:
+            raise ValueError("路径包含零长度线段，无法生成条带")
+        seg_lens.append(ln)
+        seg_dirs.append(_v_scale(dv, 1.0 / ln))
+    total_len = sum(seg_lens)
+
+    # Detect best-fit plane normal via Newell / cross products
+    plane_n = None
+    if ref_normal is not None:
+        rn = (float(ref_normal[0]), float(ref_normal[1]), float(ref_normal[2]))
+        if _v_len(rn) > 1e-8:
+            plane_n = _v_norm(rn, "ref_normal")
+
+    newell = (0.0, 0.0, 0.0)
+    if m >= 3:
+        nx = ny = nz = 0.0
+        for i in range(m):
+            a = pts[i]
+            b = pts[(i + 1) % m]
+            nx += (a[1] - b[1]) * (a[2] + b[2])
+            ny += (a[2] - b[2]) * (a[0] + b[0])
+            nz += (a[0] - b[0]) * (a[1] + b[1])
+        if _v_len((nx, ny, nz)) > 1e-8:
+            newell = _v_norm((nx, ny, nz), "newell")
+        else:
+            # Open 2-segment / near-collinear curve fallback
+            p0 = pts[0]
+            for i in range(1, m - 1):
+                c = _v_cross(_v_sub(pts[i], p0), _v_sub(pts[i + 1], pts[i]))
+                if _v_len(c) > 1e-8:
+                    newell = _v_norm(c, "plane")
+                    break
+
+    is_planar = False
+    cand_n = None
+    if _v_len(newell) > 0.5:
+        cand_n = newell
+    elif plane_n is not None:
+        cand_n = plane_n
+    if cand_n is not None:
+        p0 = pts[0]
+        tol = max(1e-3, 1e-3 * total_len)
+        max_dev = max(abs(_v_dot(_v_sub(p, p0), cand_n)) for p in pts)
+        if max_dev <= tol:
+            is_planar = True
+            if plane_n is not None and abs(_v_dot(plane_n, cand_n)) > 0.9:
+                cand_n = plane_n if _v_dot(plane_n, cand_n) >= 0.0 else _v_scale(plane_n, -1.0)
+            plane_n = cand_n
+
+    # Build per-segment unit normals using constant plane normal or Parallel Transport (RMF)
+    seg_normals = []
+    if is_planar and plane_n is not None:
+        # Ensure normal is strictly perpendicular to every segment
+        for t in seg_dirs:
+            n_orth = _v_sub(plane_n, _v_scale(t, _v_dot(plane_n, t)))
+            seg_normals.append(_v_norm(n_orth, "seg_normal") if _v_len(n_orth) > 1e-6 else plane_n)
+    else:
+        t0 = seg_dirs[0]
+        seed_n = plane_n
+        if seed_n is None or abs(_v_dot(seed_n, t0)) > 0.98:
+            seed_n = (0.0, 0.0, 1.0) if abs(t0[2]) < 0.9 else (0.0, 1.0, 0.0)
+        n0 = _v_sub(seed_n, _v_scale(t0, _v_dot(seed_n, t0)))
+        cur_n = _v_norm(n0, "init_normal")
+        seg_normals.append(cur_n)
+        for i in range(1, seg_count):
+            t_prev = seg_dirs[i - 1]
+            t_cur = seg_dirs[i]
+            axis = _v_cross(t_prev, t_cur)
+            sin_a = _v_len(axis)
+            cos_a = max(-1.0, min(1.0, _v_dot(t_prev, t_cur)))
+            if sin_a > 1e-7:
+                ax_u = _v_scale(axis, 1.0 / sin_a)
+                cur_n = _rotate_vec_around_axis(cur_n, ax_u, cos_a, sin_a)
+            elif cos_a < -0.999:
+                cur_n = _v_scale(cur_n, -1.0)
+            # Re-orthogonalize against t_cur to prevent drift
+            cur_n = _v_sub(cur_n, _v_scale(t_cur, _v_dot(cur_n, t_cur)))
+            cur_n = _v_norm(cur_n, "transport_normal")
+            seg_normals.append(cur_n)
+
+    # Transverse left vector per segment: side = N x T (so T x side == +N for CCW quads)
+    seg_sides = [_v_norm(_v_cross(n, t), "side") for n, t in zip(seg_normals, seg_dirs)]
+
+    if al == "CENTER":
+        d_right, d_left = -0.5 * w, 0.5 * w
+    elif al == "LEFT":
+        d_right, d_left = 0.0, w
+    else:
+        d_right, d_left = -w, 0.0
+
+    verts = []
+    for i in range(m):
+        if not closed and i == 0:
+            side_v = seg_sides[0]
+            scale = 1.0
+        elif not closed and i == m - 1:
+            side_v = seg_sides[-1]
+            scale = 1.0
+        else:
+            s_prev = seg_sides[(i - 1) % seg_count]
+            s_next = seg_sides[i % seg_count]
+            bis = _v_add(s_prev, s_next)
+            blen = _v_len(bis)
+            if blen <= 1e-6:
+                side_v = s_next
+                scale = 1.0
+            else:
+                side_v = _v_scale(bis, 1.0 / blen)
+                cos_half = max(1.0 / mlim, abs(_v_dot(side_v, s_next)))
+                scale = min(mlim, 1.0 / cos_half)
+        p = pts[i]
+        v_r = _v_add(p, _v_scale(side_v, d_right * scale))
+        v_l = _v_add(p, _v_scale(side_v, d_left * scale))
+        verts.append(v_r)
+        verts.append(v_l)
+
+    faces = []
+    for i in range(seg_count):
+        j = (i + 1) % m
+        vr0, vl0 = 2 * i, 2 * i + 1
+        vr1, vl1 = 2 * j, 2 * j + 1
+        if flip_normal:
+            faces.append((vr0, vl0, vl1, vr1))
+        else:
+            faces.append((vr0, vr1, vl1, vl0))
+
+    return {
+        "verts": verts,
+        "faces": faces,
+        "segment_lengths": seg_lens,
+        "total_length_m": total_len,
+        "strip_width_m": w,
+        "is_closed": bool(closed),
+        "is_planar": bool(is_planar),
+    }

@@ -695,6 +695,55 @@ class TestGapSolverAndPeriodMath(unittest.TestCase):
         self.assertAlmostEqual(res_cls[1]["area"], 4.0, places=6)
         self.assertEqual(modeling_math_mod.classify_boundary_loops_2d([outer_sq])[0]["role"], "OUTER")
 
+    def test_v079_path_strip_geometry_solver(self):
+        # 1) Planar XZ semicircle arch (open path) -> constant width, pure quads, outward +Y/-Y consistent normals
+        arch_pts = [(math.cos(math.pi * i / 8.0), 0.0, math.sin(math.pi * i / 8.0)) for i in range(9)]
+        rec = modeling_math_mod.compute_path_strip_geometry(arch_pts, 0.25, closed=False, align="CENTER")
+        self.assertTrue(rec["is_planar"])
+        self.assertFalse(rec["is_closed"])
+        self.assertEqual(len(rec["faces"]), 8)
+        self.assertEqual(len(rec["verts"]), 18)
+        for i in range(9):
+            vr = rec["verts"][2 * i]
+            vl = rec["verts"][2 * i + 1]
+            # Endpoints have exact width 0.25; interior miter vertices stay close to 0.25 for gentle 22.5 deg bend
+            d = math.dist(vr, vl)
+            self.assertGreaterEqual(d, 0.249)
+            self.assertLessEqual(d, 0.27)
+
+        # 2) Closed rectangular loop -> exact 4 quads, exact sqrt(2)*W diagonals at 90-deg miters
+        rect_pts = [(0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (2.0, 1.0, 0.0), (0.0, 1.0, 0.0)]
+        crec = modeling_math_mod.compute_path_strip_geometry(rect_pts, 0.2, closed=True, align="LEFT")
+        self.assertTrue(crec["is_closed"])
+        self.assertEqual(len(crec["faces"]), 4)
+        self.assertEqual(len(crec["verts"]), 8)
+        for i in range(4):
+            self.assertAlmostEqual(math.dist(crec["verts"][2 * i], crec["verts"][2 * i + 1]), 0.2 * math.sqrt(2.0), places=5)
+
+        # 3) 3D S-curve (non-planar) -> RMF frames keep consecutive face normals smooth without flip
+        s_pts = [(i * 0.5, math.sin(i * 0.6), 0.2 * math.cos(i * 0.4)) for i in range(10)]
+        srec = modeling_math_mod.compute_path_strip_geometry(s_pts, 0.2, closed=False, align="RIGHT")
+        self.assertFalse(srec["is_planar"])
+        self.assertEqual(len(srec["faces"]), 9)
+        prev_n = None
+        for f in srec["faces"]:
+            a, b, _c, d = (srec["verts"][idx] for idx in f)
+            e1 = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+            e2 = (d[0] - a[0], d[1] - a[1], d[2] - a[2])
+            n = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0])
+            ln = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+            self.assertGreater(ln, 1e-5)
+            nu = (n[0] / ln, n[1] / ln, n[2] / ln)
+            if prev_n is not None:
+                self.assertGreater(nu[0] * prev_n[0] + nu[1] * prev_n[1] + nu[2] * prev_n[2], 0.5)
+            prev_n = nu
+
+        # 4) Invalid input guards
+        with self.assertRaises(ValueError):
+            modeling_math_mod.compute_path_strip_geometry([(0, 0, 0)], 0.25)
+        with self.assertRaises(ValueError):
+            modeling_math_mod.compute_path_strip_geometry([(0, 0, 0), (1, 0, 0)], 0.0)
+
     def test_calibration_paint_region_clamped(self):
         try:
             import numpy as np

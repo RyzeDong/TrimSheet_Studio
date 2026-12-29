@@ -14,6 +14,7 @@ from mathutils import Matrix, Vector
 
 from ..schema.layout_schema import get_region_by_id, index_regions_by_id
 from ..schema.mesh_attrs import (
+    ATTR_FACE_BEVEL,
     ATTR_FACE_RIM,
     ATTR_FACE_SHEET_ID,
     ATTR_FACE_REGION_ID,
@@ -57,6 +58,7 @@ from .transaction import draft, commit_group, material_slot, metric_matrix, unit
 from .trim_modeling_math import (
     build_trim_frame_recipe,
     classify_boundary_loops_2d,
+    compute_path_strip_geometry,
     compute_strip_to_tube_geometry,
     compute_strip_turn_geometry,
     resolve_region_strip_width,
@@ -610,12 +612,41 @@ def bevel_trim_edges(
                 v.co = mw_inv @ v.co
             bm.normal_update()
 
+            bevel_layer = layers[ATTR_FACE_BEVEL]
+            autocut_layer = layers[ATTR_EDGE_AUTOCUT]
+            new_face_set = set(new_faces)
             for nf in new_faces:
+                for e in nf.edges:
+                    if e[autocut_layer]:
+                        e[autocut_layer] = 0
                 nf[sheet_layer] = sid
                 nf[region_layer] = rid
+                ext_adj = [
+                    adj for e in nf.edges for adj in e.link_faces
+                    if adj.is_valid and adj not in new_face_set
+                ]
+                is_planar = (
+                    len(nf.verts) == 4
+                    and bool(ext_adj)
+                    and all(adj.normal.dot(nf.normal) > 0.999 for adj in ext_adj)
+                )
+                if len(nf.verts) != 4:
+                    nf[bevel_layer] = 3
+                elif is_planar:
+                    nf[bevel_layer] = 1
+                else:
+                    nf[bevel_layer] = 2
                 rot_steps = 0
                 if len(nf.verts) == 4:
-                    fr = get_quad_frame(nf, mw, 0)
+                    fr = get_quad_frame(
+                        nf,
+                        mw,
+                        0,
+                        rim_layer=layers[ATTR_FACE_RIM],
+                        bevel_layer=bevel_layer,
+                        sheet_layer=sheet_layer,
+                        region_layer=region_layer,
+                    )
                     if fr is not None:
                         if tile_mode == "TILE_U" and fr["len_v"] > fr["len_u"] + 1e-4:
                             rot_steps = 1
@@ -626,7 +657,6 @@ def bevel_trim_edges(
                 if mat_idx is not None:
                     nf.material_index = mat_idx
 
-            new_face_set = set(new_faces)
             touched_rebuilt = {
                 adj
                 for nf in new_faces
@@ -2182,3 +2212,380 @@ def solidify_trim_faces(
         return {"ok": False, "error": str(exc)}
 
 
+def _extract_ordered_edge_chains(edges):
+    """
+    Order a collection of BMEdges into open or closed vertex chains.
+    Returns `(chains, error)` where each chain is `(verts_list, is_closed)`.
+    Rejects branching vertices (degree > 2) cleanly.
+    """
+    edge_set = {e for e in edges if e.is_valid}
+    if not edge_set:
+        return [], "请先选中连续的边链或曲线"
+    adj = {}
+    for e in edge_set:
+        v0, v1 = e.verts
+        adj.setdefault(v0, []).append((v1, e))
+        adj.setdefault(v1, []).append((v0, e))
+    if any(len(items) > 2 for items in adj.values()):
+        return [], "选中边链存在分叉（T 字口），请选择单条连续边链"
+
+    visited_edges = set()
+    chains = []
+
+    def _walk(start_v, first_edge):
+        verts = [start_v]
+        cur_v = start_v
+        cur_e = first_edge
+        while cur_e is not None and cur_e not in visited_edges:
+            visited_edges.add(cur_e)
+            nxt_v = cur_e.other_vert(cur_v)
+            if nxt_v == start_v:
+                return verts, True
+            verts.append(nxt_v)
+            cur_v = nxt_v
+            nxt_edges = [e for _v, e in adj.get(cur_v, ()) if e not in visited_edges]
+            cur_e = nxt_edges[0] if nxt_edges else None
+        return verts, False
+
+    # Open chains first (start from degree-1 endpoints)
+    for v, items in adj.items():
+        if len(items) == 1 and items[0][1] not in visited_edges:
+            chains.append(_walk(v, items[0][1]))
+    # Closed loops next
+    for e in edge_set:
+        if e not in visited_edges:
+            chains.append(_walk(e.verts[0], e))
+    return chains, ""
+
+
+def _sample_curve_polylines(context, curve_obj, curve_resolution=0):
+    """Evaluate a Blender Curve object into 1:1 metric world-space polylines `[(pts, is_closed), ...]`."""
+    mw = metric_matrix(curve_obj)
+    if abs(mw.to_3x3().determinant()) < 1e-12:
+        return [], "曲线物体存在零缩放，无法生成路径条带"
+
+    temp_obj = None
+    temp_curve = None
+    eval_mesh = None
+    bm = None
+    try:
+        depsgraph = context.evaluated_depsgraph_get()
+        src_obj = curve_obj
+        if int(curve_resolution) > 0:
+            temp_curve = curve_obj.data.copy()
+            temp_curve.resolution_u = max(1, min(64, int(curve_resolution)))
+            temp_curve.bevel_depth = 0.0
+            temp_curve.extrude = 0.0
+            temp_obj = bpy.data.objects.new("_TSS_TempCurve", temp_curve)
+            temp_obj.matrix_world = curve_obj.matrix_world.copy()
+            context.scene.collection.objects.link(temp_obj)
+            depsgraph.update()
+            src_obj = temp_obj
+        eval_obj = src_obj.evaluated_get(depsgraph)
+        eval_mesh = bpy.data.meshes.new_from_object(eval_obj)
+        bm = bmesh.new()
+        bm.from_mesh(eval_mesh)
+        bm.edges.ensure_lookup_table()
+        raw_chains, err = _extract_ordered_edge_chains(bm.edges)
+        if err:
+            return [], err
+        polylines = []
+        for verts, is_closed in raw_chains:
+            pts = [tuple(mw @ v.co) for v in verts]
+            if len(pts) >= (3 if is_closed else 2):
+                polylines.append((pts, is_closed))
+        if not polylines:
+            return [], "曲线没有可采样的有效路径段"
+        return polylines, ""
+    finally:
+        if bm is not None:
+            bm.free()
+        if eval_mesh is not None:
+            bpy.data.meshes.remove(eval_mesh)
+        if temp_obj is not None:
+            bpy.data.objects.remove(temp_obj, do_unlink=True)
+        if temp_curve is not None:
+            bpy.data.curves.remove(temp_curve)
+
+
+def create_path_strip(
+    context,
+    obj,
+    layout=None,
+    *,
+    width_m=0.25,
+    snap_to_region_width=True,
+    align="CENTER",
+    flip_normal=False,
+    curve_resolution=0,
+    region_id=0,
+    image=None,
+    uv_layer_name="",
+    repeat_mode="REPEAT",
+    anchor_mode="START",
+    strip_scale_mode="KEEP_ASPECT",
+    keep_uv_in_01=True,
+    auto_assign_material=True,
+):
+    """
+    Feature 3: Sweep a pure-quad, equal-width, seam-free Trim strip along:
+    - A Blender `CURVE` object (Object Mode) -> creates a staged `TSS_PathStrip` mesh object.
+    - Selected Edit-Mode edge chain(s) on a `MESH` (or wireframe mesh in Object Mode).
+    Tags all strip faces with `tss_bevel = 4` so arched/curved segments unwrap continuously
+    with zero seams and remain compatible with Thickness, Bevel, and `更新模型与UV`.
+    """
+    if obj is None or obj.type not in ("CURVE", "MESH"):
+        return {"ok": False, "error": "请先选中一条曲线物体，或在网格编辑模式下选中连续边链"}
+
+    img, sid, reg = _resolve_sheet_and_region(layout, region_id, image=image) if layout else (image, 0, None)
+    if layout is not None and region_id and int(region_id) > 0 and reg is None:
+        return {"ok": False, "error": f"指定的区块 #{int(region_id)} 不存在，请检查当前图组分区"}
+    rid = int(reg["id"]) if reg is not None else 0
+    tile_mode = str(reg.get("tile_mode") or "TILE_U") if reg is not None else "TILE_U"
+    eff_width = (
+        resolve_region_strip_width(reg, fallback=width_m)
+        if (snap_to_region_width and reg is not None)
+        else max(0.005, float(width_m))
+    )
+
+    # --- Path A: CURVE object or Object-Mode Mesh -> creates a brand-new staged Mesh object ---
+    if obj.type == "CURVE" or obj.mode != "EDIT":
+        if obj.type == "CURVE":
+            polylines, err = _sample_curve_polylines(context, obj, curve_resolution=curve_resolution)
+            if err:
+                return {"ok": False, "error": err}
+            ref_normal = None
+        else:
+            mw_src, _mw_inv, mat_err = check_non_singular_metric_matrix(obj, "路径条带")
+            if mat_err:
+                return {"ok": False, "error": mat_err}
+            with draft(obj) as bm_src:
+                wire_or_bound = [e for e in bm_src.edges if e.is_wire or e.is_boundary]
+                raw_chains, err = _extract_ordered_edge_chains(wire_or_bound)
+                if err:
+                    return {"ok": False, "error": err}
+                polylines = [([tuple(mw_src @ v.co) for v in verts], is_closed) for verts, is_closed in raw_chains]
+            ref_normal = None
+
+        recipes = []
+        total_len = 0.0
+        for pts, is_closed in polylines:
+            try:
+                rec = compute_path_strip_geometry(
+                    pts,
+                    eff_width,
+                    closed=is_closed,
+                    ref_normal=ref_normal,
+                    align=align,
+                    flip_normal=flip_normal,
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            recipes.append(rec)
+            total_len += rec["total_length_m"]
+
+        scene = getattr(context, "scene", None)
+        inv_u = 1.0 / max(1e-6, float(unit_scale(scene)))
+        all_verts = []
+        all_faces = []
+        face_dirs = []
+        for rec in recipes:
+            base = len(all_verts)
+            for vx, vy, vz in rec["verts"]:
+                all_verts.append((vx * inv_u, vy * inv_u, vz * inv_u))
+            for f_idx, f_ids in enumerate(rec["faces"]):
+                all_faces.append(tuple(base + idx for idx in f_ids))
+                p0 = Vector(rec["verts"][f_ids[0]])
+                p1 = Vector(rec["verts"][f_ids[1 if not flip_normal else 3]])
+                face_dirs.append(p1 - p0)
+
+        new_name = f"{obj.name}_TrimStrip"
+        mesh = bpy.data.meshes.new(new_name)
+        new_obj = bpy.data.objects.new(new_name, mesh)
+        try:
+            mesh.from_pydata(all_verts, [], all_faces)
+            mesh.update()
+            mat_idx = None
+            mats_to_append = ()
+            if auto_assign_material and img is not None and rid > 0:
+                mat = ensure_trim_material_for_image(img, uv_name=uv_layer_name)
+                if mat is not None:
+                    mat_idx, mats_to_append = material_slot(new_obj, mat)
+
+            with draft(new_obj) as bm_new:
+                bm_new.faces.ensure_lookup_table()
+                if uv_layer_name and bm_new.loops.layers.uv.get(uv_layer_name) is None:
+                    bm_new.loops.layers.uv.new(uv_layer_name)
+                layers = ensure_bmesh_layers(bm_new)
+                sheet_layer = layers[ATTR_FACE_SHEET_ID]
+                region_layer = layers[ATTR_FACE_REGION_ID]
+                orient_layer = layers[ATTR_FACE_ORIENT]
+                zone_layer = layers[ATTR_FACE_ZONE]
+                bevel_layer = layers[ATTR_FACE_BEVEL]
+                mw_new = metric_matrix(new_obj)
+
+                for face, dvec in zip(bm_new.faces, face_dirs):
+                    face[bevel_layer] = 4
+                    if rid > 0:
+                        face[sheet_layer] = sid
+                        face[region_layer] = rid
+                        face[zone_layer] = 1
+                        face[orient_layer] = _pick_orient_for_world_axis(
+                            face, mw_new, dvec, tile_mode=tile_mode, exact_sign=True
+                        )
+                        if mat_idx is not None:
+                            face.material_index = mat_idx
+
+                mapped = 0
+                if layout is not None and rid > 0:
+                    rep = stage_sync(
+                        new_obj,
+                        bm_new,
+                        layout,
+                        list(bm_new.faces),
+                        remainder_mode="STRICT_CROP",
+                        repeat_mode=repeat_mode,
+                        anchor_mode=anchor_mode,
+                        uv_layer_name=uv_layer_name,
+                        strip_scale_mode=strip_scale_mode,
+                        keep_uv_in_01=keep_uv_in_01,
+                        dissolve=False,
+                        allow_cuts=True,
+                        resize_mode="NONE",
+                    )
+                    mapped = int(rep.get("mapped_faces", 0))
+                commit_group([(new_obj, bm_new, mats_to_append)])
+        except (ValueError, RuntimeError) as exc:
+            bpy.data.objects.remove(new_obj, do_unlink=True)
+            bpy.data.meshes.remove(mesh)
+            return {"ok": False, "error": str(exc)}
+
+        if context.active_object is not None and context.active_object.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        col = getattr(context, "collection", None) or context.scene.collection
+        col.objects.link(new_obj)
+        for other in list(context.selected_objects):
+            try:
+                other.select_set(False)
+            except RuntimeError:
+                pass
+        new_obj.select_set(True)
+        context.view_layer.objects.active = new_obj
+        context.view_layer.update()
+        return {
+            "ok": True,
+            "object_name": new_obj.name,
+            "strip_count": len(recipes),
+            "face_count": len(all_faces),
+            "width_m": eff_width,
+            "total_length_m": round(total_len, 4),
+            "mapped_faces": mapped,
+            "mapped_uv": bool(layout is not None and mapped > 0),
+            "created_object": True,
+        }
+
+    # --- Path B: Edit Mode on MESH -> sweep strip(s) along selected edge chain(s) ---
+    mw, mw_inv, mat_err = check_non_singular_metric_matrix(obj, "路径条带")
+    if mat_err:
+        return {"ok": False, "error": mat_err}
+    mat_idx = _planned_material_slot(obj, img, uv_layer_name, auto_assign_material and rid > 0)
+
+    try:
+        with draft(obj) as bm:
+            layers = ensure_bmesh_layers(bm)
+            sheet_layer = layers[ATTR_FACE_SHEET_ID]
+            region_layer = layers[ATTR_FACE_REGION_ID]
+            orient_layer = layers[ATTR_FACE_ORIENT]
+            zone_layer = layers[ATTR_FACE_ZONE]
+            bevel_layer = layers[ATTR_FACE_BEVEL]
+
+            sel_edges = [e for e in bm.edges if e.select and not e.hide]
+            raw_chains, err = _extract_ordered_edge_chains(sel_edges)
+            if err:
+                return {"ok": False, "error": err}
+
+            start_zone = max((int(f[zone_layer]) for f in bm.faces), default=0) + 1
+            next_zone = start_zone
+            new_faces = []
+            total_len = 0.0
+            for verts, is_closed in raw_chains:
+                # If the selected edge chain lies on existing faces, align the strip plane to their average normal
+                chain_vset = set(verts)
+                adj_faces = {
+                    f for e in sel_edges
+                    if e.verts[0] in chain_vset and e.verts[1] in chain_vset
+                    for f in e.link_faces if f.is_valid
+                }
+                ref_n = None
+                if adj_faces:
+                    nsum = Vector((0.0, 0.0, 0.0))
+                    for af in adj_faces:
+                        nsum += metric_face_normal(af, mw)
+                    if nsum.length > 1e-6:
+                        ref_n = tuple(nsum.normalized())
+
+                pts = [tuple(mw @ v.co) for v in verts]
+                rec = compute_path_strip_geometry(
+                    pts,
+                    eff_width,
+                    closed=is_closed,
+                    ref_normal=ref_n,
+                    align=align,
+                    flip_normal=flip_normal,
+                )
+                total_len += rec["total_length_m"]
+
+                bm_verts = [bm.verts.new(mw_inv @ Vector(co)) for co in rec["verts"]]
+                for f_ids in rec["faces"]:
+                    nf = bm.faces.new([bm_verts[idx] for idx in f_ids])
+                    nf[bevel_layer] = 4
+                    nf[zone_layer] = next_zone
+                    if rid > 0:
+                        nf[sheet_layer] = sid
+                        nf[region_layer] = rid
+                        p0 = Vector(rec["verts"][f_ids[0]])
+                        p1 = Vector(rec["verts"][f_ids[1 if not flip_normal else 3]])
+                        nf[orient_layer] = _pick_orient_for_world_axis(
+                            nf, mw, p1 - p0, tile_mode=tile_mode, exact_sign=True
+                        )
+                        if mat_idx is not None:
+                            nf.material_index = mat_idx
+                    new_faces.append(nf)
+                next_zone += 1
+
+            bm.normal_update()
+            mapped = 0
+            if layout is not None and rid > 0 and new_faces:
+                rep = stage_sync(
+                    obj,
+                    bm,
+                    layout,
+                    new_faces,
+                    remainder_mode="STRICT_CROP",
+                    repeat_mode=repeat_mode,
+                    anchor_mode=anchor_mode,
+                    uv_layer_name=uv_layer_name,
+                    strip_scale_mode=strip_scale_mode,
+                    keep_uv_in_01=keep_uv_in_01,
+                    dissolve=False,
+                    allow_cuts=True,
+                    resize_mode="NONE",
+                )
+                mapped = int(rep.get("mapped_faces", 0))
+
+            final_faces = [f for f in bm.faces if f.is_valid and start_zone <= int(f[zone_layer]) < next_zone]
+            select_modeling_result(bm, "FACE", final_faces or new_faces)
+            _commit_modeling(obj, bm, img, uv_layer_name, mat_idx if (rid > 0 and mat_idx is not None) else None)
+            return {
+                "ok": True,
+                "object_name": obj.name,
+                "strip_count": len(raw_chains),
+                "face_count": len(final_faces or new_faces),
+                "width_m": eff_width,
+                "total_length_m": round(total_len, 4),
+                "mapped_faces": mapped,
+                "mapped_uv": bool(layout is not None and mapped > 0),
+                "created_object": False,
+            }
+    except (ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}

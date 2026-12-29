@@ -28,7 +28,36 @@ from .period_math import (  # re-exported for backward compatibility
 # Local Quad Frame (world-consistent U+ right, V+ up + user orientation memory)
 # ---------------------------------------------------------------------------
 
-def get_quad_frame(face, matrix_world, orient_mask=0, *, rim_layer=None):
+def is_adjacent_same_region_planar_bevel(face, bevel_layer, sheet_layer=None, region_layer=None):
+    """Return True when an ordinary face shares a contiguous coplanar edge with a same-region 2D corner bevel."""
+    if bevel_layer is None or face[bevel_layer]:
+        return False
+    for edge in face.edges:
+        if not edge.is_contiguous:
+            continue
+        for other in edge.link_faces:
+            if other == face or other[bevel_layer] != 1:
+                continue
+            if other.normal.dot(face.normal) <= 0.9995:
+                continue
+            if region_layer is not None and other[region_layer] != face[region_layer]:
+                continue
+            if sheet_layer is not None and other[sheet_layer] != face[sheet_layer]:
+                continue
+            return True
+    return False
+
+
+def get_quad_frame(
+    face,
+    matrix_world,
+    orient_mask=0,
+    *,
+    rim_layer=None,
+    bevel_layer=None,
+    sheet_layer=None,
+    region_layer=None,
+):
     """
     Compute oriented corners & edges of a quad BMFace in world space.
     Returns dict:
@@ -107,18 +136,22 @@ def get_quad_frame(face, matrix_world, orient_mask=0, *, rim_layer=None):
     len_left = vec_l.length
     len_right = vec_r.length
 
-    # A solidified tube end consists of trapezoids between two rims.
-    # Rectify along the mean chord, preserving each shared radial edge.
-    # Ordinary architectural miters must retain their projected coordinates.
+    # Rectify solidified tube ends, bevel strips, curved path strips, and straight
+    # bars directly meeting a same-region 2D corner bevel so shared edges stay seamless.
     miter = None
-    rim_strip = False
+    rectify = False
     if rim_layer is not None and face[rim_layer]:
         def joins_rim(edge):
             return any(other != face and other[rim_layer] == face[rim_layer]
                        and other.normal.dot(face.normal) > 0.99999 for other in edge.link_faces)
-        rim_strip = ((joins_rim(e_left) and joins_rim(e_right))
-                     or (joins_rim(e_top) and joins_rim(e_bottom)))
-    if not rim_strip and len_bottom > 1e-6 and len_top > 1e-6 and len_left > 1e-6 and len_right > 1e-6:
+        rectify = ((joins_rim(e_left) and joins_rim(e_right))
+                   or (joins_rim(e_top) and joins_rim(e_bottom)))
+    if not rectify and bevel_layer is not None:
+        if face[bevel_layer] in (1, 2, 4):
+            rectify = True
+        elif is_adjacent_same_region_planar_bevel(face, bevel_layer, sheet_layer, region_layer):
+            rectify = True
+    if not rectify and len_bottom > 1e-6 and len_top > 1e-6 and len_left > 1e-6 and len_right > 1e-6:
         par_u = (vec_b / len_bottom).dot(vec_t / len_top) > 0.995
         par_v = (vec_l / len_left).dot(vec_r / len_right) > 0.995
         try_u = par_u and (not par_v or max(len_bottom, len_top) >= max(len_left, len_right))

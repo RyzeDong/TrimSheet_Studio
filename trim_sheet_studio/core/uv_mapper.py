@@ -12,7 +12,11 @@ from mathutils import Vector
 
 from ..schema.layout_schema import compute_padded_rect_uv
 from ..schema.mesh_attrs import (
-    ATTR_FACE_ORIENT, ATTR_FACE_RIM,
+    ATTR_FACE_BEVEL,
+    ATTR_FACE_ORIENT,
+    ATTR_FACE_REGION_ID,
+    ATTR_FACE_RIM,
+    ATTR_FACE_SHEET_ID,
     ATTR_FACE_FIT_MODE,
     ATTR_FACE_SYNCED_U,
     ATTR_FACE_SYNCED_V,
@@ -60,7 +64,15 @@ def map_quad_face_uv(
     orient_mask = int(face[orient_layer]) if orient_layer is not None else 0
     _rot, flip_u, flip_v = decode_orient(orient_mask)
 
-    frame = get_quad_frame(face, matrix_world, orient_mask, rim_layer=layers.get(ATTR_FACE_RIM))
+    frame = get_quad_frame(
+        face,
+        matrix_world,
+        orient_mask,
+        rim_layer=layers.get(ATTR_FACE_RIM),
+        bevel_layer=layers.get(ATTR_FACE_BEVEL),
+        sheet_layer=layers.get(ATTR_FACE_SHEET_ID),
+        region_layer=layers.get(ATTR_FACE_REGION_ID),
+    )
     if frame is None:
         return False
 

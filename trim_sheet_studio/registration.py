@@ -76,6 +76,9 @@ def _register_keymaps():
     mesh = addon_kc.keymaps.new(name="Mesh", space_type="EMPTY")
     for key in ("E", "ESC"):
         _ADDON_KEYMAPS.append((mesh, mesh.keymap_items.new("tss.quick_key", key, "PRESS", head=True)))
+    _ADDON_KEYMAPS.append(
+        (mesh, mesh.keymap_items.new("tss.quick_bevel", "B", "PRESS", ctrl=True, head=True))
+    )
 
     km = addon_kc.keymaps.new(name="3D View Generic", space_type="VIEW_3D")
     kmi_click = km.keymap_items.new("tss.dock_map_click", "LEFTMOUSE", "PRESS")

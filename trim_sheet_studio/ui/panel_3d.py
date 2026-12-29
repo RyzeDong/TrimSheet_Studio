@@ -190,7 +190,7 @@ def draw_quick_mode(self, context):
 
 
 class TSS_PT_modeling_3d(bpy.types.Panel):
-    """Ultra-clean 4-button Quick Modeling sub-panel strictly below the docked Trim Map."""
+    """Clean 4-button Quick Modeling sub-panel + Path Strip strictly below the docked Trim Map."""
 
     bl_label = "快速建模"
     bl_idname = "TSS_PT_modeling_3d"
@@ -208,7 +208,9 @@ class TSS_PT_modeling_3d(bpy.types.Panel):
         grid.scale_y = 1.25
         for key, label, hint, icon in TOOLS:
             grid.operator("tss.quick_mode", text=label, icon=icon, depress=key == tool).tool = key
-
+        row_path = ui.row(align=True)
+        row_path.scale_y = 1.1
+        row_path.operator("tss.path_strip", text="路径条带", icon="OUTLINER_OB_CURVE")
 
 
 def _message_lines(message, width):
@@ -242,20 +244,27 @@ class TSS_PT_quick_action(bpy.types.Panel):
 
     def draw(self, context):
         tool = active_tool(context)
-        label = {"strip_turn": "转折", "strip_to_tube": "变圆管",
-                 "trim_solidify": "加厚度", "trim_bevel": "倒角"}[tool]
+        label = {"strip_turn": "转折", "strip_to_tube": "圆管",
+                 "trim_solidify": "厚度", "trim_bevel": "倒角"}[tool]
         col = self.layout.column(align=True)
         col.scale_y = 1.0
-        col.operator("tss." + tool, text=f"执行<{label}>", icon="PLAY")
-        settings = settings_operator(context)
-        button = col.operator(settings, text="参数设置", icon="PREFERENCES")
-        if settings == "tss." + tool:
-            button.show_settings = True
-        if tool == "trim_solidify":
+        if tool == "trim_bevel":
+            col.operator("tss.quick_bevel", text="执行<倒角>", icon="PLAY")
             row = col.row(align=True)
-            row.operator("tss.select_rim", text="选中侧壁").part = "ALL"
-            row.operator("tss.select_rim", text="外圈").part = "OUTER"
-            row.operator("tss.select_rim", text="内圈").part = "INNER"
+            row.operator("tss.select_bevel", text="选中倒角面").scope = "BEVEL"
+            row.operator("tss.select_bevel", text="同区块面").scope = "SAME_REGION"
+            col.operator("tss.cancel_bevel", text="取消倒角", icon="LOOP_BACK")
+        else:
+            col.operator("tss." + tool, text=f"执行<{label}>", icon="PLAY")
+            settings = settings_operator(context)
+            button = col.operator(settings, text="参数设置", icon="PREFERENCES")
+            if settings == "tss." + tool:
+                button.show_settings = True
+            if tool == "trim_solidify":
+                row = col.row(align=True)
+                row.operator("tss.select_rim", text="选中侧壁").part = "ALL"
+                row.operator("tss.select_rim", text="外圈").part = "OUTER"
+                row.operator("tss.select_rim", text="内圈").part = "INNER"
         col.operator("tss.quick_mode", text="退出操作", icon="X").tool = "EXIT"
         message, error = feedback(context)
         box = self.layout.box().column(align=True)
