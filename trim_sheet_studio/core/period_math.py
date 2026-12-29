@@ -50,15 +50,18 @@ def get_face_cut_period(
     return None
 
 
-def cycle(length, period, mode, anchor, offset=None):
+def cycle(length, period, mode, anchor, offset=None, phase_shift=0.0, lock_phase=False):
     """Return starting phase and number of cycles, in texture-period units."""
     if not period:
         return 0.0, 1.0
     n = length / period
     if not math.isfinite(n) or n > 8192:
         raise ValueError("切线数超出安全范围，请检查模型单位和区块尺寸")
+    shift = float(phase_shift or 0.0)
     if offset is not None:
-        return offset / period, n
+        return offset / period + shift, n
+    if lock_phase:
+        return shift, n
     if mode != "STRICT_CROP":
         counts = {
             "FIT_CEIL": math.ceil(n - 1e-6),
@@ -67,13 +70,15 @@ def cycle(length, period, mode, anchor, offset=None):
         }
         if mode not in counts:
             raise ValueError(f"无效的铺不整处理方式: {mode}")
-        return 0.0, max(1, counts[mode])
+        return shift, max(1, counts[mode])
     rem = n - math.floor(n)
     if rem < 1e-6 or 1.0 - rem < 1e-6:
-        return 0.0, n
+        return shift, n
     if anchor == "CENTER":
-        return ((1.0 - n) / 2.0 if n < 1.0 else -rem / 2.0), n
-    return (1.0 - rem if anchor == "END" else 0.0), n
+        base = ((1.0 - n) / 2.0 if n < 1.0 else -rem / 2.0)
+    else:
+        base = (1.0 - rem if anchor == "END" else 0.0)
+    return base + shift, n
 
 
 def phase(span, a, b):
@@ -108,12 +113,26 @@ def breakpoints(span):
     ]
 
 
-def sampling_spans(reg, fr, mode, anchor, keep, scale, run_offset=None):
+def sampling_spans(
+    reg,
+    fr,
+    mode,
+    anchor,
+    keep,
+    scale,
+    run_offset=None,
+    *,
+    phase_u=0.0,
+    phase_v=0.0,
+    phase_mode=0,
+):
     """Share the physical sampling interval between assignment, preview and final mapping."""
     rules = reg.get("rules", {}) if reg else {}
+    tile_mode = reg.get("tile_mode", "TILE_U") if reg else "TILE_U"
     spans = []
     # A shortened rigid trim crops from the bottom of its artwork at native density.
     # A taller request cannot fit without distortion and must remain diagnosable.
+    phys_w = max(1e-6, float(reg["physical_size_m"][0])) if reg else 1.0
     phys_h = max(1e-6, float(reg["physical_size_m"][1])) if reg else 1.0
     miter = fr.get("miter")
     if miter and miter.get("axis") == "U":
@@ -125,16 +144,40 @@ def sampling_spans(reg, fr, mode, anchor, keep, scale, run_offset=None):
     else:
         eff_u = float(fr["len_u"])
         eff_v = float(fr["len_v"])
+
+    pmode = int(phase_mode or 0)
+    pu = float(phase_u or 0.0)
+    pv = float(phase_v or 0.0)
+
     crop_height = (
         rules.get("fixed_height")
         and mode == "STRICT_CROP"
         and eff_v < phys_h - 1e-5
     )
-    if crop_height:
+    spatial_crop_v = (
+        pmode == 2
+        and tile_mode == "TILE_U"
+        and (eff_v < phys_h - 1e-5 or abs(pv) > 1e-6)
+        and eff_v <= phys_h + 1e-4
+    )
+    spatial_crop_u = (
+        pmode == 2
+        and tile_mode == "TILE_V"
+        and (eff_u < phys_w - 1e-5 or abs(pu) > 1e-6)
+        and eff_u <= phys_w + 1e-4
+    )
+    if crop_height or spatial_crop_v or spatial_crop_u:
         scale = "STRICT_TD"
     for axis in "UV":
-        if crop_height and axis == "V":
-            spans.append((0.0, eff_v / phys_h))
+        if axis == "V" and (crop_height or spatial_crop_v):
+            v_start = max(0.0, min(1.0 - 1e-6, pv)) if spatial_crop_v else 0.0
+            v_span = min(1.0 - v_start, eff_v / phys_h) if spatial_crop_v else (eff_v / phys_h)
+            spans.append((v_start, max(1e-6, v_span)))
+            continue
+        if axis == "U" and spatial_crop_u:
+            u_start = max(0.0, min(1.0 - 1e-6, pu))
+            u_span = min(1.0 - u_start, eff_u / phys_w)
+            spans.append((u_start, max(1e-6, u_span)))
             continue
         offset = run_offset if axis == "U" else None
         period = get_face_cut_period(
@@ -143,7 +186,12 @@ def sampling_spans(reg, fr, mode, anchor, keep, scale, run_offset=None):
         if offset is not None and not period:
             raise ValueError("连续铺设要求区块允许横向平铺")
         length = eff_u if axis == "U" else eff_v
-        spans.append(cycle(length, period, mode, anchor, offset))
+        axis_tiles = (axis == "U" and tile_mode in ("TILE_U", "TILE_UV")) or (
+            axis == "V" and tile_mode in ("TILE_V", "TILE_UV")
+        )
+        shift = (pu if axis == "U" else pv) if (axis_tiles and pmode > 0) else 0.0
+        lock = bool(axis_tiles and pmode == 2)
+        spans.append(cycle(length, period, mode, anchor, offset, phase_shift=shift, lock_phase=lock))
     return spans
 
 
@@ -505,5 +553,158 @@ def resolve_miter_cut_positions(raw_cuts, edge_bounds, eps=1e-5):
     return final_cuts, edge_cuts_t, inner_indices
 
 
+def wrap_phase_cycles(val, modulus=2.0, eps=1e-6):
+    """Wrap a cycle phase into [0, modulus), snapping values within eps of 0 or modulus cleanly to 0.0."""
+    mod = float(modulus)
+    if mod <= 0.0:
+        return float(val)
+    wrapped = float(val) % mod
+    if wrapped < eps or mod - wrapped < eps:
+        return 0.0
+    return wrapped
 
 
+def solve_linear_phase_from_samples(pts_2d, vals):
+    """
+    Fit a 2D affine scalar field z(x, y) = c0 + gx * x + gy * y from >= 3 non-collinear samples.
+    Returns `(c0, gx, gy, max_residual)` or None if degenerate.
+    """
+    n = len(pts_2d)
+    if n < 3 or len(vals) != n:
+        return None
+    mx = sum(float(p[0]) for p in pts_2d) / n
+    my = sum(float(p[1]) for p in pts_2d) / n
+    mz = sum(float(z) for z in vals) / n
+    sxx = sxy = syy = sxz = syz = 0.0
+    for (x, y), z in zip(pts_2d, vals):
+        dx = float(x) - mx
+        dy = float(y) - my
+        dz = float(z) - mz
+        sxx += dx * dx
+        sxy += dx * dy
+        syy += dy * dy
+        sxz += dx * dz
+        syz += dy * dz
+    det = sxx * syy - sxy * sxy
+    if abs(det) < 1e-12:
+        return None
+    gx = (syy * sxz - sxy * syz) / det
+    gy = (sxx * syz - sxy * sxz) / det
+    c0 = mz - gx * mx - gy * my
+    max_err = max(
+        abs((c0 + gx * float(x) + gy * float(y)) - float(z))
+        for (x, y), z in zip(pts_2d, vals)
+    )
+    return (c0, gx, gy, max_err)
+
+
+def _dot3(a, b):
+    return float(a[0]) * float(b[0]) + float(a[1]) * float(b[1]) + float(a[2]) * float(b[2])
+
+
+def _sub3(a, b):
+    return (float(a[0]) - float(b[0]), float(a[1]) - float(b[1]), float(a[2]) - float(b[2]))
+
+
+def compute_spatial_phase_projection(
+    ref_origin,
+    ref_axis_u,
+    ref_axis_v,
+    ref_phase_u,
+    ref_phase_v,
+    period_u,
+    period_v,
+    target_pts,
+    *,
+    tile_mode="TILE_U",
+    ref_u_bounds=(0.0, 1.0),
+    ref_v_bounds=(0.0, 1.0),
+    modulus=2.0,
+    eps=1e-5,
+):
+    """
+    Project 3D target polygon vertices onto a reference strip's world-space axes to compute
+    gap-bridging continuous phase offsets and exact integer-cycle bisect planes.
+    """
+    if not target_pts:
+        raise ValueError("缺少目标顶点")
+    pu = max(1e-6, float(period_u))
+    pv = max(1e-6, float(period_v))
+    rpu = float(ref_phase_u)
+    rpv = float(ref_phase_v)
+
+    u_proj_m = [_dot3(_sub3(pt, ref_origin), ref_axis_u) for pt in target_pts]
+    v_proj_m = [_dot3(_sub3(pt, ref_origin), ref_axis_v) for pt in target_pts]
+    u_lo_m, u_hi_m = min(u_proj_m), max(u_proj_m)
+    v_lo_m, v_hi_m = min(v_proj_m), max(v_proj_m)
+    span_u_m = max(0.0, u_hi_m - u_lo_m)
+    span_v_m = max(0.0, v_hi_m - v_lo_m)
+
+    tiles_u = tile_mode in ("TILE_U", "TILE_UV")
+    tiles_v = tile_mode in ("TILE_V", "TILE_UV")
+
+    if tiles_u:
+        u_cycles = [rpu + x / pu for x in u_proj_m]
+        phase_u = wrap_phase_cycles(rpu + u_lo_m / pu, modulus=modulus)
+        c_lo_u = rpu + u_lo_m / pu
+        c_hi_u = rpu + u_hi_m / pu
+        eps_cu = max(1e-5, eps / pu)
+        u_cut_planes_m = [
+            (k - rpu) * pu
+            for k in range(math.floor(c_lo_u) + 1, math.ceil(c_hi_u))
+            if c_lo_u + eps_cu < k < c_hi_u - eps_cu
+        ]
+    else:
+        ref_u0, ref_u1 = float(ref_u_bounds[0]), float(ref_u_bounds[1])
+        ref_u_span = max(1e-6, ref_u1 - ref_u0)
+        # Non-tiling axis: keep exact crop offset if chipped narrower than reference band
+        if span_u_m < ref_u_span - 1e-4 and u_lo_m >= ref_u0 - 1e-3 and u_hi_m <= ref_u1 + 1e-3:
+            off_u = max(0.0, min(1.0 - 1e-5, (u_lo_m - ref_u0) / ref_u_span))
+            phase_u = 0.0 if off_u < 1e-5 else off_u
+            u_cycles = [phase_u + (x - u_lo_m) / ref_u_span for x in u_proj_m]
+        else:
+            phase_u = 0.0
+            denom_u = max(1e-6, span_u_m)
+            u_cycles = [(x - u_lo_m) / denom_u for x in u_proj_m]
+        u_cut_planes_m = []
+
+    if tiles_v:
+        v_cycles = [rpv + y / pv for y in v_proj_m]
+        phase_v = wrap_phase_cycles(rpv + v_lo_m / pv, modulus=modulus)
+        c_lo_v = rpv + v_lo_m / pv
+        c_hi_v = rpv + v_hi_m / pv
+        eps_cv = max(1e-5, eps / pv)
+        v_cut_planes_m = [
+            (k - rpv) * pv
+            for k in range(math.floor(c_lo_v) + 1, math.ceil(c_hi_v))
+            if c_lo_v + eps_cv < k < c_hi_v - eps_cv
+        ]
+    else:
+        ref_v0, ref_v1 = float(ref_v_bounds[0]), float(ref_v_bounds[1])
+        ref_v_span = max(1e-6, ref_v1 - ref_v0)
+        if span_v_m < ref_v_span - 1e-4 and v_lo_m >= ref_v0 - 1e-3 and v_hi_m <= ref_v1 + 1e-3:
+            off_v = max(0.0, min(1.0 - 1e-5, (v_lo_m - ref_v0) / ref_v_span))
+            phase_v = 0.0 if off_v < 1e-5 else off_v
+            v_cycles = [phase_v + (y - v_lo_m) / ref_v_span for y in v_proj_m]
+        else:
+            phase_v = 0.0
+            denom_v = max(1e-6, span_v_m)
+            v_cycles = [(y - v_lo_m) / denom_v for y in v_proj_m]
+        v_cut_planes_m = []
+
+    return {
+        "u_proj_m": u_proj_m,
+        "v_proj_m": v_proj_m,
+        "u_lo_m": u_lo_m,
+        "u_hi_m": u_hi_m,
+        "v_lo_m": v_lo_m,
+        "v_hi_m": v_hi_m,
+        "span_u_m": span_u_m,
+        "span_v_m": span_v_m,
+        "phase_u": phase_u,
+        "phase_v": phase_v,
+        "u_cycles": u_cycles,
+        "v_cycles": v_cycles,
+        "u_cut_planes_m": u_cut_planes_m,
+        "v_cut_planes_m": v_cut_planes_m,
+    }

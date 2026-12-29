@@ -11,9 +11,13 @@ Strictly lower-level than `placement.py` and `assembly.py` (zero circular import
 
 import math
 import bmesh
+from mathutils import Vector
 
 from ..schema.mesh_attrs import (
     ATTR_FACE_BEVEL,
+    ATTR_FACE_PHASE_MODE,
+    ATTR_FACE_PHASE_U,
+    ATTR_FACE_PHASE_V,
     ATTR_FACE_RIM,
     ATTR_FACE_SHEET_ID,
     ATTR_FACE_REGION_ID,
@@ -45,6 +49,7 @@ from .period_math import (
     resolve_grid_axis_target,
     resolve_miter_cut_positions,
     uncut_phase,
+    wrap_phase_cycles,
 )
 from .ring_topology import (
     trace_quad_ring,
@@ -55,7 +60,13 @@ from .ring_topology import (
     phase,
     breakpoints,
 )
-from .uv_mapper import map_quad_face_uv, map_miter_tri_face_uv, map_non_quad_face_uv
+from .uv_mapper import (
+    compute_polygon_planar_axes,
+    map_quad_face_uv,
+    map_miter_tri_face_uv,
+    map_non_quad_face_uv,
+    map_spatial_polygon_face_uv,
+)
 from .solid_rim import adopt_legacy_rims
 from .transaction import metric_matrix, has_active_links
 
@@ -83,6 +94,11 @@ def _is_bevel_non_quad(face, bevel_layer):
         for e in face.edges
         for other in e.link_faces
     )
+
+
+def _is_spatial_phase_non_quad(face, phase_mode_layer):
+    """Return True for broken/jagged non-quad polygons managed by spatial phase continuation."""
+    return len(face.verts) != 4 and phase_mode_layer is not None and int(face[phase_mode_layer]) == 2
 
 
 def _expand_via_autocuts(seed_faces, autocut_layer):
@@ -239,6 +255,7 @@ def _find_dissolvable_autocut_edges(bm, layers, target_faces=None):
                 for key in (
                     ATTR_FACE_RIM,
                     ATTR_FACE_BEVEL,
+                    ATTR_FACE_PHASE_MODE,
                     ATTR_FACE_ZONE,
                     ATTR_FACE_ORIENT,
                     ATTR_FACE_UV,
@@ -246,6 +263,14 @@ def _find_dissolvable_autocut_edges(bm, layers, target_faces=None):
                 )
             )
         ):
+            continue
+        pmode = int(f0[layers[ATTR_FACE_PHASE_MODE]])
+        if pmode == 1 and (
+            abs(float(f0[layers[ATTR_FACE_PHASE_U]]) - float(f1[layers[ATTR_FACE_PHASE_U]])) > 1e-5
+            or abs(float(f0[layers[ATTR_FACE_PHASE_V]]) - float(f1[layers[ATTR_FACE_PHASE_V]])) > 1e-5
+        ):
+            continue
+        if pmode == 2 and f0.normal.dot(f1.normal) < 0.9999:
             continue
         # Quick Turn crops the end fragments, while the middle may still
         # record FIT_NEAREST. A prior sampling result is not a design break.
@@ -279,10 +304,10 @@ def _find_dissolvable_autocut_edges(bm, layers, target_faces=None):
     return [e for e in edges_to_dissolve if e in allowed], scope_faces
 
 
-def dissolve_autocut_edges_in_bm(bm, layers, target_faces=None):
+def dissolve_autocut_edges_in_bm(bm, layers, target_faces=None, mw=None):
     """
     Dissolve internal edges tagged `tss_autocut == 1`, preserving all TSS face attributes
-    (region_id, orient, fit_mode) across newly merged faces in O(F) time.
+    (region_id, orient, fit_mode, phase) across newly merged faces in O(F) time.
     Returns (dissolved_count, surviving_target_faces_set).
     """
     edges_to_dissolve, scope_faces = _find_dissolvable_autocut_edges(bm, layers, target_faces)
@@ -301,6 +326,10 @@ def dissolve_autocut_edges_in_bm(bm, layers, target_faces=None):
     comp_records = []
     vert_to_comps = {}
     visited = set()
+    pmode_layer = layers[ATTR_FACE_PHASE_MODE]
+    pu_layer = layers[ATTR_FACE_PHASE_U]
+    pv_layer = layers[ATTR_FACE_PHASE_V]
+    orient_layer = layers[ATTR_FACE_ORIENT]
     for seed in affected_faces:
         if seed in visited:
             continue
@@ -320,6 +349,22 @@ def dissolve_autocut_edges_in_bm(bm, layers, target_faces=None):
         in_scope = any(cf in scope_faces for cf in comp)
         was_selected = any(cf.select for cf in comp)
         attrs = {key: comp[0][layers[key]] for key in (*ALL_FACE_INT_ATTRS, *ALL_FACE_FLOAT_ATTRS)}
+        if int(attrs.get(ATTR_FACE_PHASE_MODE, 0)) == 2 and len(comp) > 1:
+            pu_vals = {round(float(cf[pu_layer]), 5) for cf in comp}
+            pv_vals = {round(float(cf[pv_layer]), 5) for cf in comp}
+            if len(pu_vals) > 1 or len(pv_vals) > 1:
+                from mathutils import Matrix
+
+                eff_mw = mw if mw is not None else Matrix.Identity(4)
+                axes = compute_polygon_planar_axes(comp[0], eff_mw, int(comp[0][orient_layer]))
+                if axes is not None:
+                    au, av, _n = axes
+                    if len(pu_vals) > 1:
+                        lead_u = min(comp, key=lambda cf: min((eff_mw @ v.co).dot(au) for v in cf.verts))
+                        attrs[ATTR_FACE_PHASE_U] = float(lead_u[pu_layer])
+                    if len(pv_vals) > 1:
+                        lead_v = min(comp, key=lambda cf: min((eff_mw @ v.co).dot(av) for v in cf.verts))
+                        attrs[ATTR_FACE_PHASE_V] = float(lead_v[pv_layer])
         comp_records.append((attrs, in_scope, was_selected))
         for cf in comp:
             for v in cf.verts:
@@ -505,8 +550,11 @@ def _tile(f, layers, mw, layout, sheets, region_maps, mode, anchor, repeat, keep
     if not fr or min(fr["len_u"], fr["len_v"]) < 1e-6:
         raise ValueError("需要有效的四边面")
     rules = reg.get("rules", {}) if reg else {}
+    phase_mode = int(f[layers[ATTR_FACE_PHASE_MODE]])
+    phase_u = float(f[layers[ATTR_FACE_PHASE_U]])
+    phase_v = float(f[layers[ATTR_FACE_PHASE_V]])
     # FIT_NEAREST would squeeze at least one whole period onto a small
-    # corner or bevel strip. Keep lengthwise density independent of rim/bevel cross width.
+    # corner or bevel strip, or distort a gap-bridged spatial phase continuation.
     if reg and reg["tile_mode"] in {"TILE_U", "TILE_V"}:
         rim = f[layers[ATTR_FACE_RIM]]
         bevel = f[layers[ATTR_FACE_BEVEL]]
@@ -515,12 +563,25 @@ def _tile(f, layers, mw, layout, sheets, region_maps, mode, anchor, repeat, keep
         )
         if rim or bevel in (1, 2, 4) or adj_bevel:
             scale = "STRICT_TD"
-        if turn_strip or ((rim or bevel in (1, 2, 4) or adj_bevel) and mode == "FIT_NEAREST"):
+        if turn_strip or phase_mode == 2 or ((rim or bevel in (1, 2, 4) or adj_bevel) and mode == "FIT_NEAREST"):
             mode = "STRICT_CROP"
+    elif reg and reg["tile_mode"] == "TILE_UV" and phase_mode == 2:
+        mode = "STRICT_CROP"
     mode = rules.get("crop", mode)
+    if phase_mode == 2 and reg and reg.get("tile_mode") in {"TILE_U", "TILE_V", "TILE_UV"}:
+        mode = "STRICT_CROP"
     repeat = rules.get("repeat", repeat)
     spans = sampling_spans(
-        reg, fr, mode, anchor, keep or repeat == "MIRROR", scale, offsets.get(f[layers[ATTR_FACE_ZONE]])
+        reg,
+        fr,
+        mode,
+        anchor,
+        keep or repeat == "MIRROR",
+        scale,
+        offsets.get(f[layers[ATTR_FACE_ZONE]]),
+        phase_u=phase_u,
+        phase_v=phase_v,
+        phase_mode=phase_mode,
     )
     return reg, lay, mode, repeat, spans
 
@@ -932,12 +993,16 @@ def _build_continuous_strips(
     zone_layer = layers[ATTR_FACE_ZONE]
     lock_layer = layers[ATTR_EDGE_LOCK]
     bevel_layer = layers[ATTR_FACE_BEVEL]
+    phase_mode_layer = layers[ATTR_FACE_PHASE_MODE]
+    phase_u_layer = layers[ATTR_FACE_PHASE_U]
+    phase_v_layer = layers[ATTR_FACE_PHASE_V]
     offset_zones = offsets or {}
     cross_override = cross_len_override or {}
     rim_layer = layers[ATTR_FACE_RIM]
 
     for axis_idx, axis in ((0, "U"), (1, "V")):
         valid_modes = ("TILE_U", "TILE_UV") if axis == "U" else ("TILE_V", "TILE_UV")
+        phase_layer = phase_u_layer if axis == "U" else phase_v_layer
         visited = set()
 
         def _edge_spec(fr, side):
@@ -978,6 +1043,7 @@ def _build_continuous_strips(
 
         def _effective_period(reg, mode, fr, face=None):
             rules = reg.get("rules", {}) if reg else {}
+            phys_w = max(1e-6, float(reg["physical_size_m"][0]))
             phys_h = max(1e-6, float(reg["physical_size_m"][1]))
             eff_len_u = cross_override.get(face, fr["len_u"]) if (face is not None and axis == "V") else fr["len_u"]
             eff_len_v = cross_override.get(face, fr["len_v"]) if (face is not None and axis == "U") else fr["len_v"]
@@ -986,12 +1052,19 @@ def _build_continuous_strips(
                 and mode == "STRICT_CROP"
                 and eff_len_v < phys_h - 1e-5
             )
+            spatial_crop = False
+            if face is not None and int(face[phase_mode_layer]) == 2:
+                tm = reg.get("tile_mode", "TILE_U")
+                if tm == "TILE_U" and (eff_len_v < phys_h - 1e-5 or abs(float(face[phase_v_layer])) > 1e-6) and eff_len_v <= phys_h + 1e-4:
+                    spatial_crop = True
+                elif tm == "TILE_V" and (eff_len_u < phys_w - 1e-5 or abs(float(face[phase_u_layer])) > 1e-6) and eff_len_u <= phys_w + 1e-4:
+                    spatial_crop = True
             strict_strip = face is not None and (
                 face[rim_layer]
                 or face[bevel_layer] in (1, 2, 4)
                 or is_adjacent_same_region_planar_bevel(face, bevel_layer, sheet_layer, region_layer)
             )
-            eff_scale = "STRICT_TD" if crop_height or strict_strip else strip_scale_mode
+            eff_scale = "STRICT_TD" if crop_height or spatial_crop or strict_strip else strip_scale_mode
             return get_face_cut_period(reg, axis, True, eff_scale, eff_len_u, eff_len_v)
 
         def _strip_key(f, fr):
@@ -1006,6 +1079,8 @@ def _build_continuous_strips(
             if not period:
                 return None
             _rot, fu, fv = decode_orient(f[orient_layer])
+            pmode = int(f[phase_mode_layer])
+            p_tag = round(float(f[phase_layer]), 4) if pmode == 1 else 0.0
             return (
                 int(f[sheet_layer]),
                 int(f[region_layer]),
@@ -1016,6 +1091,8 @@ def _build_continuous_strips(
                 (fu, fv),
                 round(float(period), 4),
                 1 if f[bevel_layer] == 2 else 0,
+                pmode,
+                p_tag,
             )
 
         def _keys_compatible(cur, nf, cur_key, nf_key):
@@ -1026,8 +1103,29 @@ def _build_continuous_strips(
             # Planar 2D corner bevels (tss_bevel == 1) join seamlessly with coplanar straight bars
             # even if a scaled bar uses KEEP_ASPECT period while the bevel defaults to STRICT_TD.
             if (cur[bevel_layer] == 1 or nf[bevel_layer] == 1) and cur.normal.dot(nf.normal) > 0.9995:
-                return cur_key[:4] == nf_key[:4] and cur_key[5:7] == nf_key[5:7] and cur_key[8] == nf_key[8]
+                return (
+                    cur_key[:4] == nf_key[:4]
+                    and cur_key[5:7] == nf_key[5:7]
+                    and cur_key[8:] == nf_key[8:]
+                )
             return False
+
+        def _spatial_phases_continuous(cur, cur_fr, nf, nf_fr, forward):
+            if int(cur[phase_mode_layer]) != 2:
+                return True
+            reg_c, _lay_c, mode_c, _rep_c, _sp_c = cells[cur]
+            per = _effective_period(reg_c, mode_c, cur_fr, face=cur)
+            if not per:
+                return False
+            len_key = "len_u" if axis == "U" else "len_v"
+            if forward:
+                expected = wrap_phase_cycles(float(cur[phase_layer]) + float(cur_fr[len_key]) / per, 2.0)
+                actual = wrap_phase_cycles(float(nf[phase_layer]), 2.0)
+            else:
+                expected = wrap_phase_cycles(float(nf[phase_layer]) + float(nf_fr[len_key]) / per, 2.0)
+                actual = wrap_phase_cycles(float(cur[phase_layer]), 2.0)
+            diff = abs((expected - actual + 1.0) % 2.0 - 1.0)
+            return diff < 2e-3
 
         def _step(cur, cur_fr, cur_key, forward, seen, active_chain, allow_seed=None):
             out_side = "exit" if forward else "entry"
@@ -1051,7 +1149,13 @@ def _build_continuous_strips(
             nf_fr = _quad_frame(nf, mw, nf[orient_layer], layers)
             if nf_fr is not None:
                 ne, na, nb = _edge_spec(nf_fr, in_side)
-                if ne == e_shared and na == v_a and nb == v_b and _keys_compatible(cur, nf, cur_key, _strip_key(nf, nf_fr)):
+                if (
+                    ne == e_shared
+                    and na == v_a
+                    and nb == v_b
+                    and _keys_compatible(cur, nf, cur_key, _strip_key(nf, nf_fr))
+                    and _spatial_phases_continuous(cur, cur_fr, nf, nf_fr, forward)
+                ):
                     return nf, nf_fr
             # Auto-align unrotated horizontal/arch turns, and always align bevel/path faces along the strip
             # (Blender's native bevel copies parent tss_orient which can jump 90 deg past 45 deg).
@@ -1059,6 +1163,7 @@ def _build_continuous_strips(
             allow_auto_rot = (
                 not nf[rim_layer]
                 and nf != allow_seed
+                and int(nf[phase_mode_layer]) != 2
                 and (is_bevel_or_path or (int(nf[orient_layer]) == 0 and cur_key[6] == (0, 0)))
             )
             if allow_auto_rot:
@@ -1153,10 +1258,20 @@ def _build_continuous_strips(
             if not period:
                 continue
 
+            chain_pmode = int(chain[0][0][phase_mode_layer])
+            chain_phase = float(chain[0][0][phase_layer]) if chain_pmode > 0 else 0.0
             keep_axis = keep_uv_in_01 or repeat == "MIRROR"
             full_span_axis = bool(reg.get("full_span_u" if axis == "U" else "full_span_v", False))
             if keep_axis or not full_span_axis:
-                strip_start, strip_count = cycle(total_len, period, mode, anchor_mode, offset=None)
+                strip_start, strip_count = cycle(
+                    total_len,
+                    period,
+                    mode,
+                    anchor_mode,
+                    offset=None,
+                    phase_shift=chain_phase,
+                    lock_phase=(chain_pmode == 2),
+                )
                 cum = 0.0
                 for (f_i, _fr_i), seg_len in zip(chain, lens):
                     r_i, l_i, m_i, rep_i, sp_i = cells[f_i]
@@ -1172,13 +1287,16 @@ def _build_continuous_strips(
                 # produces a jump at every shared edge for unequal lengths.
                 flipped = seed_key[6][axis_idx]
                 direction = -1 if flipped else 1
-                start = None if closed else _outside_phase(chain[0], "entry")
-                if start is None:
-                    end = None if closed else _outside_phase(chain[-1], "exit")
-                    if end is not None:
-                        start = end - direction * total_len / period
-                    else:
-                        start = total_len / period if flipped else 0.0
+                if chain_pmode > 0:
+                    start = (1.0 - chain_phase) if flipped else chain_phase
+                else:
+                    start = None if closed else _outside_phase(chain[0], "entry")
+                    if start is None:
+                        end = None if closed else _outside_phase(chain[-1], "exit")
+                        if end is not None:
+                            start = end - direction * total_len / period
+                        else:
+                            start = total_len / period if flipped else 0.0
                 for (f_i, _fr_i), seg_len in zip(chain, lens):
                     end = start + direction * seg_len / period
                     # map_quad_face_uv applies the stored flip after reading the interval.
@@ -1312,12 +1430,16 @@ def _slice_axis(
             ring["hit_non_quad"]
             and not ring.get("invalid_topology")
             and not any(len(e.link_faces) > 2 for e, _, _ in ring["edges"])
-            and all(_is_bevel_non_quad(nf, bevel_layer) for nf in ring["hit_non_quad"])
+            and all(
+                _is_bevel_non_quad(nf, bevel_layer)
+                or _is_spatial_phase_non_quad(nf, layers[ATTR_FACE_PHASE_MODE])
+                for nf in ring["hit_non_quad"]
+            )
         ):
-            # Bevel-born cap polygons (e.g. 5-gons/corner tris) must not block UV updates
+            # Bevel-born cap polygons and spatial-phase broken polygons must not block UV updates
             # or receive T-junction splits: keep the ring uncut and map its UVs cleanly.
             uncut_faces.update(parts.keys())
-            msg = "部分切线遇倒角封口面已跳过切分，已同步更新 UV"
+            msg = "部分切线遇倒角/破损封口面已跳过切分，已同步更新 UV"
             if msg not in report["warnings"]:
                 report["warnings"].append(msg)
             continue
@@ -1366,12 +1488,181 @@ def _slice_axis(
         report["new_cut_edges"] += sum(max(0, len(entries) - 1) for entries in split_res.values())
 
 
+def slice_spatial_polygon_face(
+    bm,
+    face,
+    reg,
+    mw,
+    layers,
+    *,
+    keep_uv_in_01=True,
+    repeat_mode="REPEAT",
+    report=None,
+):
+    """
+    Safely bisect a broken/jagged spatial-phase non-quad polygon along exact world-space
+    integer texture cycle planes so every fragment stays inside [0, 1] with zero stretching
+    and autocut edges remain cleanly dissolvable via `clear_autocuts`.
+    """
+    if not face.is_valid or reg is None or len(face.verts) < 3:
+        return [face] if face.is_valid else []
+    tile_mode = reg.get("tile_mode", "TILE_U")
+    eff_keep = keep_uv_in_01 or repeat_mode == "MIRROR"
+    slice_u = tile_mode in ("TILE_U", "TILE_UV") and (eff_keep or not reg.get("full_span_u", False))
+    slice_v = tile_mode in ("TILE_V", "TILE_UV") and (eff_keep or not reg.get("full_span_v", False))
+    if not slice_u and not slice_v:
+        return [face]
+
+    orient_layer = layers[ATTR_FACE_ORIENT]
+    phase_u_layer = layers[ATTR_FACE_PHASE_U]
+    phase_v_layer = layers[ATTR_FACE_PHASE_V]
+    autocut_layer = layers[ATTR_EDGE_AUTOCUT]
+    struct_layer = layers[ATTR_EDGE_STRUCTURE]
+    lock_layer = layers[ATTR_EDGE_LOCK]
+
+    axes = compute_polygon_planar_axes(face, mw, int(face[orient_layer]))
+    if axes is None:
+        return [face]
+    au, av, _n_w = axes
+
+    w_pts = [mw @ v.co for v in face.verts]
+    us = [p.dot(au) for p in w_pts]
+    vs = [p.dot(av) for p in w_pts]
+    orig_u_lo, orig_u_hi = min(us), max(us)
+    orig_v_lo, orig_v_hi = min(vs), max(vs)
+    phys_w = max(1e-6, float(reg["physical_size_m"][0]))
+    phys_h = max(1e-6, float(reg["physical_size_m"][1]))
+    orig_ph_u = float(face[phase_u_layer])
+    orig_ph_v = float(face[phase_v_layer])
+
+    planes = []
+    if slice_u:
+        c_lo = orig_ph_u
+        c_hi = orig_ph_u + (orig_u_hi - orig_u_lo) / phys_w
+        eps_c = max(1e-5, 1e-4 / phys_w)
+        for k in range(math.floor(c_lo) + 1, math.ceil(c_hi)):
+            if c_lo + eps_c < k < c_hi - eps_c:
+                planes.append((au, orig_u_lo + (k - orig_ph_u) * phys_w))
+    if slice_v:
+        c_lo = orig_ph_v
+        c_hi = orig_ph_v + (orig_v_hi - orig_v_lo) / phys_h
+        eps_c = max(1e-5, 1e-4 / phys_h)
+        for k in range(math.floor(c_lo) + 1, math.ceil(c_hi)):
+            if c_lo + eps_c < k < c_hi - eps_c:
+                planes.append((av, orig_v_lo + (k - orig_ph_v) * phys_h))
+
+    if not planes:
+        return [face]
+    if abs(mw.determinant()) < 1e-12:
+        return [face]
+
+    mw_inv = mw.inverted()
+    mw_lin_t = mw.to_3x3().transposed()
+    orig_attrs = {key: face[layers[key]] for key in (*ALL_FACE_INT_ATTRS, *ALL_FACE_FLOAT_ATTRS)}
+    orig_mat = face.material_index
+    orig_smooth = face.smooth
+    orig_sel = face.select
+    p_anchor = w_pts[0]
+
+    group = [face]
+    new_cut_count = 0
+    for axis_vec, plane_d in planes:
+        group = [f for f in group if f.is_valid]
+        if not group:
+            break
+        group_set = set(group)
+        group_edges = {e for f in group for e in f.edges}
+        # Guard: never bisect an edge shared with an outside face (would create a T-junction/N-gon outside)
+        blocked = False
+        for e in group_edges:
+            if e[lock_layer] or any(nf not in group_set for nf in e.link_faces):
+                d0 = (mw @ e.verts[0].co).dot(axis_vec) - plane_d
+                d1 = (mw @ e.verts[1].co).dot(axis_vec) - plane_d
+                if d0 * d1 < -1e-10:
+                    blocked = True
+                    break
+        if blocked:
+            if report is not None:
+                msg = "破损多边形与未选邻面或锁边相连，已跳过跨周期切分并保留原网格"
+                if msg not in report["warnings"]:
+                    report["warnings"].append(msg)
+            continue
+
+        group_verts = {v for f in group for v in f.verts}
+        plane_pt_w = p_anchor + axis_vec * (plane_d - p_anchor.dot(axis_vec))
+        plane_co_l = mw_inv @ plane_pt_w
+        plane_no_l = (mw_lin_t @ axis_vec)
+        if plane_no_l.length < 1e-8:
+            continue
+        plane_no_l.normalize()
+
+        before_faces = set(bm.faces)
+        before_edges = set(bm.edges)
+        res = bmesh.ops.bisect_plane(
+            bm,
+            geom=list(group_verts) + list(group_edges) + group,
+            dist=1e-5,
+            plane_co=plane_co_l,
+            plane_no=plane_no_l,
+            use_snap_center=False,
+            clear_outer=False,
+            clear_inner=False,
+        )
+        new_faces = [f for f in bm.faces if f.is_valid and f not in before_faces]
+        for nf in new_faces:
+            for key, val in orig_attrs.items():
+                nf[layers[key]] = val
+            nf.material_index = orig_mat
+            nf.smooth = orig_smooth
+            nf.select = orig_sel
+        group = [f for f in group if f.is_valid] + new_faces
+        cur_group_set = set(group)
+        cut_edges = set()
+        for item in res.get("geom_cut", ()):
+            if isinstance(item, bmesh.types.BMEdge) and item.is_valid and len(item.link_faces) == 2:
+                if all(lf in cur_group_set for lf in item.link_faces):
+                    cut_edges.add(item)
+        for e in bm.edges:
+            if e.is_valid and e not in before_edges and len(e.link_faces) == 2:
+                if all(lf in cur_group_set for lf in e.link_faces):
+                    cut_edges.add(e)
+        for ce in cut_edges:
+            ce[autocut_layer] = 1
+            ce[struct_layer] = 0
+            ce[lock_layer] = 0
+        new_cut_count += len(cut_edges)
+
+    if report is not None and new_cut_count:
+        report["new_cut_edges"] += new_cut_count
+
+    # Refresh each fragment's leading-edge phase so individual pieces stay self-consistent on resync
+    group = [f for f in group if f.is_valid]
+    if len(group) > 1:
+        for sf in group:
+            s_pts = [mw @ v.co for v in sf.verts]
+            sf_u_lo = min(p.dot(au) for p in s_pts)
+            sf_v_lo = min(p.dot(av) for p in s_pts)
+            if tile_mode in ("TILE_U", "TILE_UV"):
+                sf[phase_u_layer] = wrap_phase_cycles(orig_ph_u + (sf_u_lo - orig_u_lo) / phys_w, 2.0)
+            else:
+                du_off = (sf_u_lo - orig_u_lo) / phys_w
+                if abs(orig_ph_u) > 1e-6 or du_off > 1e-5:
+                    sf[phase_u_layer] = max(0.0, min(1.0 - 1e-5, orig_ph_u + du_off))
+            if tile_mode in ("TILE_V", "TILE_UV"):
+                sf[phase_v_layer] = wrap_phase_cycles(orig_ph_v + (sf_v_lo - orig_v_lo) / phys_h, 2.0)
+            else:
+                dv_off = (sf_v_lo - orig_v_lo) / phys_h
+                if abs(orig_ph_v) > 1e-6 or dv_off > 1e-5:
+                    sf[phase_v_layer] = max(0.0, min(1.0 - 1e-5, orig_ph_v + dv_off))
+    return group
+
+
 def non_quad_guard_map(bm, layers, allow_autocut_tris=True, target_faces=None):
     """
     Capture pre-existing non-quad faces that must remain untouched.
     When `allow_autocut_tris` is True, excludes ONLY 3-vert autocut miter corner caps
-    connected to edges actually eligible for dissolution within `target_faces` scope
-    (keeping untouched corner caps outside partial sync/clear scope safely protected).
+    and spatial-phase broken polygons connected to edges actually eligible for dissolution
+    within `target_faces` scope.
     """
     dissolving_faces = set()
     if allow_autocut_tris:
@@ -1379,11 +1670,14 @@ def non_quad_guard_map(bm, layers, allow_autocut_tris=True, target_faces=None):
         for e in dissolve_edges:
             dissolving_faces.add(e.link_faces[0])
             dissolving_faces.add(e.link_faces[1])
+    phase_mode_layer = layers.get(ATTR_FACE_PHASE_MODE)
     result = {}
     for f in bm.faces:
         if len(f.verts) == 4:
             continue
         if len(f.verts) == 3 and f in dissolving_faces:
+            continue
+        if f in dissolving_faces and _is_spatial_phase_non_quad(f, phase_mode_layer):
             continue
         result[f] = set(f.verts)
     return result
@@ -1392,6 +1686,7 @@ def non_quad_guard_map(bm, layers, allow_autocut_tris=True, target_faces=None):
 def check_quads(bm, previous, allowed_miter_tris=None):
     bm.normal_update()
     allowed_tris = allowed_miter_tris or ()
+    phase_mode_layer = bm.faces.layers.int.get(ATTR_FACE_PHASE_MODE)
     for f in bm.faces:
         if f in previous:
             continue
@@ -1400,6 +1695,8 @@ def check_quads(bm, previous, allowed_miter_tris=None):
         if len(f.verts) == 4:
             continue
         if len(f.verts) == 3 and f in allowed_tris:
+            continue
+        if _is_spatial_phase_non_quad(f, phase_mode_layer):
             continue
         raise ValueError("调整会产生非四边面或退化面，已取消")
     for face, vertices in previous.items():
@@ -1634,6 +1931,8 @@ def resize_panel_grid(
         return _skip_all("加厚结构保留轮廓与厚度，仅适配 UV")
     if any(f[layers[ATTR_FACE_BEVEL]] for f in island):
         return _skip_all("倒角或路径结构保留轮廓，仅适配 UV")
+    if any(f[layers[ATTR_FACE_PHASE_MODE]] == 2 for f in island):
+        return _skip_all("空间续接面保留破损轮廓，仅适配 UV")
     if obj.data.users > 1:
         return _skip_all("共享网格无法自动调尺寸，已跳过并保留原尺寸")
     if has_active_links(obj):
@@ -1931,11 +2230,14 @@ def stage_sync(
     eff_resize_mode = normalize_resize_mode(resize_mode)
     keep_uv_in_01 = uv_limit_for_mode(eff_resize_mode, keep_uv_in_01)
     bevel_layer = layers[ATTR_FACE_BEVEL]
+    phase_mode_layer = layers[ATTR_FACE_PHASE_MODE]
     previous = non_quad_guard_map(bm, layers, allow_autocut_tris=dissolve, target_faces=targets)
     bevel_non_quads = [f for f in (targets or ()) if f in previous and _is_bevel_non_quad(f, bevel_layer)]
+    spatial_non_quads = [f for f in (targets or ()) if _is_spatial_phase_non_quad(f, phase_mode_layer)]
     bevel_nq_set = set(bevel_non_quads)
+    spatial_nq_set = set(spatial_non_quads)
     quad_targets = [f for f in (targets or ()) if f not in bevel_nq_set]
-    if not targets or any(f in previous for f in quad_targets):
+    if not targets or any(f in previous and f not in spatial_nq_set for f in quad_targets):
         raise ValueError("请先选中已分配的四边面")
     mw = metric_matrix(obj)
     channels = uv_channels(bm)
@@ -1945,8 +2247,8 @@ def stage_sync(
     sheets = sheet_layouts if sheet_layouts is not None else build_sheet_layout_map()
     adopt_legacy_rims(obj, bm, layers, mw, layout, sheets)
     if dissolve and quad_targets:
-        recover_fit_zones(obj, bm, layers, quad_targets, sheets)
-    removed, raw_scope = dissolve_autocut_edges_in_bm(bm, layers, quad_targets) if (dissolve and quad_targets) else (0, quad_targets)
+        recover_fit_zones(obj, bm, layers, [f for f in quad_targets if len(f.verts) == 4], sheets)
+    removed, raw_scope = dissolve_autocut_edges_in_bm(bm, layers, quad_targets, mw=mw) if (dissolve and quad_targets) else (0, quad_targets)
     check_quads(bm, previous)
     region_maps = {}
     sheet_layer = layers[ATTR_FACE_SHEET_ID]
@@ -1969,8 +2271,14 @@ def stage_sync(
     )
     scope = set()
     degen_bevel_faces = set()
+    valid_spatial_nq = []
     for f in raw_scope:
-        if not f.is_valid or len(f.verts) != 4 or int(f[region_layer]) <= 0:
+        if not f.is_valid or int(f[region_layer]) <= 0:
+            continue
+        if _is_spatial_phase_non_quad(f, phase_mode_layer):
+            valid_spatial_nq.append(f)
+            continue
+        if len(f.verts) != 4:
             continue
         if f[bevel_layer]:
             fr_chk = _quad_frame(f, mw, f[layers[ATTR_FACE_ORIENT]], layers)
@@ -1984,7 +2292,7 @@ def stage_sync(
         scope.add(f)
 
     valid_bevel_nq = [f for f in bevel_non_quads if f.is_valid and int(f[region_layer]) > 0]
-    if not scope and not valid_bevel_nq:
+    if not scope and not valid_bevel_nq and not valid_spatial_nq:
         raise ValueError("请先选中已分配的四边面")
 
     if eff_resize_mode != "NONE" and scope:
@@ -2158,6 +2466,35 @@ def stage_sync(
             or f[bevel_layer] in (1, 2, 4)
             or is_adjacent_same_region_planar_bevel(f, bevel_layer, sheet_layer, region_layer)
         )
+        # Ensure miter quads or standalone faces with persistent phase shifts preserve their offset in wrap mode
+        if (not eff_keep) and int(f[phase_mode_layer]) > 0 and f_wrap is None and len(f.verts) == 4:
+            fr_w = _quad_frame(f, mw, f[layers[ATTR_FACE_ORIENT]], layers)
+            if fr_w is not None:
+                _r, fu_w, fv_w = decode_orient(f[layers[ATTR_FACE_ORIENT]])
+                miter_w = fr_w.get("miter")
+                if miter_w and miter_w.get("axis") == "U":
+                    elu, elv = float(miter_w["span_u"]), float(miter_w["perp_v"])
+                elif miter_w and miter_w.get("axis") == "V":
+                    elu, elv = float(miter_w["perp_u"]), float(miter_w["span_v"])
+                else:
+                    elu, elv = float(fr_w["len_u"]), float(fr_w["len_v"])
+                tm_w = reg.get("tile_mode", "TILE_U")
+                eff_sc = "STRICT_TD" if (strict_td_face or int(f[phase_mode_layer]) == 2) else strip_scale_mode
+                wu = wv = None
+                if tm_w in ("TILE_U", "TILE_UV") and reg.get("full_span_u", False):
+                    per_u = get_face_cut_period(reg, "U", True, eff_sc, elu, elv)
+                    if per_u:
+                        ph_u = float(f[layers[ATTR_FACE_PHASE_U]])
+                        du_c = elu / per_u
+                        wu = (1.0 - ph_u - du_c, 1.0 - ph_u) if fu_w else (ph_u, ph_u + du_c)
+                if tm_w in ("TILE_V", "TILE_UV") and reg.get("full_span_v", False):
+                    per_v = get_face_cut_period(reg, "V", True, eff_sc, elu, elv)
+                    if per_v:
+                        ph_v = float(f[layers[ATTR_FACE_PHASE_V]])
+                        dv_c = elv / per_v
+                        wv = (1.0 - ph_v - dv_c, 1.0 - ph_v) if fv_w else (ph_v, ph_v + dv_c)
+                if wu is not None or wv is not None:
+                    f_wrap = [wu, wv]
         if len(f.verts) == 3 and f in miter_tri_frames:
             ax_u, ax_v = miter_tri_frames[f]
             map_miter_tri_face_uv(
@@ -2223,6 +2560,61 @@ def stage_sync(
         nf[uv_key_layer] = channel_id(target.name)
         if map_non_quad_face_uv(nf, reg, lay, mw, target, layers):
             report["mapped_faces"] += 1
+
+    for snf in valid_spatial_nq:
+        if not snf.is_valid:
+            continue
+        rid = int(snf[region_layer])
+        if rid <= 0:
+            continue
+        lay = resolve_layout_for_face(snf[sheet_layer], layout, sheets)
+        rmap = region_maps.get(id(lay))
+        if rmap is None:
+            rmap = index_regions_by_id(lay)
+            region_maps[id(lay)] = rmap
+        reg = rmap.get(rid)
+        if reg is None:
+            continue
+        rules = reg.get("rules", {}) or {}
+        eff_rep = rules.get("repeat", repeat_mode)
+        eff_keep_sn = keep_uv_in_01 or eff_rep == "MIRROR"
+        if allow_cuts:
+            previous.pop(snf, None)
+            frags = slice_spatial_polygon_face(
+                bm,
+                snf,
+                reg,
+                mw,
+                layers,
+                keep_uv_in_01=eff_keep_sn,
+                repeat_mode=eff_rep,
+                report=report,
+            )
+        else:
+            frags = [snf]
+        for frag in frags:
+            if not frag.is_valid:
+                continue
+            edges.update(e for e in frag.edges if e[autocut_layer])
+            if prefer_bindings and frag[uv_key_layer]:
+                target = bound_uv(frag, layers, channels, None)
+            else:
+                if uv is None:
+                    uv = ensure_bmesh_uv_layer(bm, uv_layer_name)
+                target = uv if uv_layer_name else bound_uv(frag, layers, channels, uv)
+            frag[uv_key_layer] = channel_id(target.name)
+            if map_spatial_polygon_face_uv(
+                frag,
+                reg,
+                lay,
+                mw,
+                target,
+                layers,
+                repeat_mode=eff_rep,
+                fit_mode="STRICT_CROP",
+                keep_uv_in_01=eff_keep_sn,
+            ):
+                report["mapped_faces"] += 1
 
     report["segments"] = [tuple(obj.matrix_world @ v.co for v in e.verts) for e in edges]
     if tip_pair and all(v.is_valid for v in tip_pair):

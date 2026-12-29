@@ -2,7 +2,7 @@
 """Face region assignment, automatic Trim material binding, orientation controls, and fixed bottom map click."""
 
 import bpy
-from bpy.props import BoolProperty, IntProperty
+from bpy.props import BoolProperty, FloatProperty, IntProperty
 
 from . import evaluated_active_object
 from ..core.layout_service import get_layout, build_sheet_layout_map, get_image_sheet_id
@@ -11,6 +11,7 @@ from ..core.region_assign import (
     transform_face_orientation,
     select_faces_by_region,
 )
+from ..core.spatial_phase import align_spatial_phase, nudge_face_phase
 from ..viewport.batch_cache import mark_dirty
 from ..viewport.overlay_picker_3d import (
     DOCK_STATE,
@@ -321,11 +322,214 @@ class TSS_OT_dock_map_hover(bpy.types.Operator):
         return {"PASS_THROUGH"}
 
 
+class TSS_OT_align_spatial_phase(bpy.types.Operator):
+    bl_idname = "tss.align_spatial_phase"
+    bl_label = "跨缺口续接UV"
+    bl_description = (
+        "以活动面（或物体模式下的活动物体）为基准，按真实世界空间跨破损缺口延续贴图相位，"
+        "保持花纹与铆钉间距连续；支持斜切与折线断口，后续更新模型与UV将自动保留"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    shift_u: FloatProperty(
+        name="图案横移（周期）",
+        description="在空间续接基础上额外横向平移图案（正数向右移动）",
+        default=0.0,
+        min=-2.0,
+        max=2.0,
+        step=5,
+        precision=3,
+    )
+    shift_v: FloatProperty(
+        name="图案竖移（周期）",
+        description="在空间续接基础上额外纵向平移图案（正数向上移动）",
+        default=0.0,
+        min=-2.0,
+        max=2.0,
+        step=5,
+        precision=3,
+    )
+    allow_cuts: BoolProperty(
+        name="自动周期切线",
+        description="在 0..1 图块模式下按世界空间周期自动切分破损面与断口，避免 UV 越界",
+        default=True,
+    )
+
+    def execute(self, context):
+        obj = evaluated_active_object(context)
+        if obj is None or obj.type != "MESH":
+            self.report({"WARNING"}, "请先选中一个网格模型")
+            return {"CANCELLED"}
+
+        props = context.scene.tss_settings
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
+        sheet_layouts = build_sheet_layout_map(scene=context.scene)
+        selected_objs = list(getattr(context, "selected_objects", ()))
+        res = align_spatial_phase(
+            selected_objs,
+            obj,
+            layout,
+            extra_offset_u=-self.shift_u,
+            extra_offset_v=-self.shift_v,
+            allow_cuts=self.allow_cuts,
+            remainder_mode="STRICT_CROP",
+            repeat_mode=props.repeat_mode,
+            anchor_mode=props.anchor_mode,
+            uv_layer_name=props.target_uv_layer,
+            strip_scale_mode=props.strip_scale_mode,
+            keep_uv_in_01=props.effective_uv_limit,
+            sheet_layouts=sheet_layouts,
+            auto_assign_material=props.auto_assign_material,
+        )
+        mark_dirty(immediate=True)
+        tag_redraw_all(context)
+        if not res.get("ok"):
+            self.report({"WARNING"}, res.get("error", "跨缺口续接失败"))
+            return {"CANCELLED"}
+
+        if obj.mode == "EDIT":
+            ref_hint = "以活动面为基准" if res.get("used_active_ref") else "已自动以起点面为基准"
+            msg = f"已跨缺口续接 {res.get('mapped_faces', 0)} 个面（{ref_hint}，新切 {res.get('new_cut_edges', 0)} 条线）"
+        else:
+            msg = f"已跨物体续接 {res.get('aligned_objects', 0)} 个物体共 {res.get('mapped_faces', 0)} 个面"
+        if res.get("warnings"):
+            self.report({"WARNING"}, f"{msg} | 提示：{res['warnings'][0]}")
+        else:
+            self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class TSS_OT_nudge_phase(bpy.types.Operator):
+    bl_idname = "tss.nudge_phase"
+    bl_label = "微调贴图相位"
+    bl_description = "按贴图周期分数微调花纹起始位置（自动记住相位，支持左下角 F9 滑块精细微调）"
+    bl_options = {"REGISTER", "UNDO"}
+
+    shift_u: FloatProperty(
+        name="图案横移（周期）",
+        description="横向平移图案的周期比例（正数向右移动，负数向左移动）",
+        default=0.0,
+        min=-2.0,
+        max=2.0,
+        step=5,
+        precision=3,
+    )
+    shift_v: FloatProperty(
+        name="图案竖移（周期）",
+        description="纵向平移图案的周期比例（正数向上移动，负数向下移动）",
+        default=0.0,
+        min=-2.0,
+        max=2.0,
+        step=5,
+        precision=3,
+    )
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.shift_u < -1e-6:
+            return "将贴图花纹向左微移 1/4 周期（可在左下角 F9 面板精细拖动）"
+        if properties.shift_u > 1e-6:
+            return "将贴图花纹向右微移 1/4 周期（可在左下角 F9 面板精细拖动）"
+        if properties.shift_v < -1e-6:
+            return "将贴图花纹向下微移 1/4 周期（可在左下角 F9 面板精细拖动）"
+        if properties.shift_v > 1e-6:
+            return "将贴图花纹向上微移 1/4 周期（可在左下角 F9 面板精细拖动）"
+        return "按周期微调选中面的贴图相位（后续更新自动保留）"
+
+    def execute(self, context):
+        obj = evaluated_active_object(context)
+        if obj is None or obj.type != "MESH":
+            self.report({"WARNING"}, "请先选中一个网格模型")
+            return {"CANCELLED"}
+
+        props = context.scene.tss_settings
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
+        sheet_layouts = build_sheet_layout_map(scene=context.scene)
+        res = nudge_face_phase(
+            obj,
+            layout,
+            delta_u=-self.shift_u,
+            delta_v=-self.shift_v,
+            reset=False,
+            remainder_mode=props.remainder_mode,
+            repeat_mode=props.repeat_mode,
+            anchor_mode=props.anchor_mode,
+            uv_layer_name=props.target_uv_layer,
+            strip_scale_mode=props.strip_scale_mode,
+            keep_uv_in_01=props.effective_uv_limit,
+            sheet_layouts=sheet_layouts,
+            allow_cuts=True,
+        )
+        mark_dirty(immediate=True)
+        tag_redraw_all(context)
+        if not res.get("ok"):
+            self.report({"WARNING"}, res.get("error", "微调相位失败"))
+            return {"CANCELLED"}
+        msg = f"已微调 {res.get('mapped_faces', 0)} 个面的贴图相位"
+        if res.get("warnings"):
+            self.report({"WARNING"}, f"{msg} | 提示：{res['warnings'][0]}")
+        else:
+            self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class TSS_OT_reset_phase(bpy.types.Operator):
+    bl_idname = "tss.reset_phase"
+    bl_label = "重置贴图相位"
+    bl_description = "清除选中面的相位偏移与空间相位锁定，恢复默认对齐"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        obj = evaluated_active_object(context)
+        if obj is None or obj.type != "MESH":
+            self.report({"WARNING"}, "请先选中一个网格模型")
+            return {"CANCELLED"}
+
+        props = context.scene.tss_settings
+        try:
+            layout = get_layout(scene=context.scene)
+        except ValueError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
+        sheet_layouts = build_sheet_layout_map(scene=context.scene)
+        res = nudge_face_phase(
+            obj,
+            layout,
+            reset=True,
+            remainder_mode=props.remainder_mode,
+            repeat_mode=props.repeat_mode,
+            anchor_mode=props.anchor_mode,
+            uv_layer_name=props.target_uv_layer,
+            strip_scale_mode=props.strip_scale_mode,
+            keep_uv_in_01=props.effective_uv_limit,
+            sheet_layouts=sheet_layouts,
+            allow_cuts=True,
+        )
+        mark_dirty(immediate=True)
+        tag_redraw_all(context)
+        if not res.get("ok"):
+            self.report({"WARNING"}, res.get("error", "重置相位失败"))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"已重置 {res.get('mapped_faces', 0)} 个面的贴图相位")
+        return {"FINISHED"}
+
+
 CLASSES = (
     TSS_OT_assign_region,
     TSS_OT_clear_region_tag,
     TSS_OT_select_by_region,
     TSS_OT_transform_orient,
+    TSS_OT_align_spatial_phase,
+    TSS_OT_nudge_phase,
+    TSS_OT_reset_phase,
     TSS_OT_dock_map_click,
     TSS_OT_dock_map_hover,
 )

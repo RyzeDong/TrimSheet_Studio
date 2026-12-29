@@ -164,11 +164,11 @@ def clear_autocuts_on_object(obj, face_indices=None):
             elif obj.mode == "EDIT":
                 faces = [f for f in bm.faces if f.select] or None
             previous = non_quad_guard_map(bm, layers, allow_autocut_tris=True, target_faces=faces)
-            count, surviving = dissolve_autocut_edges_in_bm(bm, layers, faces)
+            mw = metric_matrix(obj)
+            count, surviving = dissolve_autocut_edges_in_bm(bm, layers, faces, mw=mw)
             check_quads(bm, previous)
             if count:
                 # Recompute physical size snapshots on merged faces so they don't keep stale sub-face lengths
-                mw = metric_matrix(obj)
                 orient_layer = layers[ATTR_FACE_ORIENT]
                 sync_u_layer = layers[ATTR_FACE_SYNCED_U]
                 sync_v_layer = layers[ATTR_FACE_SYNCED_V]

@@ -850,6 +850,69 @@ class TestContractsAndArchitecture(unittest.TestCase):
         for fname in archived:
             self.assertIn(f"archive/{fname}", index_text, f"{fname} missing from 更新日志.md index")
 
+    def test_v0710_spatial_phase_math(self):
+        pm = _load_module_direct("period_math_v0710", PKG_ROOT / "core" / "period_math.py")
+
+        # 1. wrap_phase_cycles preserves MIRROR parity mod 2.0 and snaps eps near 0/2
+        self.assertAlmostEqual(pm.wrap_phase_cycles(3.4, 2.0), 1.4, places=6)
+        self.assertAlmostEqual(pm.wrap_phase_cycles(-0.25, 2.0), 1.75, places=6)
+        self.assertEqual(pm.wrap_phase_cycles(1.9999999, 2.0), 0.0)
+
+        # 2. cycle() supports manual phase_shift and spatial lock_phase
+        st, cnt = pm.cycle(2.3, 1.0, "FIT_NEAREST", "START", phase_shift=0.25, lock_phase=False)
+        self.assertAlmostEqual(st, 0.25, places=6)
+        self.assertAlmostEqual(cnt, 2.0, places=6)
+        st_lock, cnt_lock = pm.cycle(2.3, 1.0, "FIT_NEAREST", "END", phase_shift=0.6, lock_phase=True)
+        self.assertAlmostEqual(st_lock, 0.6, places=6)
+        self.assertAlmostEqual(cnt_lock, 2.3, places=6)
+
+        # 3. solve_linear_phase_from_samples recovers affine UV field exactly
+        pts = [(0.0, 0.0), (1.2, 0.0), (1.0, 0.5), (0.3, 0.5), (0.0, 0.25)]
+        vals = [0.2 + 0.5 * x for x, _y in pts]
+        fit = pm.solve_linear_phase_from_samples(pts, vals)
+        self.assertIsNotNone(fit)
+        c0, gx, gy, err = fit
+        self.assertAlmostEqual(c0, 0.2, places=6)
+        self.assertAlmostEqual(gx, 0.5, places=6)
+        self.assertAlmostEqual(gy, 0.0, places=6)
+        self.assertLess(err, 1e-10)
+
+        # 4. compute_spatial_phase_projection across a jagged gap (x=3.4..6.0, period=1.0)
+        jagged_pts = [(3.4, 0.0, 0.0), (6.0, 0.0, 0.0), (6.0, 0.0, 0.5), (3.7, 0.0, 0.5), (3.55, 0.0, 0.25)]
+        proj = pm.compute_spatial_phase_projection(
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0),
+            0.0,
+            0.0,
+            1.0,
+            0.5,
+            jagged_pts,
+            tile_mode="TILE_U",
+            ref_v_bounds=(0.0, 0.5),
+        )
+        self.assertAlmostEqual(proj["phase_u"], 1.4, places=6)
+        self.assertAlmostEqual(proj["phase_v"], 0.0, places=6)
+        self.assertEqual([round(x, 4) for x in proj["u_cut_planes_m"]], [4.0, 5.0])
+
+        # 5. Chipped bottom-edge strip keeps exact V crop offset
+        chipped_pts = [(3.4, 0.0, 0.2), (4.4, 0.0, 0.2), (4.4, 0.0, 0.5), (3.4, 0.0, 0.5)]
+        proj_chip = pm.compute_spatial_phase_projection(
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0),
+            0.0,
+            0.0,
+            1.0,
+            0.5,
+            chipped_pts,
+            tile_mode="TILE_U",
+            ref_v_bounds=(0.0, 0.5),
+        )
+        self.assertAlmostEqual(proj_chip["phase_v"], 0.4, places=6)
+        self.assertAlmostEqual(proj_chip["v_cycles"][0], 0.4, places=6)
+        self.assertAlmostEqual(proj_chip["v_cycles"][2], 1.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

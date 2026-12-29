@@ -8,12 +8,15 @@ UV Mapper: maps quad and fallback non-quad faces into Trim Sheet regions with:
 - Synced physical length snapshot recording for drift/stretch detection
 """
 
+import math
 from mathutils import Vector
 
 from ..schema.layout_schema import compute_padded_rect_uv
 from ..schema.mesh_attrs import (
     ATTR_FACE_BEVEL,
     ATTR_FACE_ORIENT,
+    ATTR_FACE_PHASE_U,
+    ATTR_FACE_PHASE_V,
     ATTR_FACE_REGION_ID,
     ATTR_FACE_RIM,
     ATTR_FACE_SHEET_ID,
@@ -23,6 +26,7 @@ from ..schema.mesh_attrs import (
     FIT_MODE_TO_INT,
     decode_orient,
 )
+from .period_math import compute_spatial_phase_projection
 from .transaction import normal_matrix
 from .ring_topology import get_quad_frame
 
@@ -318,4 +322,244 @@ def map_non_quad_face_uv(face, region, layout, matrix_world, uv_layer, layers):
         face[layers[ATTR_FACE_SYNCED_V]] = float(dv)
     if layers.get(ATTR_FACE_FIT_MODE) is not None:
         face[layers[ATTR_FACE_FIT_MODE]] = int(FIT_MODE_TO_INT.get("FIT_NEAREST", 1))
+    return True
+
+
+def compute_polygon_planar_axes(face, matrix_world, orient_mask=0, ref_axis_u=None, ref_axis_v=None):
+    """
+    Compute stable right-handed orthonormal planar axes `(axis_u, axis_v, normal)` in world space
+    for any N-gon/triangle face (`axis_u.cross(axis_v) == normal`).
+    """
+    if len(face.loops) < 3:
+        return None
+    linear = matrix_world.to_3x3()
+    n_w = normal_matrix(matrix_world) @ face.normal
+    if linear.determinant() < 0.0:
+        n_w = -n_w
+    if n_w.length < 1e-8:
+        loops = list(face.loops)
+        p0 = loops[0].vert.co
+        e_a = linear @ (loops[1].vert.co - p0)
+        e_b = linear @ (loops[-1].vert.co - p0)
+        n_w = e_a.cross(e_b)
+        if linear.determinant() < 0.0:
+            n_w = -n_w
+    if n_w.length < 1e-8:
+        n_w = Vector((0.0, 0.0, 1.0))
+    else:
+        n_w.normalize()
+
+    if ref_axis_u is not None:
+        au = Vector(ref_axis_u) - n_w * Vector(ref_axis_u).dot(n_w)
+        if au.length > 1e-6:
+            au.normalize()
+            av = n_w.cross(au)
+            if av.length > 1e-6:
+                av.normalize()
+                if ref_axis_v is not None and av.dot(Vector(ref_axis_v)) < 0.0:
+                    av = -av
+                return au, av, n_w
+
+    world_up = Vector((0.0, 0.0, 1.0)) if abs(n_w.z) < 0.85 else Vector((0.0, 1.0, 0.0))
+    ref_up = world_up - n_w * world_up.dot(n_w)
+    ref_up = ref_up.normalized() if ref_up.length > 1e-8 else Vector((0.0, 1.0, 0.0))
+    ref_right = ref_up.cross(n_w)
+    ref_right = ref_right.normalized() if ref_right.length > 1e-8 else Vector((1.0, 0.0, 0.0))
+
+    # Prefer the longest parallel edge pair (e.g. top/bottom rails of a broken beam) as base_u
+    loops = list(face.loops)
+    edge_dirs = []
+    for i in range(len(loops)):
+        v0 = loops[i].vert.co
+        v1 = loops[(i + 1) % len(loops)].vert.co
+        ev = linear @ (v1 - v0)
+        ev = ev - n_w * ev.dot(n_w)
+        elen = ev.length
+        if elen > 1e-6:
+            edge_dirs.append((ev / elen, elen))
+
+    best_u = None
+    best_pair_score = 0.0
+    for i, (di, li) in enumerate(edge_dirs):
+        for j in range(i + 1, len(edge_dirs)):
+            dj, lj = edge_dirs[j]
+            if abs(di.dot(dj)) > 0.995:
+                score = li + lj
+                if score > best_pair_score + 1e-6:
+                    best_pair_score = score
+                    best_u = di.copy()
+
+    if best_u is not None:
+        dot_r = best_u.dot(ref_right)
+        if dot_r < -1e-4 or (abs(dot_r) <= 1e-4 and best_u.dot(ref_up) < 0.0):
+            best_u = -best_u
+        au = best_u
+    else:
+        au = ref_right.copy()
+    av = n_w.cross(au)
+    if av.length < 1e-8:
+        av = ref_up.copy()
+    else:
+        av.normalize()
+
+    rot, _fu, _fv = decode_orient(orient_mask)
+    for _ in range(rot):
+        au, av = av, -au
+    return au, av, n_w
+
+
+def map_spatial_polygon_face_uv(
+    face,
+    region,
+    layout,
+    matrix_world,
+    uv_layer,
+    layers,
+    *,
+    axis_u=None,
+    axis_v=None,
+    phase_u=None,
+    phase_v=None,
+    repeat_mode="REPEAT",
+    fit_mode="STRICT_CROP",
+    keep_uv_in_01=True,
+    ref_origin=None,
+    ref_phase_u=None,
+    ref_phase_v=None,
+    period_u=None,
+    period_v=None,
+    ref_u_bounds=None,
+    ref_v_bounds=None,
+):
+    """
+    Map any N >= 3 polygon (e.g. broken jagged N-gon or triangle cutout) using exact
+    distortion-free world-space planar projection with persistent phase continuity.
+    """
+    if len(face.loops) < 3 or region is None:
+        return False
+
+    orient_layer = layers.get(ATTR_FACE_ORIENT)
+    orient_mask = int(face[orient_layer]) if orient_layer is not None else 0
+    _rot, flip_u, flip_v = decode_orient(orient_mask)
+
+    axes = compute_polygon_planar_axes(
+        face,
+        matrix_world,
+        orient_mask=orient_mask,
+        ref_axis_u=axis_u,
+        ref_axis_v=axis_v,
+    )
+    if axes is None:
+        return False
+    au, av, _n_w = axes
+
+    u_min, v_min, u_max, v_max = compute_padded_rect_uv(region, layout["resolution"])
+    tile_mode = region.get("tile_mode", "TILE_U")
+    full_u = bool(region.get("full_span_u", False))
+    full_v = bool(region.get("full_span_v", False))
+    phys_w, phys_h = region.get("physical_size_m", [1.0, 1.0])
+    pu = max(1e-6, float(period_u if period_u is not None else phys_w))
+    pv = max(1e-6, float(period_v if period_v is not None else phys_h))
+
+    loops = list(face.loops)
+    w_pts = [matrix_world @ l.vert.co for l in loops]
+
+    if ref_origin is not None and ref_phase_u is not None and ref_phase_v is not None:
+        proj = compute_spatial_phase_projection(
+            tuple(ref_origin),
+            tuple(au),
+            tuple(av),
+            float(ref_phase_u),
+            float(ref_phase_v),
+            pu,
+            pv,
+            [tuple(p) for p in w_pts],
+            tile_mode=tile_mode,
+            ref_u_bounds=ref_u_bounds if ref_u_bounds is not None else (0.0, pu),
+            ref_v_bounds=ref_v_bounds if ref_v_bounds is not None else (0.0, pv),
+        )
+        u_cycles = proj["u_cycles"]
+        v_cycles = proj["v_cycles"]
+        du = max(1e-6, proj["span_u_m"])
+        dv = max(1e-6, proj["span_v_m"])
+    else:
+        ph_u = (
+            float(phase_u)
+            if phase_u is not None
+            else (float(face[layers[ATTR_FACE_PHASE_U]]) if layers.get(ATTR_FACE_PHASE_U) is not None else 0.0)
+        )
+        ph_v = (
+            float(phase_v)
+            if phase_v is not None
+            else (float(face[layers[ATTR_FACE_PHASE_V]]) if layers.get(ATTR_FACE_PHASE_V) is not None else 0.0)
+        )
+        us = [p.dot(au) for p in w_pts]
+        vs = [p.dot(av) for p in w_pts]
+        u_lo, u_hi = min(us), max(us)
+        v_lo, v_hi = min(vs), max(vs)
+        du = max(1e-6, u_hi - u_lo)
+        dv = max(1e-6, v_hi - v_lo)
+        if tile_mode in ("TILE_U", "TILE_UV"):
+            u_cycles = [ph_u + (val - u_lo) / pu for val in us]
+        elif (du < pu - 1e-4 or abs(ph_u) > 1e-6) and du <= pu + 1e-4:
+            u_cycles = [ph_u + (val - u_lo) / pu for val in us]
+        else:
+            u_cycles = [(val - u_lo) / du for val in us]
+        if tile_mode in ("TILE_V", "TILE_UV"):
+            v_cycles = [ph_v + (val - v_lo) / pv for val in vs]
+        elif (dv < pv - 1e-4 or abs(ph_v) > 1e-6) and dv <= pv + 1e-4:
+            v_cycles = [ph_v + (val - v_lo) / pv for val in vs]
+        else:
+            v_cycles = [(val - v_lo) / dv for val in vs]
+
+    eff_keep = keep_uv_in_01 or repeat_mode == "MIRROR"
+
+    def _cycles_to_uv(vals, vmin, vmax, allow_wrap, flip):
+        if allow_wrap:
+            return [(1.0 - c) if flip else c for c in vals]
+        lo_c, hi_c = min(vals), max(vals)
+        c_idx = math.floor(0.5 * (lo_c + hi_c))
+        if lo_c < c_idx - 1e-4 or hi_c > c_idx + 1.0001:
+            # Uncut multi-cycle polygon fallback: anchor at first cycle so UV remains well-formed
+            c_idx = math.floor(lo_c + 1e-5)
+        out = []
+        for c in vals:
+            local_p = max(0.0, min(1.0, c - c_idx))
+            out.append(
+                _map_phase_to_uv_range(
+                    local_p,
+                    local_p,
+                    vmin,
+                    vmax,
+                    repeat_mode=repeat_mode,
+                    cycle_idx=c_idx,
+                    flip=flip,
+                )[0]
+            )
+        return out
+
+    u_vals = _cycles_to_uv(
+        u_cycles,
+        u_min,
+        u_max,
+        allow_wrap=(not eff_keep) and full_u and tile_mode in ("TILE_U", "TILE_UV"),
+        flip=flip_u,
+    )
+    v_vals = _cycles_to_uv(
+        v_cycles,
+        v_min,
+        v_max,
+        allow_wrap=(not eff_keep) and full_v and tile_mode in ("TILE_V", "TILE_UV"),
+        flip=flip_v,
+    )
+
+    for loop, uu, vv in zip(loops, u_vals, v_vals):
+        loop[uv_layer].uv = Vector((uu, vv))
+
+    if layers.get(ATTR_FACE_SYNCED_U) is not None:
+        face[layers[ATTR_FACE_SYNCED_U]] = float(du)
+    if layers.get(ATTR_FACE_SYNCED_V) is not None:
+        face[layers[ATTR_FACE_SYNCED_V]] = float(dv)
+    if layers.get(ATTR_FACE_FIT_MODE) is not None:
+        face[layers[ATTR_FACE_FIT_MODE]] = int(FIT_MODE_TO_INT.get(fit_mode, 2))
     return True

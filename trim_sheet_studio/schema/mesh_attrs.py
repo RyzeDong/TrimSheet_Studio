@@ -21,13 +21,16 @@ INT_TO_FIT_MODE = {v: k for k, v in FIT_MODE_TO_INT.items()}
 
 ATTR_FACE_RIM = "tss_rim"             # INT: 0 ordinary, 1 outer, 2 inner, 3 legacy rim
 ATTR_FACE_BEVEL = "tss_bevel"         # INT: 0 ordinary, 1 planar corner bevel, 2 3D edge bevel, 3 bevel cap, 4 path strip
+ATTR_FACE_PHASE_MODE = "tss_phase_mode"  # INT: 0 none, 1 relative nudge, 2 spatial phase lock
+ATTR_FACE_PHASE_U = "tss_phase_u"     # FLOAT: persistent U phase shift in texture cycles
+ATTR_FACE_PHASE_V = "tss_phase_v"     # FLOAT: persistent V phase shift in texture cycles
 ATTR_FACE_ZONE = "tss_zone"
 ATTR_FACE_WEIGHT = "tss_design_height"
 ATTR_EDGE_LOCK = "tss_lock"
 ATTR_EDGE_STRUCTURE = "tss_structure"
 ATTR_FACE_UV = "tss_uv_key"
-ALL_FACE_INT_ATTRS = (ATTR_FACE_RIM, ATTR_FACE_BEVEL, ATTR_FACE_UV, ATTR_FACE_ZONE, ATTR_FACE_SHEET_ID, ATTR_FACE_REGION_ID, ATTR_FACE_ORIENT, ATTR_FACE_FIT_MODE)
-ALL_FACE_FLOAT_ATTRS = (ATTR_FACE_WEIGHT, ATTR_FACE_SYNCED_U, ATTR_FACE_SYNCED_V)
+ALL_FACE_INT_ATTRS = (ATTR_FACE_RIM, ATTR_FACE_BEVEL, ATTR_FACE_PHASE_MODE, ATTR_FACE_UV, ATTR_FACE_ZONE, ATTR_FACE_SHEET_ID, ATTR_FACE_REGION_ID, ATTR_FACE_ORIENT, ATTR_FACE_FIT_MODE)
+ALL_FACE_FLOAT_ATTRS = (ATTR_FACE_WEIGHT, ATTR_FACE_SYNCED_U, ATTR_FACE_SYNCED_V, ATTR_FACE_PHASE_U, ATTR_FACE_PHASE_V)
 ALL_EDGE_INT_ATTRS = (ATTR_EDGE_AUTOCUT, ATTR_EDGE_LOCK, ATTR_EDGE_STRUCTURE)
 
 

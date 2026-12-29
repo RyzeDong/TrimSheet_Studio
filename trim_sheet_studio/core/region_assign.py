@@ -7,6 +7,9 @@ import bmesh
 from ..schema.mesh_attrs import (
     ATTR_EDGE_AUTOCUT,
     ATTR_FACE_BEVEL,
+    ATTR_FACE_PHASE_MODE,
+    ATTR_FACE_PHASE_U,
+    ATTR_FACE_PHASE_V,
     ATTR_FACE_RIM,
     ATTR_FACE_SHEET_ID,
     ATTR_FACE_REGION_ID,
@@ -29,7 +32,7 @@ from .layout_service import (
     get_image_sheet_id,
     resolve_layout_for_face,
 )
-from .uv_mapper import map_quad_face_uv, map_non_quad_face_uv
+from .uv_mapper import map_quad_face_uv, map_non_quad_face_uv, map_spatial_polygon_face_uv
 from .ring_topology import get_quad_frame, sampling_spans, breakpoints, phase
 from .transaction import bmesh_view, snapshot, commit_group, material_slot, metric_matrix
 from .quad_slicer import stage_sync
@@ -160,6 +163,9 @@ def assign_region_to_faces(
         next_zone = max((f[zone_layer] for f in bm.faces), default=0) + 1
         split_zone_map = {}
 
+        phase_mode_layer = layers[ATTR_FACE_PHASE_MODE]
+        phase_u_layer = layers[ATTR_FACE_PHASE_U]
+        phase_v_layer = layers[ATTR_FACE_PHASE_V]
         for f in targets:
             if int(region_id) <= 0:
                 f[zone_layer] = 0
@@ -170,6 +176,9 @@ def assign_region_to_faces(
                 f[weight_layer] = 0.0
                 f[sync_u_layer] = 0.0
                 f[sync_v_layer] = 0.0
+                f[phase_mode_layer] = 0
+                f[phase_u_layer] = 0.0
+                f[phase_v_layer] = 0.0
                 if orient is not None:
                     f[orient_layer] = int(orient)
                 continue
@@ -221,6 +230,16 @@ def assign_region_to_faces(
                         strip_scale_mode=strip_scale_mode,
                         keep_uv_in_01=keep_uv_in_01,
                         **_initial_uv(f, reg, mw, f[orient_layer], keep_uv_in_01, strip_scale_mode),
+                    )
+                elif int(f[phase_mode_layer]) == 2:
+                    map_spatial_polygon_face_uv(
+                        f,
+                        reg,
+                        layout,
+                        mw,
+                        uv_layer,
+                        layers,
+                        keep_uv_in_01=keep_uv_in_01,
                     )
                 else:
                     map_non_quad_face_uv(f, reg, layout, mw, uv_layer, layers)
@@ -353,6 +372,16 @@ def transform_face_orientation(
                         strip_scale_mode=strip_scale_mode,
                         keep_uv_in_01=keep_uv_in_01,
                         **_initial_uv(f, reg, mw, f[orient_layer], keep_uv_in_01, strip_scale_mode),
+                    )
+                elif int(f[layers[ATTR_FACE_PHASE_MODE]]) == 2:
+                    map_spatial_polygon_face_uv(
+                        f,
+                        reg,
+                        f_layout,
+                        mw,
+                        target_uv,
+                        layers,
+                        keep_uv_in_01=keep_uv_in_01,
                     )
                 else:
                     map_non_quad_face_uv(f, reg, f_layout, mw, target_uv, layers)

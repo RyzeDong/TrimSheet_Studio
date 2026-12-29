@@ -137,6 +137,23 @@ class TSS_PT_main_3d(bpy.types.Panel):
         op_fv.flip_v = True
         row_ori.operator("tss.clear_region_tag", text="", icon="X")
 
+        # Compact Spatial Phase Continuation (gap-bridging) & U/V Phase Nudge row
+        row_phase = box_act.row(align=True)
+        row_phase.operator("tss.align_spatial_phase", text="续接UV", icon="SNAP_GRID")
+        op_pl = row_phase.operator("tss.nudge_phase", text="", icon="TRIA_LEFT")
+        op_pl.shift_u = -0.25
+        op_pl.shift_v = 0.0
+        op_pr = row_phase.operator("tss.nudge_phase", text="", icon="TRIA_RIGHT")
+        op_pr.shift_u = 0.25
+        op_pr.shift_v = 0.0
+        op_pd = row_phase.operator("tss.nudge_phase", text="", icon="TRIA_DOWN")
+        op_pd.shift_u = 0.0
+        op_pd.shift_v = -0.25
+        op_pu = row_phase.operator("tss.nudge_phase", text="", icon="TRIA_UP")
+        op_pu.shift_u = 0.0
+        op_pu.shift_v = 0.25
+        row_phase.operator("tss.reset_phase", text="", icon="LOOP_BACK")
+
         # --- Row 4: Health Alert Bar (scoped to active_object) ---
         health = get_cached_health_report(active_obj)
         if health and not health.get("ok"):
