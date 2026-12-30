@@ -11,13 +11,14 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 import bmesh
 import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import trim_sheet_studio as plugin
-from trim_sheet_studio.core import layout_service
+from trim_sheet_studio.core import bevel_edit, layout_service
 from trim_sheet_studio.core.bevel_edit import (
     collect_bevel_preview_targets,
     compute_bevel_preview,
@@ -361,6 +362,67 @@ class TestV081MixedRegionBevel(unittest.TestCase):
         res = execute_bevel_with_params(obj, targets, params, self.layout, image=self.img)
         self.assertTrue(res["ok"], res.get("error"))
         self.assertEqual(res["count"], 12)
+
+    def test_valid_but_shifted_face_indices_do_not_bevel_another_corner(self):
+        for solid in (False, True):
+            with self.subTest(solid=solid):
+                obj = _make_closed_frame(self.img, self.layout)
+                if solid:
+                    _solidify_all(obj, self.img, self.layout)
+                guides = detect_bevel_corner_guides(obj)
+                self.assertEqual(len(guides), 4)
+                chosen, other = guides[:2]
+                targets, err = collect_bevel_preview_targets(obj, guides, {chosen["id"]})
+                self.assertEqual(err, "")
+                targets["guides"][0]["face_indices"] = other["face_indices"]
+                params = {"offset": 0.1, "segments": 3, "profile": 0.5}
+                preview = compute_bevel_preview(obj, targets, params)
+                self.assertTrue(preview["ok"], preview.get("warning"))
+                self.assertEqual(preview["face_count"], 12 if solid else 3)
+                center = chosen["center_world"]
+                self.assertLess(max((p - center).length for p in preview["tri_verts"]), 1.0)
+                result = execute_bevel_with_params(obj, targets, params, self.layout, image=self.img)
+                self.assertTrue(result["ok"], result.get("error"))
+                remaining = {g["id"] for g in detect_bevel_corner_guides(obj)}
+                self.assertEqual(remaining, {g["id"] for g in guides} - {chosen["id"]})
+                bpy.ops.object.mode_set(mode="OBJECT")
+                bpy.ops.object.select_all(action="DESELECT")
+
+    def test_dense_preview_recovers_reordered_vertices_before_local_copy(self):
+        obj = _make_closed_frame(self.img, self.layout)
+        _solidify_all(obj, self.img, self.layout)
+        guides = detect_bevel_corner_guides(obj)
+        targets, err = collect_bevel_preview_targets(obj, guides, {guides[0]["id"]})
+        self.assertEqual(err, "")
+        bm = bmesh.from_edit_mesh(obj.data)
+        grid = bmesh.ops.create_grid(bm, x_segments=42, y_segments=42, size=1.0)
+        for vert in grid["verts"]:
+            vert.co.x += 12.0
+        for elements in (bm.verts, bm.edges, bm.faces):
+            elements.index_update()
+            elements.sort(key=lambda elem: -elem.index)
+            elements.index_update()
+        bmesh.update_edit_mesh(obj.data)
+        params = {"offset": 0.1, "segments": 3, "profile": 0.5}
+        preview = compute_bevel_preview(obj, targets, params)
+        self.assertTrue(preview["ok"], preview.get("warning"))
+        self.assertEqual(preview["face_count"], 12)
+        result = execute_bevel_with_params(obj, targets, params, self.layout, image=self.img)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual({g["id"] for g in detect_bevel_corner_guides(obj)}, {g["id"] for g in guides[1:]})
+
+    def test_multi_corner_commit_only_checks_local_faces(self):
+        obj = _make_closed_frame(self.img, self.layout)
+        _solidify_all(obj, self.img, self.layout)
+        guides = detect_bevel_corner_guides(obj)
+        targets, err = collect_bevel_preview_targets(obj, guides, {g["id"] for g in guides})
+        self.assertEqual(err, "")
+        params = {"offset": 0.1, "segments": 3, "profile": 0.5}
+        with patch.object(bevel_edit, "_find_square_face_spec", wraps=bevel_edit._find_square_face_spec) as find:
+            result = execute_bevel_with_params(obj, targets, params, self.layout, image=self.img)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["count"], 48)
+        self.assertLessEqual(find.call_count, 4 * len(guides))
 
 
 if __name__ == "__main__":

@@ -292,9 +292,14 @@ def _build_3d_square_spec(top_spec, square_by_face, mw, linear, lock_layer):
     # Optional opposite (bottom) square face if solidified with closed back (handles both equal and split thickness)
     bot_spec = None
     for cand_f in v_out_b.link_faces:
-        if cand_f == f_top or cand_f.hide or cand_f not in square_by_face:
+        if cand_f == f_top or cand_f.hide or v_in_b not in cand_f.verts:
             continue
-        cs = square_by_face[cand_f]
+        # During conversion earlier corners may have changed the adjacent bars.
+        # Only the faces at the opposite end of this thickness edge can be the back.
+        cs = (square_by_face.get(cand_f) if square_by_face is not None
+              else _find_square_face_spec(cand_f, linear, lock_layer))
+        if cs is None:
+            continue
         if cs["v_out"] == v_out_b and cs["v_in"] == v_in_b and metric_face_normal(cand_f, mw).dot(n_top) < -0.99:
             bot_spec = cs
             break
@@ -779,10 +784,7 @@ def convert_selected_square_corners_to_miter(obj):
                 ring_vert_pairs.append((ed.verts[0], ed.verts[1]))
                 converted_count += 1
         else:
-            # Refresh live square map for 3D pairing
-            live_sq = {f: _find_square_face_spec(f, linear, lock_layer) for f in bm.faces if f.is_valid}
-            live_sq = {f: sp for f, sp in live_sq.items() if sp is not None}
-            s3d = _build_3d_square_spec(spec, live_sq, mw, linear, lock_layer)
+            s3d = _build_3d_square_spec(spec, None, mw, linear, lock_layer)
             if s3d is None:
                 continue
             handled.add(corner)
@@ -825,7 +827,7 @@ def convert_selected_square_corners_to_miter(obj):
 
 def collect_bevel_preview_targets(obj, guides=None, selected_guide_ids=None):
     """
-    Build a lightweight, index-only target payload from clicked blue corner guides (Plan B)
+    Build a lightweight target payload with indices and local anchors from clicked blue corner guides (Plan B)
     or manual Edit-Mode selection (edges / vertices / square-corner faces).
     Returns `(targets_dict, error_message)`.
     """
@@ -923,10 +925,45 @@ def collect_bevel_preview_targets(obj, guides=None, selected_guide_ids=None):
     return None, "请先点击蓝色转角虚线选圈，或选中要倒角的边/顶点"
 
 
+def guide_vertices_match(bm, guides):
+    """Check anchor coordinates against the current vertex lookup table."""
+    bm.verts.ensure_lookup_table()
+    count = len(bm.verts)
+    for guide in guides:
+        for index, coord in guide.get("vert_coords_local", {}).items():
+            if not 0 <= index < count or _quant_pt(bm.verts[index].co, 1000.0) != coord:
+                return False
+    return True
+
+
+def _refresh_shifted_targets(obj, bm, targets):
+    """Recover stale vertex indices before extracting the preview neighborhood."""
+    if targets["source"] != "GUIDES" or guide_vertices_match(bm, targets["guides"]):
+        return targets
+    # Re-detect once for the whole selection. Never guess between coincident corners.
+    matches = {g["id"]: [] for g in targets["guides"]}
+    for guide in detect_bevel_corner_guides(obj):
+        if guide["id"] in matches:
+            matches[guide["id"]].append(guide)
+    if any(len(group) != 1 for group in matches.values()):
+        return None
+    return dict(targets, guides=[group[0] for group in matches.values()])
+
+
+def _target_maps(bm, targets):
+    """Pin only requested elements before the first topology change invalidates lookup tables."""
+    groups = targets["guides"] if targets["source"] == "GUIDES" else [targets]
+
+    def collect(elements, key):
+        indices = {i for group in groups for i in group.get(key, ())}
+        return {i: elements[i] for i in indices if 0 <= i < len(elements)}
+
+    return collect(bm.verts, "vert_indices"), collect(bm.edges, "edge_indices"), collect(bm.faces, "face_indices")
+
+
 def _extract_local_sub_bmesh(src_bm, seed_vert_indices, max_full_copy_faces=1500):
     """
-    Extract a fast 2-ring local sub-BMesh around `seed_vert_indices` so preview updates stay <1ms
-    even on dense 100k-face meshes. Returns `(sub_bm, vert_map_orig_to_sub, edge_map, face_map)`.
+    Extract a 2-ring local sub-BMesh around `seed_vert_indices`. Returns `(sub_bm, vert_map_orig_to_sub, edge_map, face_map)`.
     """
     src_bm.verts.index_update()
     src_bm.edges.index_update()
@@ -983,17 +1020,17 @@ def _extract_local_sub_bmesh(src_bm, seed_vert_indices, max_full_copy_faces=1500
         f_map[f.index] = nf
 
     e_map = {}
-    for e in src_bm.edges:
-        va = v_map.get(e.verts[0].index)
-        vb = v_map.get(e.verts[1].index)
-        if va is not None and vb is not None:
-            ne = sub.edges.get((va, vb))
-            if ne is not None:
-                for key in (ATTR_EDGE_AUTOCUT, ATTR_EDGE_LOCK):
-                    sl = src_layers.get(key)
-                    if sl is not None:
-                        ne[sub_layers[key]] = e[sl]
-                e_map[e.index] = ne
+    # Only edges belonging to copied faces can exist in the preview mesh.
+    for e in {edge for f in local_faces for edge in f.edges}:
+        ne = sub.edges.get((v_map[e.verts[0].index], v_map[e.verts[1].index]))
+        if ne is None:
+            continue
+        ne.hide = e.hide
+        for key in (ATTR_EDGE_AUTOCUT, ATTR_EDGE_LOCK):
+            sl = src_layers.get(key)
+            if sl is not None:
+                ne[sub_layers[key]] = e[sl]
+        e_map[e.index] = ne
 
     sub.normal_update()
     return sub, v_map, e_map, f_map
@@ -1520,65 +1557,43 @@ def _build_concentric_arc_in_bm(
     }
 
 
-def _prepare_bevel_geom_in_bm(bm, targets, v_map, e_map, f_map, mw, layers):
-    """
-    Convert any SQUARE_2D / SQUARE_3D guide targets in `bm` into 45-deg miter rings and return
-    `(geom_list, converted_square_count, error_msg)`.
-    """
-    linear = mw.to_3x3()
-    lock_layer = layers[ATTR_EDGE_LOCK]
+def _square_guide_faces(guide, v_map, f_map):
+    """Prefer the original top face, then try faces incident to the guide anchors."""
+    seen = set()
+    for index in guide["face_indices"]:
+        face = f_map.get(index)
+        if face is not None and face.is_valid:
+            seen.add(face)
+            yield face
+    for index in guide["vert_indices"]:
+        vert = v_map.get(index)
+        if vert is not None and vert.is_valid:
+            for face in vert.link_faces:
+                if face not in seen:
+                    seen.add(face)
+                    yield face
 
-    if targets["source"] == "VERTS":
-        verts = [v_map[i] for i in targets["vert_indices"] if i in v_map and v_map[i].is_valid]
-        return verts, 0, "" if verts else "未找到可倒角的顶点"
 
-    if targets["source"] == "EDGES":
-        edges = [e_map[i] for i in targets["edge_indices"] if i in e_map and e_map[i].is_valid]
-        return edges, 0, "" if edges else "未找到可倒角的边"
-
-    # source == "GUIDES"
-    bevel_edges = []
-    converted = 0
-    for g in targets["guides"]:
-        kind = g["kind"]
-        if kind in ("MITER_2D", "MITER_3D"):
-            for ei in g["edge_indices"]:
-                ed = e_map.get(ei)
-                if ed is not None and ed.is_valid:
-                    bevel_edges.append(ed)
-        elif kind == "SQUARE_2D":
-            f0 = f_map.get(g["face_indices"][0]) if g["face_indices"] else None
-            if f0 is None or not f0.is_valid:
-                continue
-            sp = _find_square_face_spec(f0, linear, lock_layer)
-            if sp is not None and not sp["is_solid"]:
-                ed = _convert_2d_square_in_bm(bm, sp, layers)
-                if ed is not None and ed.is_valid:
-                    bevel_edges.append(ed)
-                    converted += 1
-        elif kind == "SQUARE_3D":
-            f0 = f_map.get(g["face_indices"][0]) if g["face_indices"] else None
-            if f0 is None or not f0.is_valid:
-                continue
-            live_sq = {}
-            for lf in bm.faces:
-                if lf.is_valid:
-                    sp_c = _find_square_face_spec(lf, linear, lock_layer)
-                    if sp_c is not None:
-                        live_sq[lf] = sp_c
-            sp0 = live_sq.get(f0)
-            if sp0 is not None and sp0["is_solid"]:
-                s3d = _build_3d_square_spec(sp0, live_sq, mw, linear, lock_layer)
-                if s3d is not None:
-                    ring_eds = _convert_3d_square_in_bm(bm, s3d, layers)
-                    bevel_edges.extend(ring_eds)
-                    converted += 1
-
-    # Deduplicate valid edges
-    unique_edges = list(dict.fromkeys(e for e in bevel_edges if e.is_valid))
-    if not unique_edges:
-        return [], converted, "所选转角已发生变化，请重新点选蓝色虚线"
-    return unique_edges, converted, ""
+def _resolve_square_guide(guide, coords, v_map, f_map, mw, linear, lock_layer):
+    """A valid face index can point at a different corner after mesh reindexing."""
+    solid = guide["kind"] == "SQUARE_3D"
+    for face in _square_guide_faces(guide, v_map, f_map):
+        spec = _find_square_face_spec(face, linear, lock_layer)
+        if spec is None or spec["is_solid"] != solid:
+            continue
+        anchors = {_quant_pt(spec[key].co, 1000.0) for key in ("v_in", "v_out")}
+        if coords and not anchors.issubset(coords):
+            continue
+        if not solid:
+            if not coords or anchors == coords:
+                return spec
+            continue
+        corner = _build_3d_square_spec(spec, None, mw, linear, lock_layer)
+        if corner is not None:
+            anchors.update(_quant_pt(corner[key].co, 1000.0) for key in ("v_in_b", "v_out_b"))
+            if not coords or anchors == coords:
+                return corner
+    return None
 
 
 def _run_bmesh_bevel(bm, geom, params, *, is_vertex_mode=False):
@@ -1615,11 +1630,15 @@ def _apply_bevel_targets_in_bm(bm, targets, params, v_map, e_map, f_map, mw, mw_
     Returns `(new_faces, converted_count, extra_warnings, error_msg)`.
     """
     if targets["source"] in ("EDGES", "VERTS"):
-        geom, conv, err = _prepare_bevel_geom_in_bm(bm, targets, v_map, e_map, f_map, mw, layers)
-        if err or not geom:
-            return [], conv, [], err
+        if targets["source"] == "VERTS":
+            indices, elements, error = targets["vert_indices"], v_map, "未找到可倒角的顶点"
+        else:
+            indices, elements, error = targets["edge_indices"], e_map, "未找到可倒角的边"
+        geom = [elements[i] for i in indices if i in elements and elements[i].is_valid]
+        if not geom:
+            return [], 0, [], error
         res = _run_bmesh_bevel(bm, geom, params, is_vertex_mode=(targets.get("affect") == "VERTICES"))
-        return [f for f in res.get("faces", ()) if f.is_valid], conv, [], ""
+        return [f for f in res.get("faces", ()) if f.is_valid], 0, [], ""
 
     linear = mw.to_3x3()
     lock_layer = layers[ATTR_EDGE_LOCK]
@@ -1659,57 +1678,20 @@ def _apply_bevel_targets_in_bm(bm, targets, params, v_map, e_map, f_map, mw, mw_
                 (top_e.verts[0], top_e.verts[1]),
                 [(ed.verts[0], ed.verts[1]) for ed in ring_edges],
             ))
-        elif kind == "SQUARE_2D":
-            cand_faces = [f_map[fi] for fi in g.get("face_indices", ()) if fi in f_map and f_map[fi].is_valid]
-            if g_coords:
-                extra_f = [
-                    lf for lf in bm.faces
-                    if lf.is_valid and not lf.hide and lf not in cand_faces
-                    and g_coords.issubset({_quant_pt(v.co, 1000.0) for v in lf.verts})
-                ]
-                cand_faces.extend(extra_f)
-            for f0 in cand_faces:
-                sp = _find_square_face_spec(f0, linear, lock_layer)
-                if sp is not None and not sp["is_solid"]:
-                    ed = _convert_2d_square_in_bm(bm, sp, layers)
-                    if ed is not None and ed.is_valid:
-                        converted += 1
-                        pair = (ed.verts[0], ed.verts[1])
-                        corner_entries.append((pair, [pair]))
-                        break
-        elif kind == "SQUARE_3D":
-            live_sq = {}
-            for lf in bm.faces:
-                if lf.is_valid:
-                    sp_c = _find_square_face_spec(lf, linear, lock_layer)
-                    if sp_c is not None:
-                        live_sq[lf] = sp_c
-            cand_faces = [f_map[fi] for fi in g.get("face_indices", ()) if fi in f_map and f_map[fi].is_valid]
-            # Index-shift-proof coordinate fallback: match any live 3D square face whose (v_in, v_out) sits on g_coords
-            if g_coords:
-                for lf, sp_c in live_sq.items():
-                    if lf not in cand_faces and sp_c["is_solid"]:
-                        if (
-                            _quant_pt(sp_c["v_in"].co, 1000.0) in g_coords
-                            and _quant_pt(sp_c["v_out"].co, 1000.0) in g_coords
-                        ):
-                            cand_faces.append(lf)
-            if not cand_faces:
+        elif kind in ("SQUARE_2D", "SQUARE_3D"):
+            spec = _resolve_square_guide(g, g_coords, v_map, f_map, mw, linear, lock_layer)
+            if spec is None:
                 continue
-            for f0 in cand_faces:
-                sp0 = live_sq.get(f0)
-                if sp0 is not None and sp0["is_solid"]:
-                    s3d = _build_3d_square_spec(sp0, live_sq, mw, linear, lock_layer)
-                    if s3d is not None:
-                        ring_eds = _convert_3d_square_in_bm(bm, s3d, layers)
-                        if ring_eds:
-                            converted += 1
-                            top_e = ring_eds[0]
-                            corner_entries.append((
-                                (top_e.verts[0], top_e.verts[1]),
-                                [(ed.verts[0], ed.verts[1]) for ed in ring_eds if ed.is_valid],
-                            ))
-                            break
+            if kind == "SQUARE_2D":
+                edge = _convert_2d_square_in_bm(bm, spec, layers)
+                ring_edges = [edge] if edge is not None and edge.is_valid else []
+            else:
+                ring_edges = _convert_3d_square_in_bm(bm, spec, layers)
+            if ring_edges:
+                converted += 1
+                pairs = [(ed.verts[0], ed.verts[1]) for ed in ring_edges if ed.is_valid]
+                if pairs:
+                    corner_entries.append((pairs[0], pairs))
 
     if not corner_entries:
         return [], converted, [], "所选转角已发生变化，请重新点选蓝色虚线"
@@ -1782,6 +1764,11 @@ def compute_bevel_preview(obj, targets, params):
     src_bm.verts.ensure_lookup_table()
     src_bm.edges.ensure_lookup_table()
     src_bm.faces.ensure_lookup_table()
+
+    targets = _refresh_shifted_targets(obj, src_bm, targets)
+    if targets is None:
+        return {"ok": False, "wire_segments": [], "tri_verts": [], "face_count": 0,
+                "warning": "所选转角已发生变化，请重新点选蓝色虚线"}
 
     seed_verts = set()
     if targets["source"] == "GUIDES":
@@ -2418,9 +2405,10 @@ def execute_bevel_with_params(
         return {"ok": False, "error": "物体存在零缩放，无法执行倒角"}
     mw_inv = mw.inverted()
 
-    v_map = {i: bm.verts[i] for i in range(len(bm.verts))}
-    e_map = {i: bm.edges[i] for i in range(len(bm.edges))}
-    f_map = {i: bm.faces[i] for i in range(len(bm.faces))}
+    targets = _refresh_shifted_targets(obj, bm, targets)
+    if targets is None:
+        return {"ok": False, "error": "所选转角已发生变化，请重新点选蓝色虚线"}
+    v_map, e_map, f_map = _target_maps(bm, targets)
 
     try:
         new_faces, converted, extra_warns, err = _apply_bevel_targets_in_bm(

@@ -13,7 +13,7 @@ import gpu
 from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
-from ..core.bevel_edit import detect_bevel_corner_guides
+from ..core.bevel_edit import detect_bevel_corner_guides, guide_vertices_match
 from ..utils.uv_compat import bind_line_shader
 
 _STATE = {
@@ -38,33 +38,11 @@ def _matrix_sig(obj):
     return tuple(round(m[r][c], 5) for r in range(4) for c in range(4))
 
 
-def _quant_local(vec):
-    return (int(round(vec.x * 1000.0)), int(round(vec.y * 1000.0)), int(round(vec.z * 1000.0)))
-
-
 def _guides_anchors_valid(bm, guides):
-    """
-    O(guides) live EditMesh anchor check (~0.005 ms even on 100k-face meshes):
-    verifies cached guide vertex/face indices stay in bounds and their local coordinates have not moved.
-    """
-    if not guides:
-        return True
-    bm.verts.ensure_lookup_table()
-    bm.faces.ensure_lookup_table()
-    n_verts = len(bm.verts)
     n_faces = len(bm.faces)
-    for g in guides:
-        for fi in g.get("face_indices", ()):
-            if fi < 0 or fi >= n_faces:
-                return False
-        vcoords = g.get("vert_coords_local")
-        if vcoords:
-            for vi, expected in vcoords.items():
-                if vi < 0 or vi >= n_verts:
-                    return False
-                if _quant_local(bm.verts[vi].co) != expected:
-                    return False
-    return True
+    return all(
+        0 <= index < n_faces for guide in guides for index in guide.get("face_indices", ())
+    ) and guide_vertices_match(bm, guides)
 
 
 def _mesh_sig(obj):
