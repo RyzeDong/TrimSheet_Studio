@@ -9,6 +9,7 @@ Non-destructive Bevel workflow helpers for Trim Sheet Studio (0.7.11):
   from 3D edge fillets (tss_bevel=2), ensuring straightened seamless UVs across bevel & subsequent '更新模型与UV'.
 """
 
+import math
 import bmesh
 from mathutils import Vector
 
@@ -35,6 +36,7 @@ from .modeling_preflight import metric_face_area, metric_face_normal, split_face
 from .quad_slicer import stage_sync
 from .ring_topology import _is_square_corner, get_quad_frame
 from .transaction import metric_matrix
+from .trim_modeling_math import compute_concentric_arc_stations, resolve_concentric_inner_radius
 
 
 def _quant_pt(vec, scale=10000.0):
@@ -794,6 +796,30 @@ def collect_bevel_preview_targets(obj, guides=None, selected_guide_ids=None):
 
     sel_edges = [e.index for e in bm.edges if e.select and not e.hide]
     if sel_edges:
+        all_guides = guides if guides is not None else detect_bevel_corner_guides(obj)
+        sel_e_set = set(sel_edges)
+        matched_miters = [
+            g for g in all_guides
+            if g["kind"] in ("MITER_2D", "MITER_3D") and g["edge_indices"] and set(g["edge_indices"]).issubset(sel_e_set)
+        ]
+        consumed_e = {ei for g in matched_miters for ei in g["edge_indices"]}
+        if matched_miters and consumed_e == sel_e_set:
+            return {
+                "source": "GUIDES",
+                "guides": [
+                    {
+                        "id": g["id"],
+                        "kind": g["kind"],
+                        "face_indices": list(g["face_indices"]),
+                        "edge_indices": list(g["edge_indices"]),
+                        "vert_indices": list(g["vert_indices"]),
+                    }
+                    for g in matched_miters
+                ],
+                "edge_indices": [],
+                "vert_indices": [],
+                "affect": "EDGES",
+            }, ""
         return {
             "source": "EDGES",
             "guides": [],
@@ -886,6 +912,502 @@ def _extract_local_sub_bmesh(src_bm, seed_vert_indices, max_full_copy_faces=1500
     return sub, v_map, e_map, f_map
 
 
+# ---------------------------------------------------------------------------
+# Concentric Equal-Width Arc Bevel Builder (2D Planar & 3D Solidified Corners)
+# ---------------------------------------------------------------------------
+
+def _rail_edge_at_vert(face, vert, exclude_edge):
+    for le in face.edges:
+        if le != exclude_edge and vert in le.verts:
+            return le
+    return None
+
+
+def _perp_quad_across(face, edge, mw):
+    if edge is None or not edge.is_valid or not edge.is_contiguous:
+        return None
+    other = next((lf for lf in edge.link_faces if lf != face), None)
+    if other is None or not other.is_valid or other.hide or len(other.verts) != 4:
+        return None
+    if abs(metric_face_normal(other, mw).dot(metric_face_normal(face, mw))) > 0.25:
+        return None
+    return other
+
+
+def _extract_miter_corner_spec(bm, top_edge, mw, lock_layer):
+    """
+    Validate a 2D or 3D equal-width strip miter corner at `top_edge` and extract its exact
+    concentric arc geometry & topological face ownership. Returns spec dict or None (triggering fallback).
+    """
+    if top_edge is None or not top_edge.is_valid or top_edge.hide or not top_edge.is_contiguous:
+        return None
+    if lock_layer is not None and top_edge[lock_layer]:
+        return None
+    bar_a_t, bar_b_t = top_edge.link_faces[0], top_edge.link_faces[1]
+    if (
+        bar_a_t.hide
+        or bar_b_t.hide
+        or len(bar_a_t.verts) != 4
+        or len(bar_b_t.verts) != 4
+    ):
+        return None
+    n_top = metric_face_normal(bar_a_t, mw)
+    if n_top.dot(metric_face_normal(bar_b_t, mw)) < 0.999:
+        return None
+
+    v0, v1 = top_edge.verts[0], top_edge.verts[1]
+    p0, p1 = mw @ v0.co, mw @ v1.co
+
+    e_a0 = _rail_edge_at_vert(bar_a_t, v0, top_edge)
+    e_a1 = _rail_edge_at_vert(bar_a_t, v1, top_edge)
+    e_b0 = _rail_edge_at_vert(bar_b_t, v0, top_edge)
+    e_b1 = _rail_edge_at_vert(bar_b_t, v1, top_edge)
+    if not (e_a0 and e_a1 and e_b0 and e_b1):
+        return None
+
+    da0 = (mw @ e_a0.other_vert(v0).co) - p0
+    da1 = (mw @ e_a1.other_vert(v1).co) - p1
+    db0 = (mw @ e_b0.other_vert(v0).co) - p0
+    db1 = (mw @ e_b1.other_vert(v1).co) - p1
+    if min(da0.length, da1.length, db0.length, db1.length) < 1e-5:
+        return None
+    if da0.normalized().dot(da1.normalized()) < 0.985 or db0.normalized().dot(db1.normalized()) < 0.985:
+        return None
+
+    u_a = (da0.normalized() + da1.normalized()).normalized()
+    u_b = (db0.normalized() + db1.normalized()).normalized()
+    bis_raw = u_a + u_b
+    if bis_raw.length < 1e-4:
+        return None
+    bis = bis_raw.normalized()
+    cos_phi = max(-1.0, min(1.0, u_a.dot(bis)))
+    if cos_phi <= 0.14 or cos_phi >= 0.985:
+        return None
+    sin_phi = math.sqrt(max(1e-12, 1.0 - cos_phi * cos_phi))
+
+    # Inner corner vertex satisfies (p_out - p_in) . bis < 0
+    if (p1 - p0).dot(bis) < 0.0:
+        v_in_t, v_out_t = v0, v1
+        p_in_t, p_out_t = p0, p1
+        e_a_in_t, e_a_out_t = e_a0, e_a1
+        e_b_in_t, e_b_out_t = e_b0, e_b1
+        len_a_in, len_a_out = da0.length, da1.length
+        len_b_in, len_b_out = db0.length, db1.length
+    else:
+        v_in_t, v_out_t = v1, v0
+        p_in_t, p_out_t = p1, p0
+        e_a_in_t, e_a_out_t = e_a1, e_a0
+        e_b_in_t, e_b_out_t = e_b1, e_b0
+        len_a_in, len_a_out = da1.length, da0.length
+        len_b_in, len_b_out = db1.length, db0.length
+
+    vec_io = p_in_t - p_out_t
+    w_a = (vec_io - u_a * vec_io.dot(u_a)).length
+    w_b = (vec_io - u_b * vec_io.dot(u_b)).length
+    if min(w_a, w_b) < 1e-5 or abs(w_a - w_b) > max(1e-3, 0.05 * max(w_a, w_b)):
+        return None
+    width_m = 0.5 * (w_a + w_b)
+
+    # Check 2D planar vs 3D solidified side walls
+    wall_a_out = _perp_quad_across(bar_a_t, e_a_out_t, mw)
+    wall_b_out = _perp_quad_across(bar_b_t, e_b_out_t, mw)
+    wall_a_in = _perp_quad_across(bar_a_t, e_a_in_t, mw)
+    wall_b_in = _perp_quad_across(bar_b_t, e_b_in_t, mw)
+
+    if wall_a_out is None and wall_b_out is None and wall_a_in is None and wall_b_in is None:
+        if not (e_a_out_t.is_boundary and e_b_out_t.is_boundary and e_a_in_t.is_boundary and e_b_in_t.is_boundary):
+            return None
+        expected = {bar_a_t, bar_b_t}
+        if any(lf not in expected for v in (v_in_t, v_out_t) for lf in v.link_faces):
+            return None
+        return {
+            "is_3d": False,
+            "v_in_t": v_in_t,
+            "v_out_t": v_out_t,
+            "v_in_b": None,
+            "v_out_b": None,
+            "p_in_t": p_in_t,
+            "p_out_t": p_out_t,
+            "t_in_v": None,
+            "t_out_v": None,
+            "u_a": u_a,
+            "u_b": u_b,
+            "cos_phi": cos_phi,
+            "sin_phi": sin_phi,
+            "width_m": width_m,
+            "len_a_in": len_a_in,
+            "len_a_out": len_a_out,
+            "len_b_in": len_b_in,
+            "len_b_out": len_b_out,
+            "bar_a_t": bar_a_t,
+            "bar_b_t": bar_b_t,
+            "bar_a_b": None,
+            "bar_b_b": None,
+            "wall_a_out": None,
+            "wall_b_out": None,
+            "wall_a_in": None,
+            "wall_b_in": None,
+        }
+
+    # 3D solidified corner: require all 4 side walls distinct and joined at vertical corner edges
+    walls = (wall_a_out, wall_b_out, wall_a_in, wall_b_in)
+    if any(w is None for w in walls) or len(set(walls)) != 4:
+        return None
+    e_out_v = next((e for e in wall_a_out.edges if e in wall_b_out.edges and v_out_t in e.verts), None)
+    e_in_v = next((e for e in wall_a_in.edges if e in wall_b_in.edges and v_in_t in e.verts), None)
+    if e_out_v is None or e_in_v is None or e_out_v == e_in_v:
+        return None
+    if lock_layer is not None and (e_out_v[lock_layer] or e_in_v[lock_layer]):
+        return None
+
+    v_out_b = e_out_v.other_vert(v_out_t)
+    v_in_b = e_in_v.other_vert(v_in_t)
+    if v_out_b == v_in_b or v_out_b in (v_in_t, v_out_t) or v_in_b in (v_in_t, v_out_t):
+        return None
+
+    t_out_v = (mw @ v_out_b.co) - p_out_t
+    t_in_v = (mw @ v_in_b.co) - p_in_t
+    if min(t_out_v.length, t_in_v.length) < 1e-5:
+        return None
+    if t_out_v.normalized().dot(t_in_v.normalized()) < 0.92:
+        return None
+
+    # Optional bottom cap (closed-back vs open-back solidify)
+    bar_a_b = None
+    bar_b_b = None
+    e_bot = bm.edges.get((v_in_b, v_out_b))
+    if e_bot is not None:
+        if lock_layer is not None and e_bot[lock_layer]:
+            return None
+        if not e_bot.is_contiguous or len(e_bot.link_faces) != 2:
+            return None
+        bf0, bf1 = e_bot.link_faces[0], e_bot.link_faces[1]
+        if bf0.hide or bf1.hide or len(bf0.verts) != 4 or len(bf1.verts) != 4:
+            return None
+        # Pair bottom faces with bar A vs bar B via shared edge with outer walls
+        wa_edges = set(wall_a_out.edges)
+        wb_edges = set(wall_b_out.edges)
+        if any(e in wa_edges for e in bf0.edges) and any(e in wb_edges for e in bf1.edges):
+            bar_a_b, bar_b_b = bf0, bf1
+        elif any(e in wa_edges for e in bf1.edges) and any(e in wb_edges for e in bf0.edges):
+            bar_a_b, bar_b_b = bf1, bf0
+        else:
+            return None
+
+    expected = {bar_a_t, bar_b_t, wall_a_out, wall_b_out, wall_a_in, wall_b_in}
+    if bar_a_b is not None:
+        expected.add(bar_a_b)
+        expected.add(bar_b_b)
+    if any(lf not in expected for v in (v_in_t, v_out_t, v_out_b, v_in_b) for lf in v.link_faces):
+        return None
+
+    # Ensure bottom wall rail lengths also fit the tangent cut
+    for wall, v_b, cur_len_attr in (
+        (wall_a_in, v_in_b, "len_a_in"),
+        (wall_a_out, v_out_b, "len_a_out"),
+        (wall_b_in, v_in_b, "len_b_in"),
+        (wall_b_out, v_out_b, "len_b_out"),
+    ):
+        e_v = e_in_v if v_b == v_in_b else e_out_v
+        eb_rail = _rail_edge_at_vert(wall, v_b, e_v)
+        if eb_rail is None:
+            return None
+        rail_len = ((mw @ eb_rail.other_vert(v_b).co) - (mw @ v_b.co)).length
+        if cur_len_attr == "len_a_in":
+            len_a_in = min(len_a_in, rail_len)
+        elif cur_len_attr == "len_a_out":
+            len_a_out = min(len_a_out, rail_len)
+        elif cur_len_attr == "len_b_in":
+            len_b_in = min(len_b_in, rail_len)
+        else:
+            len_b_out = min(len_b_out, rail_len)
+
+    return {
+        "is_3d": True,
+        "v_in_t": v_in_t,
+        "v_out_t": v_out_t,
+        "v_in_b": v_in_b,
+        "v_out_b": v_out_b,
+        "p_in_t": p_in_t,
+        "p_out_t": p_out_t,
+        "t_in_v": t_in_v,
+        "t_out_v": t_out_v,
+        "u_a": u_a,
+        "u_b": u_b,
+        "cos_phi": cos_phi,
+        "sin_phi": sin_phi,
+        "width_m": width_m,
+        "len_a_in": len_a_in,
+        "len_a_out": len_a_out,
+        "len_b_in": len_b_in,
+        "len_b_out": len_b_out,
+        "bar_a_t": bar_a_t,
+        "bar_b_t": bar_b_t,
+        "bar_a_b": bar_a_b,
+        "bar_b_b": bar_b_b,
+        "wall_a_out": wall_a_out,
+        "wall_b_out": wall_b_out,
+        "wall_a_in": wall_a_in,
+        "wall_b_in": wall_b_in,
+    }
+
+
+def _snapshot_face_meta(face, layers):
+    return {
+        "verts": list(face.verts),
+        "attrs": {k: face[layers[k]] for k in (*ALL_FACE_INT_ATTRS, *ALL_FACE_FLOAT_ATTRS)},
+        "mat_idx": face.material_index,
+        "smooth": bool(face.smooth),
+        "normal": face.normal.copy(),
+    }
+
+
+def _apply_face_meta(face, meta, layers, autocut_layer):
+    for k, val in meta["attrs"].items():
+        face[layers[k]] = val
+    face.material_index = meta["mat_idx"]
+    face.smooth = meta["smooth"]
+    for e in face.edges:
+        if e[autocut_layer]:
+            e[autocut_layer] = 0
+
+
+def _make_oriented_quad(bm, verts4, ref_normal_local, meta, layers, autocut_layer):
+    v0, v1, v2, v3 = verts4
+    n_tri = (v1.co - v0.co).cross(v3.co - v0.co)
+    if n_tri.length > 1e-12 and n_tri.dot(ref_normal_local) < 0.0:
+        verts4 = (v0, v3, v2, v1)
+    nf = bm.faces.new(verts4)
+    _apply_face_meta(nf, meta, layers, autocut_layer)
+    return nf
+
+
+def _build_concentric_arc_in_bm(
+    bm,
+    spec,
+    params,
+    mw,
+    mw_inv,
+    layers,
+    *,
+    max_budget_a=0.98,
+    max_budget_b=0.98,
+):
+    """
+    Build a concentric equal-width arc corner directly in `bm` (both 2D planar and 3D solidified):
+    - Keeps both straight bars strictly 90-degree perpendicular at the arc tangent joints (zero bar shear/chevron)
+    - Keeps constant strip width W across every arc station (zero sqrt(2) widening)
+    - Preserves all face attributes, materials, smooth flags, and rim IDs cleanly.
+    """
+    width_m = spec["width_m"]
+    cos_phi = spec["cos_phi"]
+    sin_phi = spec["sin_phi"]
+    cot_phi = cos_phi / sin_phi
+    sweep = math.pi - 2.0 * math.acos(cos_phi)
+
+    eps = max(1e-4, 0.002 * width_m)
+    r_max_a = min(
+        (spec["len_a_in"] * max_budget_a - eps) / cot_phi,
+        (spec["len_a_out"] * max_budget_a - eps) / cot_phi - width_m,
+    )
+    r_max_b = min(
+        (spec["len_b_in"] * max_budget_b - eps) / cot_phi,
+        (spec["len_b_out"] * max_budget_b - eps) / cot_phi - width_m,
+    )
+    max_r_in = min(r_max_a, r_max_b)
+    if max_r_in <= 5e-4:
+        return {"ok": False, "fallback": True}
+
+    offset = max(0.0, float(params.get("offset", 0.05)))
+    offset_type = str(params.get("offset_type", "OFFSET") or "OFFSET")
+    segments = max(1, min(64, int(params.get("segments", 3))))
+    profile = max(0.0, min(1.0, float(params.get("profile", 0.5))))
+    clamp_overlap = bool(params.get("clamp_overlap", True))
+    if offset <= 1e-7:
+        return {"ok": False, "error": "倒角宽度过小"}
+
+    r_in, clamped = resolve_concentric_inner_radius(offset, offset_type, sweep, max_r_in, clamp_overlap=clamp_overlap)
+    warn = ""
+    if (not clamp_overlap) and r_in > max_r_in:
+        r_in = max_r_in
+        clamped = True
+        warn = "倒角宽度超出直条带可用长度，已自动限制至最大安全半径"
+    if r_in < 1e-4:
+        r_in = min(1e-4, max_r_in)
+
+    arc = compute_concentric_arc_stations(
+        tuple(spec["p_in_t"]),
+        tuple(spec["u_a"]),
+        tuple(spec["u_b"]),
+        width_m,
+        r_in,
+        segments=segments,
+        profile=profile,
+    )
+
+    in_t_local = [mw_inv @ Vector(pt) for pt in arc["inner_pts"]]
+    out_t_local = [mw_inv @ Vector(pt) for pt in arc["outer_pts"]]
+    is_3d = spec["is_3d"]
+    if is_3d:
+        t_in_v = spec["t_in_v"]
+        t_out_v = spec["t_out_v"]
+        in_b_local = [mw_inv @ (Vector(pt) + t_in_v) for pt in arc["inner_pts"]]
+        out_b_local = [mw_inv @ (Vector(pt) + t_out_v) for pt in arc["outer_pts"]]
+    else:
+        in_b_local = out_b_local = None
+
+    autocut_layer = layers[ATTR_EDGE_AUTOCUT]
+    lock_layer = layers[ATTR_EDGE_LOCK]
+
+    # Snapshot Bar A donors & Bar B touching faces + rail edge flags before topology update
+    donor_a_t = _snapshot_face_meta(spec["bar_a_t"], layers)
+    donor_a_b = _snapshot_face_meta(spec["bar_a_b"], layers) if spec["bar_a_b"] is not None else None
+    donor_wa_out = _snapshot_face_meta(spec["wall_a_out"], layers) if is_3d else None
+    donor_wa_in = _snapshot_face_meta(spec["wall_a_in"], layers) if is_3d else None
+
+    bar_b_faces = [spec["bar_b_t"]]
+    if is_3d:
+        bar_b_faces.extend((spec["wall_b_out"], spec["wall_b_in"]))
+        if spec["bar_b_b"] is not None:
+            bar_b_faces.append(spec["bar_b_b"])
+
+    ring0_verts = {spec["v_in_t"], spec["v_out_t"]}
+    if is_3d:
+        ring0_verts.update((spec["v_in_b"], spec["v_out_b"]))
+
+    bar_b_snaps = [_snapshot_face_meta(f, layers) for f in bar_b_faces]
+    bar_b_edge_meta = {}
+    for f in bar_b_faces:
+        for e in f.edges:
+            va, vb = e.verts[0], e.verts[1]
+            if (va in ring0_verts) != (vb in ring0_verts):
+                r_v, far_v = (va, vb) if va in ring0_verts else (vb, va)
+                bar_b_edge_meta[(r_v, far_v)] = (int(e[lock_layer]), int(e[autocut_layer]), bool(e.seam), bool(e.smooth))
+
+    # Remove ONLY Bar B touching faces so Ring 0 remains cleanly attached to Bar A
+    for f in bar_b_faces:
+        if f.is_valid:
+            bm.faces.remove(f)
+
+    # Slide Ring 0 vertices to Bar A's exact 90-degree tangent positions
+    v_in_t, v_out_t = spec["v_in_t"], spec["v_out_t"]
+    v_in_b, v_out_b = spec["v_in_b"], spec["v_out_b"]
+    v_in_t.co = in_t_local[0]
+    v_out_t.co = out_t_local[0]
+    if is_3d:
+        v_in_b.co = in_b_local[0]
+        v_out_b.co = out_b_local[0]
+
+    # Create Rings 1..segments
+    rings = [(v_in_t, v_out_t, v_in_b, v_out_b)]
+    for k in range(1, segments + 1):
+        vi_t = bm.verts.new(in_t_local[k])
+        vo_t = bm.verts.new(out_t_local[k])
+        if is_3d:
+            vi_b = bm.verts.new(in_b_local[k])
+            vo_b = bm.verts.new(out_b_local[k])
+        else:
+            vi_b = vo_b = None
+        rings.append((vi_t, vo_t, vi_b, vo_b))
+
+    # Recreate Bar B touching faces attached to Ring N (exact 90-degree tangent at Bar B)
+    rn = rings[-1]
+    ring_map = {v_in_t: rn[0], v_out_t: rn[1]}
+    if is_3d:
+        ring_map[v_in_b] = rn[2]
+        ring_map[v_out_b] = rn[3]
+
+    for snap in bar_b_snaps:
+        new_verts = [ring_map.get(v, v) for v in snap["verts"]]
+        nf_b = bm.faces.new(new_verts)
+        for k, val in snap["attrs"].items():
+            nf_b[layers[k]] = val
+        nf_b.material_index = snap["mat_idx"]
+        nf_b.smooth = snap["smooth"]
+
+    for (old_rv, far_v), (lk, ac, sm_seam, sm_smooth) in bar_b_edge_meta.items():
+        new_rv = ring_map.get(old_rv)
+        if new_rv is not None and far_v.is_valid:
+            ed = bm.edges.get((new_rv, far_v))
+            if ed is not None:
+                ed[lock_layer] = lk
+                ed[autocut_layer] = ac
+                ed.seam = sm_seam
+                ed.smooth = sm_smooth
+
+    # Determine local normal orientation signs for curved outer & inner walls
+    r0_local = out_t_local[0] - in_t_local[0]
+    sign_out = 1.0
+    sign_in = 1.0
+    if is_3d:
+        sign_out = 1.0 if donor_wa_out["normal"].dot(r0_local) >= 0.0 else -1.0
+        sign_in = 1.0 if donor_wa_in["normal"].dot(-r0_local) >= 0.0 else -1.0
+
+    # Stitch all concentric arc segments between Ring k and Ring k+1
+    new_faces = []
+    for k in range(segments):
+        rk0 = rings[k]
+        rk1 = rings[k + 1]
+        # Top cap arc quad
+        new_faces.append(
+            _make_oriented_quad(
+                bm,
+                (rk0[0], rk0[1], rk1[1], rk1[0]),
+                donor_a_t["normal"],
+                donor_a_t,
+                layers,
+                autocut_layer,
+            )
+        )
+        if is_3d:
+            rad_mid = 0.5 * ((rk0[1].co - rk0[0].co) + (rk1[1].co - rk1[0].co))
+            # Outer curved wall quad
+            new_faces.append(
+                _make_oriented_quad(
+                    bm,
+                    (rk0[1], rk0[3], rk1[3], rk1[1]),
+                    rad_mid * sign_out,
+                    donor_wa_out,
+                    layers,
+                    autocut_layer,
+                )
+            )
+            # Inner curved wall quad
+            new_faces.append(
+                _make_oriented_quad(
+                    bm,
+                    (rk0[0], rk1[0], rk1[2], rk0[2]),
+                    rad_mid * (-sign_in),
+                    donor_wa_in,
+                    layers,
+                    autocut_layer,
+                )
+            )
+            # Optional bottom cap arc quad
+            if donor_a_b is not None:
+                new_faces.append(
+                    _make_oriented_quad(
+                        bm,
+                        (rk0[2], rk1[2], rk1[3], rk0[3]),
+                        donor_a_b["normal"],
+                        donor_a_b,
+                        layers,
+                        autocut_layer,
+                    )
+                )
+
+    bm.normal_update()
+    return {
+        "ok": True,
+        "faces": new_faces,
+        "clamped": clamped,
+        "warning": warn,
+        "stretch_ratio": arc["stretch_ratio"],
+        "r_in": r_in,
+        "r_out": arc["r_out"],
+    }
+
+
 def _prepare_bevel_geom_in_bm(bm, targets, v_map, e_map, f_map, mw, layers):
     """
     Convert any SQUARE_2D / SQUARE_3D guide targets in `bm` into 45-deg miter rings and return
@@ -972,6 +1494,135 @@ def _run_bmesh_bevel(bm, geom, params, *, is_vertex_mode=False):
     )
 
 
+def _apply_bevel_targets_in_bm(bm, targets, params, v_map, e_map, f_map, mw, mw_inv, layers):
+    """
+    Unified bevel dispatcher shared by BOTH off-mesh preview and live EditMesh commit:
+    - Corner guides (SQUARE_2D/3D, MITER_2D/3D) use the Concentric Equal-Width Arc builder so straight
+      bars stay strictly 90-degree perpendicular with zero chevron/trapezoid shear.
+    - Ordinary edges, vertices, or non-standard corner junctions gracefully fall back to `bmesh.ops.bevel`.
+    Returns `(new_faces, converted_count, extra_warnings, error_msg)`.
+    """
+    if targets["source"] in ("EDGES", "VERTS"):
+        geom, conv, err = _prepare_bevel_geom_in_bm(bm, targets, v_map, e_map, f_map, mw, layers)
+        if err or not geom:
+            return [], conv, [], err
+        res = _run_bmesh_bevel(bm, geom, params, is_vertex_mode=(targets.get("affect") == "VERTICES"))
+        return [f for f in res.get("faces", ()) if f.is_valid], conv, [], ""
+
+    linear = mw.to_3x3()
+    lock_layer = layers[ATTR_EDGE_LOCK]
+    bevel_layer = layers[ATTR_FACE_BEVEL]
+
+    # Step 1: Resolve every guide target into a stable `(top_vert_pair, all_ring_vert_pairs)` record
+    corner_entries = []
+    converted = 0
+    for g in targets["guides"]:
+        kind = g["kind"]
+        if kind in ("MITER_2D", "MITER_3D"):
+            ring_edges = [e_map[ei] for ei in g["edge_indices"] if ei in e_map and e_map[ei].is_valid]
+            if not ring_edges:
+                continue
+            top_e = next(
+                (ed for ed in ring_edges if _is_miter_diagonal_edge(ed, linear, bevel_layer, lock_layer) is not None),
+                ring_edges[0],
+            )
+            corner_entries.append((
+                (top_e.verts[0], top_e.verts[1]),
+                [(ed.verts[0], ed.verts[1]) for ed in ring_edges],
+            ))
+        elif kind == "SQUARE_2D":
+            f0 = f_map.get(g["face_indices"][0]) if g["face_indices"] else None
+            if f0 is None or not f0.is_valid:
+                continue
+            sp = _find_square_face_spec(f0, linear, lock_layer)
+            if sp is not None and not sp["is_solid"]:
+                ed = _convert_2d_square_in_bm(bm, sp, layers)
+                if ed is not None and ed.is_valid:
+                    converted += 1
+                    pair = (ed.verts[0], ed.verts[1])
+                    corner_entries.append((pair, [pair]))
+        elif kind == "SQUARE_3D":
+            f0 = f_map.get(g["face_indices"][0]) if g["face_indices"] else None
+            if f0 is None or not f0.is_valid:
+                continue
+            live_sq = {}
+            for lf in bm.faces:
+                if lf.is_valid:
+                    sp_c = _find_square_face_spec(lf, linear, lock_layer)
+                    if sp_c is not None:
+                        live_sq[lf] = sp_c
+            sp0 = live_sq.get(f0)
+            if sp0 is not None and sp0["is_solid"]:
+                s3d = _build_3d_square_spec(sp0, live_sq, mw, linear, lock_layer)
+                if s3d is not None:
+                    ring_eds = _convert_3d_square_in_bm(bm, s3d, layers)
+                    if ring_eds:
+                        converted += 1
+                        top_e = ring_eds[0]
+                        corner_entries.append((
+                            (top_e.verts[0], top_e.verts[1]),
+                            [(ed.verts[0], ed.verts[1]) for ed in ring_eds if ed.is_valid],
+                        ))
+
+    if not corner_entries:
+        return [], converted, [], "所选转角已发生变化，请重新点选蓝色虚线"
+
+    # Step 2: Build concentric arcs corner-by-corner with shared-bar budget awareness
+    new_faces = []
+    fallback_pairs = []
+    extra_warnings = []
+
+    for idx, (top_pair, ring_pairs) in enumerate(corner_entries):
+        va, vb = top_pair
+        top_e = bm.edges.get((va, vb)) if (va.is_valid and vb.is_valid) else None
+        spec = _extract_miter_corner_spec(bm, top_e, mw, lock_layer)
+        if spec is None:
+            fallback_pairs.extend(ring_pairs)
+            continue
+
+        # Check if either bar is shared with any remaining unprocessed corner target
+        remaining_verts = {
+            v for rem_top, _ in corner_entries[idx + 1 :] for v in rem_top if v.is_valid
+        }
+        budget_a = 0.49 if any(v in remaining_verts for v in spec["bar_a_t"].verts) else 0.98
+        budget_b = 0.49 if any(v in remaining_verts for v in spec["bar_b_t"].verts) else 0.98
+
+        cres = _build_concentric_arc_in_bm(
+            bm,
+            spec,
+            params,
+            mw,
+            mw_inv,
+            layers,
+            max_budget_a=budget_a,
+            max_budget_b=budget_b,
+        )
+        if cres.get("ok"):
+            new_faces.extend(cres["faces"])
+            wmsg = cres.get("warning")
+            if wmsg and wmsg not in extra_warnings:
+                extra_warnings.append(wmsg)
+        elif cres.get("fallback"):
+            fallback_pairs.extend(ring_pairs)
+        else:
+            return [], converted, extra_warnings, cres.get("error", "无法生成同心圆弧倒角")
+
+    if fallback_pairs:
+        fb_edges = []
+        seen_e = set()
+        for ea, eb in fallback_pairs:
+            if ea.is_valid and eb.is_valid:
+                ed = bm.edges.get((ea, eb))
+                if ed is not None and ed.is_valid and ed not in seen_e:
+                    seen_e.add(ed)
+                    fb_edges.append(ed)
+        if fb_edges:
+            res_fb = _run_bmesh_bevel(bm, fb_edges, params, is_vertex_mode=False)
+            new_faces.extend(f for f in res_fb.get("faces", ()) if f.is_valid)
+
+    return [f for f in new_faces if f.is_valid], converted, extra_warnings, ""
+
+
 def compute_bevel_preview(obj, targets, params):
     """
     Fast non-destructive off-mesh bevel preview solver (2-ring local ROI).
@@ -1007,17 +1658,20 @@ def compute_bevel_preview(obj, targets, params):
 
     mw = obj.matrix_world
     m_metric = metric_matrix(obj)
+    if abs(m_metric.determinant()) < 1e-12:
+        return {"ok": False, "wire_segments": [], "tri_verts": [], "face_count": 0, "warning": "物体存在零缩放，无法预切倒角"}
+    m_metric_inv = m_metric.inverted()
     sub_bm, v_map, e_map, f_map = _extract_local_sub_bmesh(src_bm, seed_verts)
     try:
         sub_layers = ensure_bmesh_layers(sub_bm)
-        geom, _conv, err = _prepare_bevel_geom_in_bm(sub_bm, targets, v_map, e_map, f_map, m_metric, sub_layers)
-        if err or not geom:
+        new_faces, _conv, extra_warns, err = _apply_bevel_targets_in_bm(
+            sub_bm, targets, params, v_map, e_map, f_map, m_metric, m_metric_inv, sub_layers
+        )
+        if err:
             return {"ok": False, "wire_segments": [], "tri_verts": [], "face_count": 0, "warning": err}
 
-        res = _run_bmesh_bevel(sub_bm, geom, params, is_vertex_mode=(targets.get("affect") == "VERTICES"))
-        new_faces = [f for f in res.get("faces", ()) if f.is_valid]
         degen_faces, overlap_verts = _detect_bevel_degeneracy(new_faces, m_metric)
-        warn = ""
+        warn = extra_warns[0] if extra_warns else ""
         if degen_faces or overlap_verts:
             warn = "当前参数可能产生重叠或退化面，建议调小宽度或开启“钳制重叠”"
 
@@ -1565,23 +2219,23 @@ def execute_bevel_with_params(
     bm.faces.ensure_lookup_table()
     layers = ensure_bmesh_layers(bm)
     mw = metric_matrix(obj)
+    if abs(mw.determinant()) < 1e-12:
+        return {"ok": False, "error": "物体存在零缩放，无法执行倒角"}
+    mw_inv = mw.inverted()
 
     v_map = {i: bm.verts[i] for i in range(len(bm.verts))}
     e_map = {i: bm.edges[i] for i in range(len(bm.edges))}
     f_map = {i: bm.faces[i] for i in range(len(bm.faces))}
 
-    geom, converted, err = _prepare_bevel_geom_in_bm(bm, targets, v_map, e_map, f_map, mw, layers)
-    if err or not geom:
-        return {"ok": False, "error": err or "没有可倒角的边或转角"}
-
     try:
-        res_bev = _run_bmesh_bevel(bm, geom, params, is_vertex_mode=(targets.get("affect") == "VERTICES"))
+        new_faces, converted, extra_warns, err = _apply_bevel_targets_in_bm(
+            bm, targets, params, v_map, e_map, f_map, mw, mw_inv, layers
+        )
     except (ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
 
-    new_faces = [f for f in res_bev.get("faces", ()) if f.is_valid]
-    if not new_faces:
-        return {"ok": False, "error": "倒角宽度过小或无法生成倒角面"}
+    if err or not new_faces:
+        return {"ok": False, "error": err or "倒角宽度过小或无法生成倒角面"}
 
     res = _classify_and_sync_bevel_faces(
         obj,
@@ -1596,6 +2250,11 @@ def execute_bevel_with_params(
         strip_scale_mode=strip_scale_mode,
         keep_uv_in_01=keep_uv_in_01,
     )
+    if extra_warns:
+        warns = res.setdefault("warnings", [])
+        for w in extra_warns:
+            if w not in warns:
+                warns.append(w)
 
     # Select resulting bevel faces cleanly so user can immediately replace regions if desired
     bm.select_history.clear()

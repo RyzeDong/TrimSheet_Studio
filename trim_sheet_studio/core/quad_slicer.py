@@ -1050,8 +1050,15 @@ def _build_continuous_strips(
             rules = reg.get("rules", {}) if reg else {}
             phys_w = max(1e-6, float(reg["physical_size_m"][0]))
             phys_h = max(1e-6, float(reg["physical_size_m"][1]))
-            eff_len_u = cross_override.get(face, fr["len_u"]) if (face is not None and axis == "V") else fr["len_u"]
-            eff_len_v = cross_override.get(face, fr["len_v"]) if (face is not None and axis == "U") else fr["len_v"]
+            miter_f = fr.get("miter")
+            if miter_f and miter_f.get("axis") == "U":
+                raw_u, raw_v = float(miter_f["span_u"]), float(miter_f["perp_v"])
+            elif miter_f and miter_f.get("axis") == "V":
+                raw_u, raw_v = float(miter_f["perp_u"]), float(miter_f["span_v"])
+            else:
+                raw_u, raw_v = float(fr["len_u"]), float(fr["len_v"])
+            eff_len_u = cross_override.get(face, raw_u) if (face is not None and axis == "V") else raw_u
+            eff_len_v = cross_override.get(face, raw_v) if (face is not None and axis == "U") else raw_v
             crop_height = (
                 bool(rules.get("fixed_height"))
                 and mode == "STRICT_CROP"
@@ -1074,13 +1081,39 @@ def _build_continuous_strips(
             eff_scale = "STRICT_TD" if crop_height or spatial_crop or strict_strip else strip_scale_mode
             return get_face_cut_period(reg, axis, True, eff_scale, eff_len_u, eff_len_v)
 
+        def _edge_is_perp_miter(fr, side_name):
+            """Return True when `side_name` ('entry' or 'exit') is a constant-coordinate perpendicular edge."""
+            if fr is None:
+                return False
+            miter = fr.get("miter")
+            if miter is None:
+                return True
+            if miter.get("axis") != axis:
+                return False
+            if axis == "U":
+                fracs = miter["u_fracs"]
+                i0, i1 = (0, 3) if side_name == "entry" else (1, 2)
+            else:
+                fracs = miter["v_fracs"]
+                i0, i1 = (0, 1) if side_name == "entry" else (3, 2)
+            return abs(fracs[i0] - fracs[i1]) < 1e-4
+
+        def _frame_axis_span(fr):
+            miter = fr.get("miter")
+            if miter and miter.get("axis") == axis:
+                return float(miter["span_u" if axis == "U" else "span_v"])
+            return float(fr["len_u" if axis == "U" else "len_v"])
+
         def _strip_key(f, fr):
             if f not in scope or f not in cells or f[zone_layer] in offset_zones:
                 return None
             reg, _lay, mode, repeat, _spans = cells[f]
             if reg is None or reg.get("tile_mode", "TILE_U") not in valid_modes:
                 return None
-            if fr is None or fr.get("miter") is not None:
+            if fr is None:
+                return None
+            miter = fr.get("miter")
+            if miter is not None and miter.get("axis") != axis:
                 return None
             period = _effective_period(reg, mode, fr, face=f)
             if not period:
@@ -1125,12 +1158,11 @@ def _build_continuous_strips(
             per = _effective_period(reg_c, mode_c, cur_fr, face=cur)
             if not per:
                 return False
-            len_key = "len_u" if axis == "U" else "len_v"
             if forward:
-                expected = wrap_phase_cycles(float(cur[phase_layer]) + float(cur_fr[len_key]) / per, 2.0)
+                expected = wrap_phase_cycles(float(cur[phase_layer]) + _frame_axis_span(cur_fr) / per, 2.0)
                 actual = wrap_phase_cycles(float(nf[phase_layer]), 2.0)
             else:
-                expected = wrap_phase_cycles(float(nf[phase_layer]) + float(nf_fr[len_key]) / per, 2.0)
+                expected = wrap_phase_cycles(float(nf[phase_layer]) + _frame_axis_span(nf_fr) / per, 2.0)
                 actual = wrap_phase_cycles(float(cur[phase_layer]), 2.0)
             diff = abs((expected - actual + 1.0) % 2.0 - 1.0)
             return diff < 2e-3
@@ -1138,6 +1170,8 @@ def _build_continuous_strips(
         def _step(cur, cur_fr, cur_key, forward, seen, active_chain, allow_seed=None):
             out_side = "exit" if forward else "entry"
             in_side = "entry" if forward else "exit"
+            if not _edge_is_perp_miter(cur_fr, out_side):
+                return None
             e_shared, v_a, v_b = _edge_spec(cur_fr, out_side)
             if len(e_shared.link_faces) != 2 or e_shared[lock_layer] or e_shared.seam:
                 return None
@@ -1161,6 +1195,7 @@ def _build_continuous_strips(
                     ne == e_shared
                     and na == v_a
                     and nb == v_b
+                    and _edge_is_perp_miter(nf_fr, in_side)
                     and _keys_compatible(cur, nf, cur_key, _strip_key(nf, nf_fr))
                     and _spatial_phases_continuous(cur, cur_fr, nf, nf_fr, forward)
                 ):
@@ -1190,7 +1225,12 @@ def _build_continuous_strips(
                     if cand_fr is None:
                         continue
                     ne, na, nb = _edge_spec(cand_fr, in_side)
-                    if ne == e_shared and na == v_a and nb == v_b:
+                    if (
+                        ne == e_shared
+                        and na == v_a
+                        and nb == v_b
+                        and _edge_is_perp_miter(cand_fr, in_side)
+                    ):
                         prev_mask = nf[orient_layer]
                         nf[orient_layer] = mask
                         if _keys_compatible(cur, nf, cur_key, _strip_key(nf, cand_fr)):
@@ -1258,7 +1298,7 @@ def _build_continuous_strips(
                     start_idx = min(range(len(chain)), key=lambda i: chain[i][0].index)
                 chain = chain[start_idx:] + chain[:start_idx]
 
-            lens = [float(fr["len_u" if axis == "U" else "len_v"]) for _, fr in chain]
+            lens = [_frame_axis_span(fr) for _, fr in chain]
             total_len = sum(lens)
             if total_len < 1e-6:
                 continue
@@ -1383,6 +1423,7 @@ def _slice_axis(
         face_raw_bps = {}
         edge_bounds = [None] * len(ring["edges"])
         miter_axes_by_face = {}
+        cross_miter_info = {}
         has_miter_cut = False
         for i, face in enumerate(ring["faces"]):
             frame = _quad_frame(face, mw, face[orient], layers)
@@ -1408,6 +1449,12 @@ def _slice_axis(
                             fs, fe = 1.0 - fs, 1.0 - fe
                         if abs(fe - fs) > 1e-6:
                             edge_bounds[e_idx] = (fs, fe)
+            elif miter and miter.get("axis") == ("V" if dim == 0 else "U"):
+                other_dim = 1 - dim
+                ax_o = miter["axis_u"] if other_dim == 0 else miter["axis_v"]
+                sp_o = float(miter["span_u"] if other_dim == 0 else miter["span_v"])
+                projs = [(mw @ v.co).dot(ax_o) for v in face.verts]
+                cross_miter_info[face] = (other_dim, ax_o, min(projs), sp_o)
 
         bounds = [b if b is not None else (0.0, 1.0) for b in edge_bounds]
         num_ring_edges = len(ring["edges"])
@@ -1480,6 +1527,7 @@ def _slice_axis(
             was_seed = orig in slice_seeds
             orig_wrap = wrap_map.get(orig) if wrap_map else None
             orig_miter_axes = miter_axes_by_face.get(orig)
+            orig_cross_miter = cross_miter_info.get(orig)
             for child, (a, b) in child_entries:
                 if abs(fe - fs) > 1e-6 and (fs != 0.0 or fe != 1.0):
                     a = max(0.0, min(1.0, (a - fs) / (fe - fs)))
@@ -1493,12 +1541,24 @@ def _slice_axis(
                 if len(child.verts) == 3 and miter_tri_frames is not None and orig_miter_axes is not None:
                     miter_tri_frames[child] = orig_miter_axes
                 spans[dim] = child_span
+                cw = list(orig_wrap) if orig_wrap is not None else None
+                if cw is not None and cw[dim] is not None:
+                    w0, w1 = cw[dim]
+                    cw[dim] = (w0 + (w1 - w0) * a, w0 + (w1 - w0) * b)
+                if orig_cross_miter is not None and child.is_valid:
+                    od, ax_o, o_lo, o_span = orig_cross_miter
+                    if o_span > 1e-6:
+                        c_projs = [(mw @ v.co).dot(ax_o) for v in child.verts]
+                        fa = max(0.0, min(1.0, (min(c_projs) - o_lo) / o_span))
+                        fb = max(0.0, min(1.0, (max(c_projs) - o_lo) / o_span))
+                        if fb - fa > 1e-6:
+                            os_, oc_ = spans[od]
+                            spans[od] = (os_ + oc_ * fa, oc_ * (fb - fa))
+                            if cw is not None and cw[od] is not None:
+                                wo0, wo1 = cw[od]
+                                cw[od] = (wo0 + (wo1 - wo0) * fa, wo0 + (wo1 - wo0) * fb)
                 cells[child] = (*tile[:-1], spans)
-                if orig_wrap is not None:
-                    cw = list(orig_wrap)
-                    if cw[dim] is not None:
-                        w0, w1 = cw[dim]
-                        cw[dim] = (w0 + (w1 - w0) * a, w0 + (w1 - w0) * b)
+                if cw is not None:
                     wrap_map[child] = cw
                 if was_seed and len(child.verts) == 4:
                     slice_seeds.add(child)

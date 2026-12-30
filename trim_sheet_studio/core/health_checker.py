@@ -301,9 +301,27 @@ def check_object_trim_health(
                         )
                         if is_planar_miter_bevel:
                             along, across = (adj_td_u, adj_td_v) if tile_mode == "TILE_U" else (adj_td_v, adj_td_u)
-                            # Equal-offset 45-deg bevels widen geometrically up to sqrt(2)*W across the diagonal.
+                            split_bevel_ribbon = False
+                            if bevel_val == 1 and autocut_layer is not None:
+                                split_bevel_ribbon = any(
+                                    int(ed[autocut_layer]) == 1
+                                    and any(
+                                        nb != f
+                                        and int(nb[bevel_layer]) == 1
+                                        and nb.normal.dot(f.normal) > 0.999
+                                        for nb in ed.link_faces
+                                    )
+                                    for ed in f.edges
+                                )
+                            # Equal-offset 45-deg bevels widen up to sqrt(2)*W across the diagonal;
+                            # longitudinally split concentric arc ribbons sit at R_in..R_out vs R_mid.
+                            along_ok = (
+                                (target * 0.50 <= along <= target * 1.60)
+                                if split_bevel_ribbon
+                                else (abs(along / target - 1.0) <= tol)
+                            )
                             off_target = (
-                                abs(along / target - 1.0) > tol
+                                (not along_ok)
                                 or across < target * 0.55
                                 or across > target * 1.55
                             )

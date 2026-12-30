@@ -913,6 +913,57 @@ class TestContractsAndArchitecture(unittest.TestCase):
         self.assertAlmostEqual(proj_chip["v_cycles"][0], 0.4, places=6)
         self.assertAlmostEqual(proj_chip["v_cycles"][2], 1.0, places=6)
 
+    def test_v0712_concentric_arc_bevel_math(self):
+        tmm = _load_module_direct("trim_modeling_math_v0712", PKG_ROOT / "core" / "trim_modeling_math.py")
+
+        # 1. Exact 90-degree concentric circle (profile=0.5): constant width W, 90-deg bar tangents, exact radii
+        arc90 = tmm.compute_concentric_arc_stations(
+            (1.75, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, -1.0, 0.0), 0.25, 0.20, segments=6, profile=0.5
+        )
+        cx, cy, cz = arc90["center"]
+        self.assertAlmostEqual(cx, 1.55, places=6)
+        self.assertAlmostEqual(cy, -0.20, places=6)
+        self.assertAlmostEqual(arc90["r_in"], 0.20, places=6)
+        self.assertAlmostEqual(arc90["r_out"], 0.45, places=6)
+        for pi, po in zip(arc90["inner_pts"], arc90["outer_pts"]):
+            w_cur = math.hypot(po[0] - pi[0], po[1] - pi[1])
+            self.assertAlmostEqual(w_cur, 0.25, places=6)
+            self.assertAlmostEqual(math.hypot(pi[0] - cx, pi[1] - cy), 0.20, places=6)
+            self.assertAlmostEqual(math.hypot(po[0] - cx, po[1] - cy), 0.45, places=6)
+        # Start & end cross-sections strictly perpendicular to bar A (-1,0,0) and bar B (0,-1,0)
+        self.assertAlmostEqual(arc90["outer_pts"][0][0] - arc90["inner_pts"][0][0], 0.0, places=6)
+        self.assertAlmostEqual(arc90["outer_pts"][-1][1] - arc90["inner_pts"][-1][1], 0.0, places=6)
+
+        # 2. Arbitrary turn angles (60 deg & 120 deg) and superellipse profiles (0.25 flat, 0.75 squircle)
+        for deg in (60.0, 120.0):
+            rad = math.radians(deg)
+            ua = (-1.0, 0.0, 0.0)
+            ub = (-math.cos(rad), -math.sin(rad), 0.0)
+            for prof in (0.25, 0.5, 0.75):
+                res = tmm.compute_concentric_arc_stations((0.0, 0.0, 0.0), ua, ub, 0.30, 0.15, segments=4, profile=prof)
+                for pi, po in zip(res["inner_pts"], res["outer_pts"]):
+                    d = math.sqrt(sum((po[i] - pi[i]) ** 2 for i in range(3)))
+                    self.assertAlmostEqual(d, 0.30, places=6)
+                # End tangents stay 90 deg perpendicular for every profile
+                d0 = tuple(res["outer_pts"][0][i] - res["inner_pts"][0][i] for i in range(3))
+                dn = tuple(res["outer_pts"][-1][i] - res["inner_pts"][-1][i] for i in range(3))
+                self.assertAlmostEqual(sum(d0[i] * ua[i] for i in range(3)), 0.0, places=6)
+                self.assertAlmostEqual(sum(dn[i] * ub[i] for i in range(3)), 0.0, places=6)
+
+        # 3. All 4 offset types & clamp_overlap
+        r_off, cl_off = tmm.resolve_concentric_inner_radius(0.10, "OFFSET", math.pi * 0.5, 0.50, True)
+        self.assertAlmostEqual(r_off, 0.10, places=6)
+        self.assertFalse(cl_off)
+        r_wid, _ = tmm.resolve_concentric_inner_radius(0.10 * math.sqrt(2.0), "WIDTH", math.pi * 0.5, 0.50, True)
+        self.assertAlmostEqual(r_wid, 0.10, places=6)
+        r_dep, _ = tmm.resolve_concentric_inner_radius(0.10 * (math.sqrt(2.0) - 1.0), "DEPTH", math.pi * 0.5, 0.50, True)
+        self.assertAlmostEqual(r_dep, 0.10, places=6)
+        r_pct, _ = tmm.resolve_concentric_inner_radius(50.0, "PERCENT", math.pi * 0.5, 0.40, True)
+        self.assertAlmostEqual(r_pct, 0.20, places=6)
+        r_clamped, was_clamped = tmm.resolve_concentric_inner_radius(0.90, "OFFSET", math.pi * 0.5, 0.35, True)
+        self.assertAlmostEqual(r_clamped, 0.35, places=6)
+        self.assertTrue(was_clamped)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

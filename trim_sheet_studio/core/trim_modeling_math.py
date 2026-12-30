@@ -876,3 +876,163 @@ def compute_path_strip_geometry(
         "is_closed": bool(closed),
         "is_planar": bool(is_planar),
     }
+
+
+def resolve_concentric_inner_radius(offset, offset_type, sweep_rad, max_r_in, clamp_overlap=True):
+    """
+    Convert user bevel parameters (`offset`, `offset_type`) into an inner concentric arc radius `r_in` (meters).
+    Supports OFFSET, WIDTH (inner chord), DEPTH (apex-to-arc depth), and PERCENT (of `max_r_in`).
+    Returns `(r_in, clamped)`.
+    """
+    off = max(0.0, float(offset))
+    sweep = max(0.05, min(math.pi - 0.05, float(sweep_rad)))
+    phi = 0.5 * (math.pi - sweep)
+    otype = str(offset_type or "OFFSET").upper()
+    if otype == "WIDTH":
+        r_in = off / max(1e-6, 2.0 * math.sin(0.5 * sweep))
+    elif otype == "DEPTH":
+        denom = max(1e-6, (1.0 / max(1e-6, math.sin(phi))) - 1.0)
+        r_in = off / denom
+    elif otype == "PERCENT":
+        pct = max(0.001, min(0.99, off / 100.0))
+        r_in = pct * max(0.0, float(max_r_in))
+    else:
+        r_in = off
+
+    clamped = False
+    if clamp_overlap and max_r_in is not None and r_in > float(max_r_in):
+        r_in = max(0.0, float(max_r_in))
+        clamped = True
+    return r_in, clamped
+
+
+def compute_concentric_arc_stations(
+    p_in,
+    u_a,
+    u_b,
+    strip_width_m,
+    r_in,
+    segments=3,
+    profile=0.5,
+):
+    """
+    Pure-Python 3D solver for a concentric equal-width corner arc connecting two equal-width straight
+    strips leaving inner corner apex `p_in` along outgoing unit tangents `u_a` and `u_b`.
+
+    Guarantees:
+    - Exact 90-degree perpendicular start & end tangent cross-sections on BOTH bars (`(P_out - P_in) . u = 0`)
+    - Exact constant strip width `|P_out(k) - P_in(k)| == strip_width_m` at every station `k = 0..segments`
+    - Exact concentric circular arc at `profile == 0.5` for arbitrary turn angles `sweep in (15 deg, 165 deg)`
+    - Smooth superellipse profile support (`profile in [0.0, 1.0]`) preserving constant width & 90-deg ends.
+    """
+    w = float(strip_width_m)
+    rad = float(r_in)
+    n = max(1, min(64, int(segments)))
+    prof = max(0.0, min(1.0, float(profile)))
+    if w <= 1e-6:
+        raise ValueError("strip_width_m must be positive")
+    if rad <= 1e-6:
+        raise ValueError("r_in must be positive")
+
+    pa = (float(p_in[0]), float(p_in[1]), float(p_in[2]))
+    ua = _v_norm(u_a, "u_a")
+    ub = _v_norm(u_b, "u_b")
+
+    bis_raw = _v_add(ua, ub)
+    if _v_len(bis_raw) < 1e-6:
+        raise ValueError("u_a and u_b are collinear")
+    bis = _v_norm(bis_raw, "bis")
+
+    cos_phi = max(-1.0, min(1.0, _v_dot(ua, bis)))
+    if cos_phi <= 0.12 or cos_phi >= 0.99:
+        raise ValueError("Corner angle out of supported range")
+    sin_phi = math.sqrt(max(1e-12, 1.0 - cos_phi * cos_phi))
+    cot_phi = cos_phi / sin_phi
+    phi = math.acos(cos_phi)
+    sweep = math.pi - 2.0 * phi
+    sin_sweep = math.sin(sweep)
+    if abs(sin_sweep) < 1e-6:
+        raise ValueError("Degenerate corner sweep angle")
+
+    # Exact outward radial unit vectors perpendicular to bar A (r0) and bar B (r1)
+    r0 = _v_norm(_v_sub(_v_scale(ua, cos_phi), bis), "r0")
+    r1 = _v_norm(_v_sub(_v_scale(ub, cos_phi), bis), "r1")
+    center = _v_add(pa, _v_scale(bis, rad / sin_phi))
+
+    t_in = rad * cot_phi
+    t_out = (rad + w) * cot_phi
+    a_in = _v_add(center, _v_scale(r0, rad))
+    b_in = _v_add(center, _v_scale(r1, rad))
+
+    inner_pts = []
+    outer_pts = []
+
+    if abs(prof - 0.5) < 1e-4 or n == 1:
+        for k in range(n + 1):
+            t = float(k) / float(n)
+            if k == 0:
+                rk = r0
+            elif k == n:
+                rk = r1
+            else:
+                c0 = math.sin((1.0 - t) * sweep) / sin_sweep
+                c1 = math.sin(t * sweep) / sin_sweep
+                rk = _v_norm(_v_add(_v_scale(r0, c0), _v_scale(r1, c1)), "rk")
+            inner_pts.append(_v_add(center, _v_scale(rk, rad)))
+            outer_pts.append(_v_add(center, _v_scale(rk, rad + w)))
+    else:
+        # Smooth superellipse on the tangent parallelogram (a_in, pa, b_in) preserving exact 90-deg end tangents
+        half_sqrt2 = 0.7071067811865476
+        if prof <= 0.25:
+            m = 0.05 + (prof / 0.25) * 0.45
+        elif prof <= 0.50:
+            m = 0.50 + ((prof - 0.25) / 0.25) * (half_sqrt2 - 0.50)
+        else:
+            m = half_sqrt2 + ((prof - 0.50) / 0.50) * (0.98 - half_sqrt2)
+        p_exp = -math.log(2.0) / math.log(max(0.02, min(0.99, m)))
+        exp_inv = 2.0 / max(1e-4, p_exp)
+
+        origin_p = _v_sub(_v_add(a_in, b_in), pa)
+        va_axis = _v_sub(a_in, origin_p)
+        vb_axis = _v_sub(b_in, origin_p)
+        for k in range(n + 1):
+            if k == 0:
+                inner_pts.append(a_in)
+            elif k == n:
+                inner_pts.append(b_in)
+            else:
+                ang = (0.5 * math.pi) * (float(k) / float(n))
+                cx = math.cos(ang) ** exp_inv
+                sy = math.sin(ang) ** exp_inv
+                pt = _v_add(origin_p, _v_add(_v_scale(va_axis, cx), _v_scale(vb_axis, sy)))
+                inner_pts.append(pt)
+
+        n_plane = _v_norm(_v_cross(r0, r1), "n_plane")
+        out_ref = _v_scale(bis, -1.0)
+        for k in range(n + 1):
+            if k == 0:
+                nk = r0
+            elif k == n:
+                nk = r1
+            else:
+                tang = _v_sub(inner_pts[k + 1], inner_pts[k - 1])
+                if _v_len(tang) < 1e-8:
+                    nk = out_ref
+                else:
+                    nk = _v_norm(_v_cross(_v_norm(tang, "tang"), n_plane), "nk")
+                    if _v_dot(nk, out_ref) < 0.0:
+                        nk = _v_scale(nk, -1.0)
+            outer_pts.append(_v_add(inner_pts[k], _v_scale(nk, w)))
+
+    return {
+        "inner_pts": inner_pts,
+        "outer_pts": outer_pts,
+        "center": center,
+        "r_in": rad,
+        "r_out": rad + w,
+        "strip_width_m": w,
+        "sweep_rad": sweep,
+        "t_in": t_in,
+        "t_out": t_out,
+        "stretch_ratio": (rad + w) / max(1e-6, rad),
+    }

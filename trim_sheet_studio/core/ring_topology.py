@@ -28,6 +28,26 @@ from .period_math import (  # re-exported for backward compatibility
 # Local Quad Frame (world-consistent U+ right, V+ up + user orientation memory)
 # ---------------------------------------------------------------------------
 
+def _edge_is_slanted_in_quad(face, edge):
+    """Return True if `edge` is NOT perpendicular to `face`'s two adjacent rail edges (e.g. 45-deg slanted bevel seam)."""
+    if len(face.verts) != 4:
+        return False
+    ev = edge.verts[1].co - edge.verts[0].co
+    elen = ev.length
+    if elen < 1e-6:
+        return False
+    e_dir = ev / elen
+    for v in edge.verts:
+        for le in face.edges:
+            if le == edge or v not in le.verts:
+                continue
+            rv = le.other_vert(v).co - v.co
+            rlen = rv.length
+            if rlen > 1e-6 and abs(e_dir.dot(rv / rlen)) > 0.08:
+                return True
+    return False
+
+
 def is_adjacent_same_region_planar_bevel(
     face,
     bevel_layer,
@@ -37,7 +57,8 @@ def is_adjacent_same_region_planar_bevel(
 ):
     """
     Return True when an ordinary face (or a coplanar autocut fragment of the same straight bar)
-    shares a smooth contiguous edge with a same-region corner bevel arc (`tss_bevel == 1`).
+    shares a smooth, NON-perpendicular (slanted) contiguous edge with a same-region corner bevel arc.
+    Concentric 90-degree arc bevels have strictly perpendicular boundaries and do NOT need bar rectification.
     """
     if bevel_layer is None or face[bevel_layer]:
         return False
@@ -62,7 +83,8 @@ def is_adjacent_same_region_planar_bevel(
                 if other[bevel_layer] == 1:
                     # Smooth corner arcs (coplanar fan = 1.0, curved side wall >= 0.707) stay > 0.35;
                     # 90-deg cap-to-wall intersections sit near 0.0 and remain strictly isolated.
-                    if other.normal.dot(cur.normal) > 0.35:
+                    # Only rectify straight bars when the bevel seam itself is slanted (legacy native bevel).
+                    if other.normal.dot(cur.normal) > 0.35 and _edge_is_slanted_in_quad(cur, edge):
                         return True
                 elif (
                     is_auto
