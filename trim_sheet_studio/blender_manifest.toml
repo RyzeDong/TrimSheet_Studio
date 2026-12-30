@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "trim_sheet_studio"
-version = "0.8.0"
+version = "0.8.1"
 name = "Trim Sheet Studio"
 tagline = "Trim regions, quad slicing and linked architectural UV layouts"
 maintainer = "Trim Sheet Studio"

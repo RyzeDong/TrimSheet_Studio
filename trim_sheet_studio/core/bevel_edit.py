@@ -91,22 +91,31 @@ def capture_pre_bevel_state(obj):
 
 def _is_bevel_square_corner(face, pivot, linear):
     """
-    Square-corner validator for bevel guide detection: preserves strict topology guards
-    (exact 3 coplanar faces at pivot) while allowing up to 0.5% length / ~2.5 deg float jitter
-    so minor Edit-Mode precision drift never silently breaks clickable blue guides.
+    Orthogonal strip-corner validator for bevel guide detection:
+    - Preserves strict topology guards (exact 3 coplanar faces at inner pivot)
+    - Accepts equal-width square corners (with <= 0.5% float jitter) AND unequal-width rectangular
+      corners (e.g. a 0.5m Trim band meeting a 0.25m Trim band, aspect <= 6:1).
     """
     if sum(face.normal.dot(f.normal) > 0.999 for f in pivot.link_faces) != 3:
         return False
-    edges = [linear @ (e.verts[0].co - e.verts[1].co) for e in face.edges]
-    width = edges[0].length
-    if width <= 1e-5:
+    edges = [linear @ (e.verts[1].co - e.verts[0].co) for e in face.edges]
+    lens = [ev.length for ev in edges]
+    min_w = min(lens)
+    max_w = max(lens)
+    if min_w <= 1e-5 or max_w / min_w > 6.0:
         return False
-    len_tol = max(1e-4, width * 5e-3)
-    orth_tol = max(1e-4, width * width * 0.03)
-    return (
-        abs(edges[0].dot(edges[1])) <= orth_tol
-        and all(abs(edge.length - width) <= len_tol for edge in edges[1:])
-    )
+    # Opposite edges must match (rectangle / square) within 0.5%
+    for i in range(2):
+        ref_len = max(lens[i], lens[i + 2])
+        if abs(lens[i] - lens[i + 2]) > max(1e-4, ref_len * 5e-3):
+            return False
+    # All four corner angles must be ~90 degrees (within ~2 deg tolerance)
+    for i in range(4):
+        e0 = edges[i]
+        e1 = edges[(i + 1) % 4]
+        if abs(e0.dot(e1)) > max(1e-4, lens[i] * lens[(i + 1) % 4] * 0.03):
+            return False
+    return True
 
 
 def _find_square_face_spec(face, linear, lock_layer):
@@ -382,7 +391,7 @@ def _is_miter_diagonal_edge(edge, linear, bevel_layer, lock_layer):
     # Diagonal edge must sit cleanly angled between the two bars (not collinear with either bar)
     for vec in (da0, db0, da1, db1):
         ad = abs(vec.dot(d_dir))
-        if ad < 0.35 or ad > 0.94:
+        if ad < 0.16 or ad > 0.985:
             return None
     return (fa, fb, v0, v1)
 
@@ -631,25 +640,34 @@ def _convert_3d_square_in_bm(bm, s3d, layers):
         _record_donor(cap["bar_b"], cap["e_b"])
         dissolve_edges.extend((cap["e_a"], cap["e_b"]))
 
-    # Safely dissolve outer transition vertical edges (between corner outer cap wall and straight outer bar wall)
-    for trans_e, corner_wall in ((s3d["e_va"], top["ow_a"]), (s3d["e_vb"], top["ow_b"])):
+    # Always dissolve coplanar outer transition vertical edges (between corner outer cap wall and
+    # straight outer bar wall) once top/bottom interior edges are dissolved, regardless of region,
+    # sheet, rim, material, or UV seam differences — otherwise v_a_out / v_b_out remain stranded
+    # mid-bar and corrupt adjacent bars into 5-gons that break neighboring corners.
+    outer_joint_verts = []
+    for trans_e, corner_wall, v_top_out in (
+        (s3d["e_va"], top["ow_a"], top["v_a_out"]),
+        (s3d["e_vb"], top["ow_b"], top["v_b_out"]),
+    ):
         if trans_e is None or not trans_e.is_valid or not trans_e.is_contiguous:
             continue
-        if trans_e[lock_layer] or trans_e.seam or not corner_wall.is_valid:
+        if trans_e[lock_layer] or not corner_wall.is_valid:
             continue
         other_wall = next((lf for lf in trans_e.link_faces if lf != corner_wall), None)
         if other_wall is None or not other_wall.is_valid or len(other_wall.verts) != 4:
             continue
         if other_wall.normal.dot(corner_wall.normal) < 0.999:
             continue
-        if (
-            other_wall[sheet_layer] == corner_wall[sheet_layer]
-            and other_wall[region_layer] == corner_wall[region_layer]
-            and other_wall[rim_layer] == corner_wall[rim_layer]
-            and other_wall.material_index == corner_wall.material_index
-        ):
-            _record_donor(other_wall, trans_e)
-            dissolve_edges.append(trans_e)
+        # On open-back shells (bot is None), confirm the bottom endpoint is a pure 2-face boundary
+        # so dissolving trans_e cleanly removes both endpoints without leaving an unmatched bottom 5-gon.
+        if bot is None and v_top_out in trans_e.verts:
+            v_bot_out = trans_e.other_vert(v_top_out)
+            if len(v_bot_out.link_faces) > 2:
+                continue
+        _record_donor(other_wall, trans_e)
+        outer_joint_verts.extend(trans_e.verts)
+        trans_e.seam = False
+        dissolve_edges.append(trans_e)
 
     # Split top (and optional bottom) square corner along exact 45-degree diagonal
     _nf_t, nl_t = bmesh.utils.face_split(top["face"], v_in_t, v_out_t)
@@ -664,6 +682,9 @@ def _convert_3d_square_in_bm(bm, s3d, layers):
     valid_diss = list(dict.fromkeys(e for e in dissolve_edges if e.is_valid))
     if valid_diss:
         bmesh.ops.dissolve_edges(bm, edges=valid_diss, use_verts=True, use_face_split=False)
+    stranded = [v for v in dict.fromkeys(outer_joint_verts) if v.is_valid and len(v.link_edges) == 2]
+    if stranded:
+        bmesh.ops.dissolve_verts(bm, verts=stranded)
     bm.normal_update()
 
     ring_pairs = [(v_in_t, v_out_t), (v_out_t, v_out_b), (v_in_b, v_in_t)]
@@ -821,19 +842,20 @@ def collect_bevel_preview_targets(obj, guides=None, selected_guide_ids=None):
         id_set = set(selected_guide_ids)
         chosen_guides = [g for g in guides if g["id"] in id_set]
 
+    def _pack_guide(g):
+        return {
+            "id": g["id"],
+            "kind": g["kind"],
+            "face_indices": list(g["face_indices"]),
+            "edge_indices": list(g["edge_indices"]),
+            "vert_indices": list(g["vert_indices"]),
+            "vert_coords_local": dict(g.get("vert_coords_local") or {}),
+        }
+
     if chosen_guides:
         return {
             "source": "GUIDES",
-            "guides": [
-                {
-                    "id": g["id"],
-                    "kind": g["kind"],
-                    "face_indices": list(g["face_indices"]),
-                    "edge_indices": list(g["edge_indices"]),
-                    "vert_indices": list(g["vert_indices"]),
-                }
-                for g in chosen_guides
-            ],
+            "guides": [_pack_guide(g) for g in chosen_guides],
             "edge_indices": [],
             "vert_indices": [],
             "affect": "EDGES",
@@ -857,16 +879,7 @@ def collect_bevel_preview_targets(obj, guides=None, selected_guide_ids=None):
         ):
             return {
                 "source": "GUIDES",
-                "guides": [
-                    {
-                        "id": g["id"],
-                        "kind": g["kind"],
-                        "face_indices": list(g["face_indices"]),
-                        "edge_indices": list(g["edge_indices"]),
-                        "vert_indices": list(g["vert_indices"]),
-                    }
-                    for g in matched_sq
-                ],
+                "guides": [_pack_guide(g) for g in matched_sq],
                 "edge_indices": [],
                 "vert_indices": [],
                 "affect": "EDGES",
@@ -884,16 +897,7 @@ def collect_bevel_preview_targets(obj, guides=None, selected_guide_ids=None):
         if matched_miters and consumed_e == sel_e_set:
             return {
                 "source": "GUIDES",
-                "guides": [
-                    {
-                        "id": g["id"],
-                        "kind": g["kind"],
-                        "face_indices": list(g["face_indices"]),
-                        "edge_indices": list(g["edge_indices"]),
-                        "vert_indices": list(g["vert_indices"]),
-                    }
-                    for g in matched_miters
-                ],
+                "guides": [_pack_guide(g) for g in matched_miters],
                 "edge_indices": [],
                 "vert_indices": [],
                 "affect": "EDGES",
@@ -1087,8 +1091,14 @@ def _extract_miter_corner_spec(bm, top_edge, mw, lock_layer):
     vec_io = p_in_t - p_out_t
     w_a = (vec_io - u_a * vec_io.dot(u_a)).length
     w_b = (vec_io - u_b * vec_io.dot(u_b)).length
-    if min(w_a, w_b) < 1e-5 or abs(w_a - w_b) > max(1e-3, 0.05 * max(w_a, w_b)):
+    if min(w_a, w_b) < 1e-5 or max(w_a, w_b) / min(w_a, w_b) > 6.0:
         return None
+    off_a_out = vec_io.dot(u_a)
+    off_b_out = vec_io.dot(u_b)
+    if off_a_out < -1e-4 or off_b_out < -1e-4:
+        return None
+    off_a_out = max(0.0, off_a_out)
+    off_b_out = max(0.0, off_b_out)
     width_m = 0.5 * (w_a + w_b)
 
     # Check 2D planar vs 3D solidified side walls
@@ -1118,6 +1128,10 @@ def _extract_miter_corner_spec(bm, top_edge, mw, lock_layer):
             "cos_phi": cos_phi,
             "sin_phi": sin_phi,
             "width_m": width_m,
+            "width_a_m": w_a,
+            "width_b_m": w_b,
+            "off_a_out": off_a_out,
+            "off_b_out": off_b_out,
             "len_a_in": len_a_in,
             "len_a_out": len_a_out,
             "len_b_in": len_b_in,
@@ -1220,6 +1234,10 @@ def _extract_miter_corner_spec(bm, top_edge, mw, lock_layer):
         "cos_phi": cos_phi,
         "sin_phi": sin_phi,
         "width_m": width_m,
+        "width_a_m": w_a,
+        "width_b_m": w_b,
+        "off_a_out": off_a_out,
+        "off_b_out": off_b_out,
         "len_a_in": len_a_in,
         "len_a_out": len_a_out,
         "len_b_in": len_b_in,
@@ -1277,11 +1295,13 @@ def _build_concentric_arc_in_bm(
     max_budget_b=0.98,
 ):
     """
-    Build a concentric equal-width arc corner directly in `bm` (both 2D planar and 3D solidified):
+    Build a concentric arc corner directly in `bm` (both 2D planar and 3D solidified, equal or unequal bar widths):
     - Keeps both straight bars strictly 90-degree perpendicular at the arc tangent joints (zero bar shear/chevron)
-    - Keeps constant strip width W across every arc station (zero sqrt(2) widening)
+    - Keeps constant strip width W across every arc station when equal, or smooth C1 taper when widths differ
     - Preserves all face attributes, materials, smooth flags, and rim IDs cleanly.
     """
+    width_a_m = spec.get("width_a_m", spec["width_m"])
+    width_b_m = spec.get("width_b_m", spec["width_m"])
     width_m = spec["width_m"]
     cos_phi = spec["cos_phi"]
     sin_phi = spec["sin_phi"]
@@ -1289,13 +1309,15 @@ def _build_concentric_arc_in_bm(
     sweep = math.pi - 2.0 * math.acos(cos_phi)
 
     eps = max(1e-4, 0.002 * width_m)
+    off_a_out = spec.get("off_a_out", width_m * cot_phi)
+    off_b_out = spec.get("off_b_out", width_m * cot_phi)
     r_max_a = min(
         (spec["len_a_in"] * max_budget_a - eps) / cot_phi,
-        (spec["len_a_out"] * max_budget_a - eps) / cot_phi - width_m,
+        (spec["len_a_out"] * max_budget_a - eps - off_a_out) / cot_phi,
     )
     r_max_b = min(
         (spec["len_b_in"] * max_budget_b - eps) / cot_phi,
-        (spec["len_b_out"] * max_budget_b - eps) / cot_phi - width_m,
+        (spec["len_b_out"] * max_budget_b - eps - off_b_out) / cot_phi,
     )
     max_r_in = min(r_max_a, r_max_b)
     if max_r_in <= 5e-4:
@@ -1322,10 +1344,11 @@ def _build_concentric_arc_in_bm(
         tuple(spec["p_in_t"]),
         tuple(spec["u_a"]),
         tuple(spec["u_b"]),
-        width_m,
+        width_a_m,
         r_in,
         segments=segments,
         profile=profile,
+        strip_width_b_m=width_b_m,
     )
 
     in_t_local = [mw_inv @ Vector(pt) for pt in arc["inner_pts"]]
@@ -1360,17 +1383,23 @@ def _build_concentric_arc_in_bm(
 
     bar_b_snaps = [_snapshot_face_meta(f, layers) for f in bar_b_faces]
     bar_b_edge_meta = {}
+    bar_b_old_rail_edges = []
     for f in bar_b_faces:
         for e in f.edges:
             va, vb = e.verts[0], e.verts[1]
             if (va in ring0_verts) != (vb in ring0_verts):
                 r_v, far_v = (va, vb) if va in ring0_verts else (vb, va)
                 bar_b_edge_meta[(r_v, far_v)] = (int(e[lock_layer]), int(e[autocut_layer]), bool(e.seam), bool(e.smooth))
+                bar_b_old_rail_edges.append(e)
 
     # Remove ONLY Bar B touching faces so Ring 0 remains cleanly attached to Bar A
     for f in bar_b_faces:
         if f.is_valid:
             bm.faces.remove(f)
+    # Clean up orphaned 0-face wire rail edges left by bm.faces.remove so they never pin far corner vertices
+    for old_e in dict.fromkeys(bar_b_old_rail_edges):
+        if old_e.is_valid and not old_e.link_faces:
+            bm.edges.remove(old_e)
 
     # Slide Ring 0 vertices to Bar A's exact 90-degree tangent positions
     v_in_t, v_out_t = spec["v_in_t"], spec["v_out_t"]
@@ -1599,10 +1628,27 @@ def _apply_bevel_targets_in_bm(bm, targets, params, v_map, e_map, f_map, mw, mw_
     # Step 1: Resolve every guide target into a stable `(top_vert_pair, all_ring_vert_pairs)` record
     corner_entries = []
     converted = 0
+
+    def _guide_coord_set(g_item):
+        vc = g_item.get("vert_coords_local")
+        return set(vc.values()) if vc else set()
+
     for g in targets["guides"]:
         kind = g["kind"]
+        g_coords = _guide_coord_set(g)
         if kind in ("MITER_2D", "MITER_3D"):
             ring_edges = [e_map[ei] for ei in g["edge_indices"] if ei in e_map and e_map[ei].is_valid]
+            if g_coords and (
+                not ring_edges
+                or not all(_quant_pt(v.co, 1000.0) in g_coords for ed in ring_edges for v in ed.verts)
+            ):
+                ring_edges = [
+                    ed for ed in bm.edges
+                    if ed.is_valid
+                    and not ed.hide
+                    and _quant_pt(ed.verts[0].co, 1000.0) in g_coords
+                    and _quant_pt(ed.verts[1].co, 1000.0) in g_coords
+                ]
             if not ring_edges:
                 continue
             top_e = next(
@@ -1614,10 +1660,15 @@ def _apply_bevel_targets_in_bm(bm, targets, params, v_map, e_map, f_map, mw, mw_
                 [(ed.verts[0], ed.verts[1]) for ed in ring_edges],
             ))
         elif kind == "SQUARE_2D":
-            for fi in g.get("face_indices", ()):
-                f0 = f_map.get(fi)
-                if f0 is None or not f0.is_valid:
-                    continue
+            cand_faces = [f_map[fi] for fi in g.get("face_indices", ()) if fi in f_map and f_map[fi].is_valid]
+            if g_coords:
+                extra_f = [
+                    lf for lf in bm.faces
+                    if lf.is_valid and not lf.hide and lf not in cand_faces
+                    and g_coords.issubset({_quant_pt(v.co, 1000.0) for v in lf.verts})
+                ]
+                cand_faces.extend(extra_f)
+            for f0 in cand_faces:
                 sp = _find_square_face_spec(f0, linear, lock_layer)
                 if sp is not None and not sp["is_solid"]:
                     ed = _convert_2d_square_in_bm(bm, sp, layers)
@@ -1627,15 +1678,24 @@ def _apply_bevel_targets_in_bm(bm, targets, params, v_map, e_map, f_map, mw, mw_
                         corner_entries.append((pair, [pair]))
                         break
         elif kind == "SQUARE_3D":
-            cand_faces = [f_map[fi] for fi in g.get("face_indices", ()) if fi in f_map and f_map[fi].is_valid]
-            if not cand_faces:
-                continue
             live_sq = {}
             for lf in bm.faces:
                 if lf.is_valid:
                     sp_c = _find_square_face_spec(lf, linear, lock_layer)
                     if sp_c is not None:
                         live_sq[lf] = sp_c
+            cand_faces = [f_map[fi] for fi in g.get("face_indices", ()) if fi in f_map and f_map[fi].is_valid]
+            # Index-shift-proof coordinate fallback: match any live 3D square face whose (v_in, v_out) sits on g_coords
+            if g_coords:
+                for lf, sp_c in live_sq.items():
+                    if lf not in cand_faces and sp_c["is_solid"]:
+                        if (
+                            _quant_pt(sp_c["v_in"].co, 1000.0) in g_coords
+                            and _quant_pt(sp_c["v_out"].co, 1000.0) in g_coords
+                        ):
+                            cand_faces.append(lf)
+            if not cand_faces:
+                continue
             for f0 in cand_faces:
                 sp0 = live_sq.get(f0)
                 if sp0 is not None and sp0["is_solid"]:
@@ -2080,19 +2140,32 @@ def _classify_and_sync_bevel_faces(
         )
         if copl_exts and all_copl_or_perp:
             info["kind"] = "PLANAR_ARC"
-            donor = next((o for o in copl_exts if int(o[region_layer]) > 0), copl_exts[0])
+            seed_key = (int(strip[0][sheet_layer]), int(strip[0][region_layer]))
+            donor = None
+            if seed_key[1] > 0:
+                donor = next(
+                    (o for o in copl_exts if (int(o[sheet_layer]), int(o[region_layer])) == seed_key),
+                    None,
+                )
+            if donor is None:
+                donor = next((o for o in copl_exts if int(o[region_layer]) > 0), copl_exts[0])
             info["donor"] = donor
             info["rim_val"] = int(donor[rim_layer])
             planar_arc_faces.update(strip)
 
-    # Pass 2: Identify curved corner side walls (inner/outer walls of solidified L/frame corners)
+    # Pass 2: Identify curved corner side walls (inner/outer walls of solidified L/frame corners),
+    # supporting both uniform and mixed-region/mixed-sheet walls entering & exiting the corner!
     for info in strip_infos:
         if info["kind"] is not None:
             continue
         strip = info["faces"]
         if info["has_nq_nb"]:
             continue
-        ext_quads = [other for _e, _f, other in info["ext_entries"] if len(other.verts) == 4]
+        smooth_ext_quads = [
+            other for _e, f, other in info["ext_entries"]
+            if len(other.verts) == 4 and metric_face_normal(other, mw).dot(metric_face_normal(f, mw)) > 0.35
+        ]
+        ext_quads = smooth_ext_quads or [other for _e, _f, other in info["ext_entries"] if len(other.verts) == 4]
         if len(ext_quads) < 2:
             continue
         # Check if this curved strip runs alongside a Pass-1 planar fan strip (solidified frame corner!)
@@ -2109,16 +2182,46 @@ def _classify_and_sync_bevel_faces(
         for o in ext_quads:
             key = (int(o[sheet_layer]), int(o[region_layer]), int(o[rim_layer]))
             by_key.setdefault(key, []).append(o)
-        best_key, best_group = max(by_key.items(), key=lambda kv: len(kv[1]))
-        if touches_planar_arc and len(best_group) >= 2:
+        best_key, best_group = max(by_key.items(), key=lambda kv: (len(kv[1]), 1 if kv[0][1] > 0 else 0))
+
+        def _pick_wall_donor(candidates):
+            s_key = (int(strip[0][sheet_layer]), int(strip[0][region_layer]))
+            if s_key[1] > 0:
+                matched = next(
+                    (o for o in candidates if (int(o[sheet_layer]), int(o[region_layer])) == s_key),
+                    None,
+                )
+                if matched is not None:
+                    return matched
+            return next((o for o in candidates if int(o[region_layer]) > 0), candidates[0])
+
+        shared_nonzero_rims = {int(o[rim_layer]) for o in ext_quads if int(o[rim_layer]) > 0}
+        if touches_planar_arc and (len(best_group) >= 2 or len(smooth_ext_quads) >= 2):
             info["kind"] = "WALL_ARC"
-            info["donor"] = best_group[0]
-            info["rim_val"] = best_key[2]
+            donor = best_group[0] if len(best_group) >= 2 else _pick_wall_donor(smooth_ext_quads)
+            info["donor"] = donor
+            if len(best_group) >= 2:
+                info["rim_val"] = best_key[2]
+            elif len(shared_nonzero_rims) == 1:
+                info["rim_val"] = next(iter(shared_nonzero_rims))
+            else:
+                info["rim_val"] = int(strip[0][rim_layer]) or int(donor[rim_layer])
         elif len(best_group) >= 2 and best_key[1] > 0 and best_key[2] > 0:
             # Solidified rim strip turning a corner even when only the rim wall was beveled
             info["kind"] = "WALL_ARC"
             info["donor"] = best_group[0]
             info["rim_val"] = best_key[2]
+        elif (
+            len(smooth_ext_quads) >= 2
+            and len(shared_nonzero_rims) == 1
+            and all(int(o[rim_layer]) > 0 for o in smooth_ext_quads)
+            and any(int(o[region_layer]) > 0 for o in smooth_ext_quads)
+        ):
+            # Mixed-region rim wall corner (e.g. X wall #4 meeting Y wall #5, both rim==1 or rim==2)
+            info["kind"] = "WALL_ARC"
+            donor = _pick_wall_donor(smooth_ext_quads)
+            info["donor"] = donor
+            info["rim_val"] = next(iter(shared_nonzero_rims))
 
     # Pass 3: Remaining sub-strips are true 3D edge fillets (tss_bevel = 2)
     corner_arc_seeds = set()
@@ -2172,11 +2275,12 @@ def _classify_and_sync_bevel_faces(
     if degen_faces or overlap_verts:
         warnings.append("倒角存在重叠点或极窄退化面，建议调小宽度或开启“钳制重叠”")
 
-    # Expand corner arc strips across their full connected straight bars & walls (same region + same rim + smooth dihedral)
-    sync_scope = set(new_faces) | {f for f in touched_neighbors if f.is_valid and int(f[region_layer]) > 0}
+    # Expand corner arc strips & both sides of mixed-region corners across their full connected chains
+    assigned_touched = {f for f in touched_neighbors if f.is_valid and int(f[region_layer]) > 0}
+    sync_scope = set(new_faces) | assigned_touched
     if corner_arc_seeds:
-        seen_c = set(corner_arc_seeds)
-        stack_c = list(corner_arc_seeds)
+        seen_c = set(corner_arc_seeds) | assigned_touched
+        stack_c = list(seen_c)
         while stack_c:
             cur = stack_c.pop()
             sync_scope.add(cur)

@@ -914,25 +914,31 @@ def compute_concentric_arc_stations(
     r_in,
     segments=3,
     profile=0.5,
+    strip_width_b_m=None,
 ):
     """
-    Pure-Python 3D solver for a concentric equal-width corner arc connecting two equal-width straight
-    strips leaving inner corner apex `p_in` along outgoing unit tangents `u_a` and `u_b`.
+    Pure-Python 3D solver for a concentric corner arc connecting two straight strips
+    (equal-width or unequal-width when adjacent bars use different Trim regions)
+    leaving inner corner apex `p_in` along outgoing unit tangents `u_a` and `u_b`.
 
     Guarantees:
     - Exact 90-degree perpendicular start & end tangent cross-sections on BOTH bars (`(P_out - P_in) . u = 0`)
-    - Exact constant strip width `|P_out(k) - P_in(k)| == strip_width_m` at every station `k = 0..segments`
+    - Exact constant strip width `|P_out(k) - P_in(k)| == strip_width_m` when `w_a == w_b`, or smooth C1
+      cosine transition from `w_a` to `w_b` (zero kink at both tangent joints) when `w_a != w_b`
     - Exact concentric circular arc at `profile == 0.5` for arbitrary turn angles `sweep in (15 deg, 165 deg)`
-    - Smooth superellipse profile support (`profile in [0.0, 1.0]`) preserving constant width & 90-deg ends.
+    - Smooth superellipse profile support (`profile in [0.0, 1.0]`) preserving 90-deg ends.
     """
-    w = float(strip_width_m)
+    w_a = float(strip_width_m)
+    w_b = float(strip_width_b_m) if strip_width_b_m is not None else w_a
     rad = float(r_in)
     n = max(1, min(64, int(segments)))
     prof = max(0.0, min(1.0, float(profile)))
-    if w <= 1e-6:
+    if w_a <= 1e-6 or w_b <= 1e-6:
         raise ValueError("strip_width_m must be positive")
     if rad <= 1e-6:
         raise ValueError("r_in must be positive")
+    equal_w = abs(w_a - w_b) <= 1e-6
+    w_max = max(w_a, w_b)
 
     pa = (float(p_in[0]), float(p_in[1]), float(p_in[2]))
     ua = _v_norm(u_a, "u_a")
@@ -960,9 +966,15 @@ def compute_concentric_arc_stations(
     center = _v_add(pa, _v_scale(bis, rad / sin_phi))
 
     t_in = rad * cot_phi
-    t_out = (rad + w) * cot_phi
+    t_out = (rad + w_max) * cot_phi
     a_in = _v_add(center, _v_scale(r0, rad))
     b_in = _v_add(center, _v_scale(r1, rad))
+
+    def _width_at(t):
+        if equal_w:
+            return w_a
+        s = 0.5 * (1.0 - math.cos(math.pi * t))
+        return w_a + (w_b - w_a) * s
 
     inner_pts = []
     outer_pts = []
@@ -978,8 +990,9 @@ def compute_concentric_arc_stations(
                 c0 = math.sin((1.0 - t) * sweep) / sin_sweep
                 c1 = math.sin(t * sweep) / sin_sweep
                 rk = _v_norm(_v_add(_v_scale(r0, c0), _v_scale(r1, c1)), "rk")
+            wk = _width_at(t)
             inner_pts.append(_v_add(center, _v_scale(rk, rad)))
-            outer_pts.append(_v_add(center, _v_scale(rk, rad + w)))
+            outer_pts.append(_v_add(center, _v_scale(rk, rad + wk)))
     else:
         # Smooth superellipse on the tangent parallelogram (a_in, pa, b_in) preserving exact 90-deg end tangents
         half_sqrt2 = 0.7071067811865476
@@ -1010,6 +1023,7 @@ def compute_concentric_arc_stations(
         n_plane = _v_norm(_v_cross(r0, r1), "n_plane")
         out_ref = _v_scale(bis, -1.0)
         for k in range(n + 1):
+            t = float(k) / float(n)
             if k == 0:
                 nk = r0
             elif k == n:
@@ -1022,17 +1036,19 @@ def compute_concentric_arc_stations(
                     nk = _v_norm(_v_cross(_v_norm(tang, "tang"), n_plane), "nk")
                     if _v_dot(nk, out_ref) < 0.0:
                         nk = _v_scale(nk, -1.0)
-            outer_pts.append(_v_add(inner_pts[k], _v_scale(nk, w)))
+            outer_pts.append(_v_add(inner_pts[k], _v_scale(nk, _width_at(t))))
 
     return {
         "inner_pts": inner_pts,
         "outer_pts": outer_pts,
         "center": center,
         "r_in": rad,
-        "r_out": rad + w,
-        "strip_width_m": w,
+        "r_out": rad + w_max,
+        "strip_width_m": 0.5 * (w_a + w_b),
+        "strip_width_a_m": w_a,
+        "strip_width_b_m": w_b,
         "sweep_rad": sweep,
         "t_in": t_in,
         "t_out": t_out,
-        "stretch_ratio": (rad + w) / max(1e-6, rad),
+        "stretch_ratio": (rad + w_max) / max(1e-6, rad),
     }

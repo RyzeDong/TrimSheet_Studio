@@ -2406,16 +2406,18 @@ def stage_sync(
             scope.update(extra_scope)
 
     turns = square_turn_strips(scope, layers, mw) if (remainder_mode == "FIT_NEAREST" and scope) else set()
-    # Propagate STRICT_CROP across coplanar same-region strips connected to a 2D corner bevel or path strip
+    # Propagate STRICT_CROP across coplanar/curved strips connected to a corner bevel or path strip
+    # (crosses region/sheet boundaries cleanly while keeping caps, outer rims, and inner rims isolated).
     if remainder_mode == "FIT_NEAREST" and scope:
         bevel_seeds = [f for f in scope if f[bevel_layer] in (1, 4)]
         if bevel_seeds:
+            rim_layer = layers[ATTR_FACE_RIM]
             seen_b = set(bevel_seeds)
             stack_b = list(bevel_seeds)
             while stack_b:
                 cur_b = stack_b.pop()
                 turns.add(cur_b)
-                b_key = (cur_b[sheet_layer], cur_b[region_layer], cur_b[layers[ATTR_FACE_RIM]])
+                b_rim = cur_b[rim_layer]
                 for e in cur_b.edges:
                     if not e.is_contiguous:
                         continue
@@ -2424,8 +2426,9 @@ def stage_sync(
                             nb != cur_b
                             and nb in scope
                             and nb not in seen_b
+                            and len(nb.verts) == 4
                             and nb[bevel_layer] != 2
-                            and (nb[sheet_layer], nb[region_layer], nb[layers[ATTR_FACE_RIM]]) == b_key
+                            and nb[rim_layer] == b_rim
                             and nb.normal.dot(cur_b.normal) > 0.35
                         ):
                             seen_b.add(nb)

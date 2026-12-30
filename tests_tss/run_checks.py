@@ -225,6 +225,7 @@ if not args.install_only:
             "test_v0711_bevel_corner_guides",
             "test_v0712_concentric_arc_bevel",
             "test_v080_bevel_cache_resilience",
+            "test_v081_mixed_region_bevel",
             "test_assets",
         ):
             run(path / name, name, TSS_SAMPLES_DIR=str(samples_dir))

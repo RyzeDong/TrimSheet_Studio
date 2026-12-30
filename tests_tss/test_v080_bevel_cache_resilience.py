@@ -196,12 +196,15 @@ class TestV080BevelCacheResilience(unittest.TestCase):
         prev = compute_bevel_preview(obj, targets, params)
         self.assertTrue(prev["ok"] and prev["face_count"] == 24, prev)
 
-        # Large 8cm deformation breaks those 2 corners' squareness: auto-refresh drops them instead of deadlocking
+        # Large 15cm non-orthogonal trapezoid skew breaks those 2 corners' right-angle orthogonality:
+        # auto-refresh drops them and clears stale selection instead of deadlocking.
         set_selected_guide_ids({g["id"] for g in right_after})
         bm = bmesh.from_edit_mesh(obj.data)
+        right_ys = [v.co.y for v in bm.verts if abs(v.co.x - 3.001) < 1e-3]
+        y_lo, y_hi = min(right_ys), max(right_ys)
         for v in bm.verts:
-            if abs(v.co.x - 3.001) < 1e-3:
-                v.co.x += 0.08
+            if abs(v.co.x - 3.001) < 1e-3 and (abs(v.co.y - y_lo) < 1e-3 or abs(v.co.y - y_hi) < 1e-3):
+                v.co.x += 0.15
         bm.normal_update()
         bmesh.update_edit_mesh(obj.data)
 
