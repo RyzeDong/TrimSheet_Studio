@@ -15,6 +15,7 @@ from .modeling_preflight import side_band_hint
 from .transaction import bmesh_view, metric_matrix
 from ..utils.uv_compat import bound_uv, uv_channels
 from ..schema.mesh_attrs import (
+    ATTR_EDGE_AUTOCUT,
     ATTR_FACE_BEVEL,
     ATTR_FACE_RIM,
     ATTR_FACE_SHEET_ID,
@@ -127,6 +128,7 @@ def check_object_trim_health(
         density_errors = []
         rim_layer = layers.get(ATTR_FACE_RIM)
         bevel_layer = layers.get(ATTR_FACE_BEVEL)
+        autocut_layer = layers.get(ATTR_EDGE_AUTOCUT)
         rim_hints = {}
         rim_width_only = []
         density_advisories = []
@@ -211,6 +213,7 @@ def check_object_trim_health(
                     bevel_layer=bevel_layer,
                     sheet_layer=sheet_layer,
                     region_layer=region_layer,
+                    autocut_layer=autocut_layer,
                 )
                 if frame is not None:
                     # Check 1: Snapshot stretch drift (after vertex drag)
@@ -290,7 +293,7 @@ def check_object_trim_health(
                         adj_td_v = td_v * (h_m * target / max((y1 - y0) * res_h, 1e-6))
                         bevel_val = int(f[bevel_layer]) if bevel_layer is not None else 0
                         adj_planar_bevel = is_adjacent_same_region_planar_bevel(
-                            f, bevel_layer, sheet_layer, region_layer
+                            f, bevel_layer, sheet_layer, region_layer, autocut_layer=autocut_layer
                         )
                         is_planar_miter_bevel = (
                             tile_mode in ("TILE_U", "TILE_V")

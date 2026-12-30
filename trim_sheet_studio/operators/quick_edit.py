@@ -1,16 +1,29 @@
 """Scoped quick tools. Never own a modal loop or replace user keymaps."""
 import bmesh
 import bpy
-from bpy.props import EnumProperty, FloatProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty
 
 from . import evaluated_active_object
 from ..viewport.batch_cache import mark_dirty
+from ..viewport.bevel_overlay import (
+    get_cached_guides,
+    get_preview_targets,
+    get_selected_guide_ids,
+    hit_test_bevel_guide,
+    is_preview_active,
+    refresh_guides,
+    reset_bevel_overlay,
+    set_hover_guide_id,
+    set_preview_state,
+    set_selected_guide_ids,
+    toggle_guide_selection,
+)
 from ..core.bevel_edit import (
     capture_edit_snapshot,
-    capture_pre_bevel_state,
     collect_bevel_face_indices,
-    convert_selected_square_corners_to_miter,
-    postprocess_native_bevel,
+    collect_bevel_preview_targets,
+    compute_bevel_preview,
+    execute_bevel_with_params,
     restore_edit_snapshot,
 )
 from ..core.layout_service import get_image_sheet_id
@@ -23,7 +36,7 @@ TOOLS = (
     ("strip_turn", "转折", "选端边", "CURVE_PATH"),
     ("strip_to_tube", "圆管", "选面", "MESH_CYLINDER"),
     ("trim_solidify", "厚度", "选面", "MOD_SOLIDIFY"),
-    ("trim_bevel", "倒角", "选边或方角", "MOD_BEVEL"),
+    ("trim_bevel", "倒角", "点蓝线或选边", "MOD_BEVEL"),
 )
 _session = {}
 
@@ -40,6 +53,10 @@ def active_tool(context):
     if _session and _owner(context) == _session["owner"]:
         return _session["tool"]
     return ""
+
+
+def bevel_preview_active(context):
+    return bool(active_tool(context) == "trim_bevel" and is_preview_active())
 
 
 def bevel_has_snapshot(context):
@@ -61,6 +78,87 @@ def _set_feedback(context, message, error=False):
             context.area.tag_redraw()
 
 
+def _topo_sig(obj):
+    if obj is None or obj.type != "MESH" or obj.mode != "EDIT":
+        return None
+    me = obj.data
+    return (len(me.vertices), len(me.edges), len(me.polygons))
+
+
+def _bevel_params(context):
+    wm = context.window_manager
+    offset_type = str(getattr(wm, "tss_bevel_offset_type", "OFFSET") or "OFFSET")
+    if offset_type == "PERCENT":
+        offset_val = float(getattr(wm, "tss_bevel_offset_pct", 10.0))
+    else:
+        offset_val = float(getattr(wm, "tss_bevel_offset", 0.05))
+    return {
+        "offset": offset_val,
+        "offset_type": offset_type,
+        "segments": int(getattr(wm, "tss_bevel_segments", 3)),
+        "profile": float(getattr(wm, "tss_bevel_profile", 0.5)),
+        "clamp_overlap": bool(getattr(wm, "tss_bevel_clamp_overlap", True)),
+    }
+
+
+def _resolve_session_context():
+    """Return `(win, area, region)` for the active quick-edit session, or `(None, None, None)`."""
+    if not _session:
+        return None, None, None
+    ctx = bpy.context
+    win_id, area_id, _, _ = _session["owner"]
+    wm = ctx.window_manager
+    win = next((w for w in wm.windows if w.as_pointer() == win_id), None)
+    area = next((a for a in win.screen.areas if a.as_pointer() == area_id), None) if win else None
+    region = next((r for r in area.regions if r.type == "WINDOW"), None) if area else None
+    if not region or area.type != "VIEW_3D":
+        return None, None, None
+    return win, area, region
+
+
+def _refresh_bevel_preview(context, targets=None):
+    """Lightweight 2-ring local preview recompute (ZERO mark_dirty / health-check overhead)."""
+    obj = context.edit_object
+    tgt = targets if targets is not None else get_preview_targets()
+    if obj is None or obj.type != "MESH" or obj.mode != "EDIT" or not tgt:
+        return {"ok": False, "warning": "未找到有效预切目标"}
+    res = compute_bevel_preview(obj, tgt, _bevel_params(context))
+    if not res.get("ok"):
+        set_preview_state(True, targets=tgt, wire_segments=(), tri_verts=(), face_count=0, warning=res.get("warning", ""))
+        _set_feedback(context, res.get("warning") or "无法生成倒角预览", error=True)
+        tag_redraw_all(context)
+        return res
+    set_preview_state(
+        True,
+        targets=tgt,
+        wire_segments=res["wire_segments"],
+        tri_verts=res["tri_verts"],
+        face_count=res["face_count"],
+        warning=res.get("warning", ""),
+    )
+    if res.get("warning"):
+        _set_feedback(context, res["warning"], error=True)
+    else:
+        _set_feedback(context, f"预切预览：{res['face_count']} 面，调参后点「执行」", error=False)
+    tag_redraw_all(context)
+    return res
+
+
+def on_bevel_param_changed(_wm, context):
+    """WindowManager property update hook: refreshes only the cached 2-ring wireframe preview."""
+    if not _session or _session.get("tool") != "trim_bevel" or not is_preview_active():
+        return
+    if active_tool(context) == "trim_bevel":
+        _refresh_bevel_preview(context)
+        return
+    win, area, region = _resolve_session_context()
+    if not region:
+        return
+    with bpy.context.temp_override(window=win, area=area, region=region):
+        if bevel_preview_active(bpy.context):
+            _refresh_bevel_preview(bpy.context)
+
+
 def report(operator, context, level, message):
     original = message
     if active_tool(context):
@@ -70,8 +168,10 @@ def report(operator, context, level, message):
             tool = active_tool(context)
             if tool == "strip_turn" and not mesh.total_edge_sel:
                 message = "请选择一条末端边"
-            elif tool == "trim_bevel" and not (mesh.total_edge_sel or mesh.total_vert_sel or mesh.total_face_sel):
-                message = "请选择要倒角的边、顶点或方角面"
+            elif tool == "trim_bevel" and not (
+                mesh.total_edge_sel or mesh.total_vert_sel or mesh.total_face_sel or get_selected_guide_ids()
+            ):
+                message = "请点击蓝色转角虚线选圈，或选中要倒角的边/顶点"
             elif tool in {"trim_solidify", "strip_to_tube"} and not mesh.total_face_sel:
                 message = "请选择要加厚的面" if tool == "trim_solidify" else "请选择要卷成管的面"
         elif "INFO" in level:
@@ -98,36 +198,16 @@ def _token(op):
     return (op.bl_idname, op.as_pointer()) if op else None
 
 
-def _bevel_signature(op):
-    if op is None or op.bl_idname != "MESH_OT_bevel":
-        return None
-    p = op.properties
-    return (
-        op.as_pointer(),
-        round(float(getattr(p, "offset", 0.0)), 6),
-        round(float(getattr(p, "offset_pct", 0.0)), 4),
-        int(getattr(p, "segments", 1)),
-        round(float(getattr(p, "profile", 0.5)), 4),
-        str(getattr(p, "affect", "EDGES")),
-        str(getattr(p, "offset_type", "OFFSET")),
-        bool(getattr(p, "clamp_overlap", False)),
-        bool(getattr(p, "loop_slide", True)),
-        str(getattr(p, "miter_outer", "")),
-        str(getattr(p, "miter_inner", "")),
-        str(getattr(p, "profile_type", "")),
-        bool(getattr(p, "harden_normals", False)),
-        bool(getattr(p, "mark_seam", False)),
-        bool(getattr(p, "mark_sharp", False)),
-    )
-
-
 def _remember_undo(*_):
     if _session:
         last = _last(bpy.context.window_manager)
         _session["last"] = _token(last)
         _session["skip_history"] = True
         if _session.get("tool") == "trim_bevel":
-            _session["bevel_sig"] = _bevel_signature(last)
+            if is_preview_active():
+                set_preview_state(False)
+                _session["bevel_preview_topo"] = None
+            _session["bevel_guides_dirty"] = True
 
 
 def _remember_redo(*_):
@@ -135,9 +215,11 @@ def _remember_redo(*_):
         last = _last(bpy.context.window_manager)
         _session["last"] = _token(last)
         _session["skip_history"] = True
-        if _session.get("tool") == "trim_bevel" and last and last.bl_idname == "MESH_OT_bevel":
-            # Re-straighten UVs cleanly when the user redoes a native bevel step.
-            _session["bevel_sig"] = None
+        if _session.get("tool") == "trim_bevel":
+            if is_preview_active():
+                set_preview_state(False)
+                _session["bevel_preview_topo"] = None
+            _session["bevel_guides_dirty"] = True
 
 
 def _move_tool(name):
@@ -164,6 +246,7 @@ def reset(*_, restore=False):
         if current and current.idname == "builtin.move":
             _move_tool(_session["previous"])
     _free_bevel_snapshot()
+    reset_bevel_overlay()
     _session.clear()
     if bpy.app.timers.is_registered(_check_translation):
         bpy.app.timers.unregister(_check_translation)
@@ -173,57 +256,13 @@ def reset(*_, restore=False):
         bpy.app.handlers.redo_post.remove(_remember_redo)
 
 
-def _process_confirmed_native_bevel(ctx, last):
-    """In-place post-process after native MESH_OT_bevel without pushing any Undo operator."""
-    sig = _bevel_signature(last)
-    if sig is None or sig == _session.get("bevel_sig"):
-        return
-    obj = ctx.edit_object
-    if obj is None or obj.type != "MESH" or obj.mode != "EDIT":
-        return
-    props = ctx.scene.tss_settings
-    lay_res = resolve_modeling_layout(ctx.scene, obj)
-    layout = lay_res["layout"] if lay_res.get("ok") else None
-    res = postprocess_native_bevel(
-        obj,
-        layout,
-        pre_state=_session.get("bevel_pre_state"),
-        fallback_region_id=int(props.active_region_id),
-        image=props.active_image,
-        uv_layer_name=props.target_uv_layer,
-        repeat_mode=props.repeat_mode,
-        anchor_mode=props.anchor_mode,
-        strip_scale_mode=props.strip_scale_mode,
-        keep_uv_in_01=props.effective_uv_limit,
-    )
-    _session["bevel_sig"] = sig
-    if res.get("ok"):
-        _session["bevel_applied"] = True
-        warns = res.get("warnings") or []
-        if warns:
-            _set_feedback(ctx, warns[0], error=True)
-        elif not lay_res.get("ok"):
-            _set_feedback(ctx, lay_res.get("error", "布局不可读"), error=True)
-        elif layout is None:
-            _set_feedback(ctx, f"倒角完成（{res['count']} 面，未配置 Trim 图组）", error=False)
-        else:
-            _set_feedback(ctx, f"倒角完成（{res['count']} 面，UV 已打直）", error=False)
-        mark_dirty(immediate=True)
-        tag_redraw_all(ctx)
-
-
 def _check_translation():
-    # Constant work while idle. Never read a live BMesh while Blender is
-    # transforming or beveling it. Only a confirmed op triggers post-processing.
+    # Constant O(1) work while idle. Never read a live BMesh while Blender is running a modal op.
     if not _session:
         return None
     ctx = bpy.context
-    win_id, area_id, _, _ = _session["owner"]
-    wm = ctx.window_manager
-    win = next((w for w in wm.windows if w.as_pointer() == win_id), None)
-    area = next((a for a in win.screen.areas if a.as_pointer() == area_id), None) if win else None
-    region = next((r for r in area.regions if r.type == "WINDOW"), None) if area else None
-    if not region or area.type != "VIEW_3D":
+    win, area, region = _resolve_session_context()
+    if not region:
         reset()
         return None
     with ctx.temp_override(window=win, area=area, region=region):
@@ -237,12 +276,24 @@ def _check_translation():
         if any(op.bl_idname.startswith(("TRANSFORM_OT_", "MESH_OT_", "UV_OT_"))
                for op in getattr(win, "modal_operators", ())):
             return .08
-        last = _last(wm)
-        token = _token(last)
         if tool == "trim_bevel":
-            if last and last.bl_idname == "MESH_OT_bevel":
-                _process_confirmed_native_bevel(ctx, last)
-            return .08 if _session else None
+            obj = ctx.edit_object
+            if is_preview_active():
+                if _topo_sig(obj) != _session.get("bevel_preview_topo"):
+                    set_preview_state(False)
+                    _session["bevel_preview_topo"] = None
+                    refresh_guides(obj, force=True)
+                    _set_feedback(ctx, "模型已手动修改，已退出预切预览", error=False)
+                    area.tag_redraw()
+            else:
+                force = bool(_session.pop("bevel_guides_dirty", False))
+                prev_ids = [g["id"] for g in get_cached_guides()]
+                guides = refresh_guides(obj, force=force)
+                if force or [g["id"] for g in guides] != prev_ids:
+                    area.tag_redraw()
+            return .12 if _session else None
+        last = _last(ctx.window_manager)
+        token = _token(last)
         if _session.pop("skip_history", False):
             _session["last"] = token
         if token != _session["last"]:
@@ -250,7 +301,7 @@ def _check_translation():
             if last and last.bl_idname == "TRANSFORM_OT_translate":
                 info = inspect_tip(ctx.edit_object)
                 if info:
-                    wm.tss_end_length = info[0]
+                    ctx.window_manager.tss_end_length = info[0]
                     if info[1] and _session["auto"]:
                         bpy.ops.tss.finish_turn_move("EXEC_DEFAULT", True)
     return .10 if _session else None
@@ -266,7 +317,7 @@ def record_turn(context, operator, result):
 class TSS_OT_quick_mode(bpy.types.Operator):
     bl_idname = "tss.quick_mode"
     bl_label = "快速建模模式"
-    bl_description = "切换工具后选边或面执行；倒角模式支持 Ctrl+B 原生倒角与取消还原。再点同一工具或 Esc 退出"
+    bl_description = "切换工具后选边或面执行；倒角模式支持蓝色转角虚线选圈、无损蓝线预切预览与取消还原。再点同一工具或 Esc 退出"
 
     tool: EnumProperty(items=[("EXIT", "退出", "")] + [(k, label, hint) for k, label, hint, _ in TOOLS],
                        options={"SKIP_SAVE"})
@@ -299,8 +350,9 @@ class TSS_OT_quick_mode(bpy.types.Operator):
                 tool=self.tool,
                 auto=True,
                 last=_token(last),
-                bevel_sig=_bevel_signature(last) if self.tool == "trim_bevel" else None,
                 bevel_applied=False,
+                bevel_preview_topo=None,
+                bevel_guides_dirty=False,
             )
             if self.tool == "strip_turn" and not bpy.app.background:
                 current = context.workspace.tools.from_space_view3d_mode("EDIT_MESH")
@@ -309,75 +361,246 @@ class TSS_OT_quick_mode(bpy.types.Operator):
                     _move_tool("builtin.move")
             if self.tool == "trim_bevel":
                 obj = context.edit_object
+                guides = refresh_guides(obj, force=True) if obj is not None else []
                 if obj is not None:
                     sx, sy, sz = (abs(s) for s in obj.scale)
                     if min(sx, sy, sz) > 1e-6 and max(sx, sy, sz) / min(sx, sy, sz) > 1.02:
                         _session["message"] = ("提示：物体存在非均匀缩放，建议先应用缩放", False)
+                    elif guides:
+                        _session["message"] = (
+                            f"检测到 {len(guides)} 处可倒角转角：点击蓝色虚线选圈（Shift 多选），再点「开始<倒角>」",
+                            False,
+                        )
+                    else:
+                        _session["message"] = ("请选中要倒角的边或顶点，再点「开始<倒角>」", False)
             bpy.app.handlers.undo_post.append(_remember_undo)
             bpy.app.handlers.redo_post.append(_remember_redo)
-            bpy.app.timers.register(_check_translation, first_interval=.08 if self.tool == "trim_bevel" else .10)
+            bpy.app.timers.register(_check_translation, first_interval=.12 if self.tool == "trim_bevel" else .10)
         tag_redraw_all(context)
         return {"FINISHED"}
 
 
-class TSS_OT_quick_bevel(bpy.types.Operator):
-    bl_idname = "tss.quick_bevel"
-    bl_label = "执行倒角"
-    bl_description = "直接调用 Blender 原生交互式倒角（Ctrl+B），确认后自动打直平铺 UV 并保持 F9 面板可调；选中方角面时自动转斜边倒角"
+class TSS_OT_bevel_guide_hover(bpy.types.Operator):
+    bl_idname = "tss.bevel_guide_hover"
+    bl_label = "倒角转角虚线悬停"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(
+            active_tool(context) == "trim_bevel"
+            and not is_preview_active()
+            and context.region
+            and context.region.type == "WINDOW"
+            and get_cached_guides()
+        )
+
+    def invoke(self, context, event):
+        hit = hit_test_bevel_guide(context, event.mouse_region_x, event.mouse_region_y)
+        if set_hover_guide_id(hit) and context.area:
+            context.area.tag_redraw()
+        return {"PASS_THROUGH"}
+
+
+class TSS_OT_bevel_guide_click(bpy.types.Operator):
+    bl_idname = "tss.bevel_guide_click"
+    bl_label = "点选倒角转角虚线"
+    bl_description = "点击蓝色转角虚线一键选中整圈（不破坏方角，Shift 多选）"
+    bl_options = {"INTERNAL"}
+
+    extend: BoolProperty(default=False, options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return bool(
+            active_tool(context) == "trim_bevel"
+            and not is_preview_active()
+            and context.region
+            and context.region.type == "WINDOW"
+            and get_cached_guides()
+        )
+
+    def invoke(self, context, event):
+        hit = hit_test_bevel_guide(context, event.mouse_region_x, event.mouse_region_y)
+        ext = bool(self.extend or event.shift)
+        if hit:
+            toggle_guide_selection(hit, extend=ext)
+            cnt = len(get_selected_guide_ids())
+            if cnt:
+                _set_feedback(context, f"已选中 {cnt} 处转角（Shift 可多选），点击「开始<倒角>」预览", error=False)
+            else:
+                _set_feedback(context, "已取消转角选择", error=False)
+            if context.area:
+                context.area.tag_redraw()
+            return {"FINISHED"}
+        if (not ext) and get_selected_guide_ids():
+            set_selected_guide_ids(set())
+            if context.area:
+                context.area.tag_redraw()
+        return {"PASS_THROUGH"}
+
+
+class TSS_OT_start_bevel(bpy.types.Operator):
+    bl_idname = "tss.start_bevel"
+    bl_label = "开始倒角"
+    bl_description = "进入无损蓝线预切角预览（支持方角、45° 斜接立体转角与普通边），调整下方参数后点击「执行」"
     bl_options = {"INTERNAL"}
 
     @classmethod
     def poll(cls, context):
         return bool(active_tool(context) == "trim_bevel" and context.edit_object is not None)
 
-    def _prepare(self, context):
+    def execute(self, context):
         obj = evaluated_active_object(context)
         if obj is None or obj.type != "MESH" or obj.mode != "EDIT":
-            return None, "请在编辑模式下使用倒角"
-        mesh = obj.data
-        if not (mesh.total_edge_sel or mesh.total_vert_sel or mesh.total_face_sel):
-            return None, "请选择要倒角的边、顶点或方角面"
-        # Capture the pre-first-bevel snapshot right before the first bevel that modifies geometry.
+            _set_feedback(context, "请在编辑模式下使用倒角", error=True)
+            return {"CANCELLED"}
+        if is_preview_active():
+            _refresh_bevel_preview(context)
+            return {"FINISHED"}
+        guides = refresh_guides(obj, force=False)
+        targets, err = collect_bevel_preview_targets(
+            obj,
+            guides=guides,
+            selected_guide_ids=get_selected_guide_ids(),
+        )
+        if err or not targets:
+            msg = err or "请先点击蓝色转角虚线选圈，或选中要倒角的边/顶点"
+            _set_feedback(context, msg, error=True)
+            self.report({"WARNING"}, msg)
+            return {"CANCELLED"}
+        _session["bevel_preview_topo"] = _topo_sig(obj)
+        res = _refresh_bevel_preview(context, targets=targets)
+        if not res.get("ok"):
+            set_preview_state(False)
+            _session["bevel_preview_topo"] = None
+            msg = res.get("warning") or "无法生成倒角预览"
+            _set_feedback(context, msg, error=True)
+            self.report({"WARNING"}, msg)
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class TSS_OT_confirm_bevel(bpy.types.Operator):
+    bl_idname = "tss.confirm_bevel"
+    bl_label = "执行倒角"
+    bl_description = "按当前蓝色预切预览参数正式修改模型，并自动打直平铺倒角与相邻侧壁 UV"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(bevel_preview_active(context) and context.edit_object is not None)
+
+    def execute(self, context):
+        obj = evaluated_active_object(context)
+        targets = get_preview_targets()
+        if obj is None or obj.type != "MESH" or obj.mode != "EDIT" or not targets:
+            set_preview_state(False)
+            _session["bevel_preview_topo"] = None
+            self.report({"WARNING"}, "没有待执行的倒角预览")
+            return {"CANCELLED"}
+        if _session.get("bevel_preview_topo") is not None and _topo_sig(obj) != _session.get("bevel_preview_topo"):
+            set_preview_state(False)
+            _session["bevel_preview_topo"] = None
+            refresh_guides(obj, force=True)
+            msg = "模型在预览期间被修改，请重新点击「开始<倒角>」"
+            _set_feedback(context, msg, error=True)
+            self.report({"WARNING"}, msg)
+            tag_redraw_all(context)
+            return {"CANCELLED"}
+
+        captured_now = False
         if not _session.get("bevel_applied"):
             _free_bevel_snapshot()
             _session["bevel_initial_bm"] = capture_edit_snapshot(obj)
-        converted = convert_selected_square_corners_to_miter(obj)
-        if converted:
-            _session["bevel_applied"] = True
-            context.tool_settings.mesh_select_mode = (False, True, False)
-            bpy.ops.ed.undo_push(message="方角转斜角")
-        _session["bevel_pre_state"] = capture_pre_bevel_state(obj)
-        _session["bevel_sig"] = None
-        return obj, ""
+            captured_now = True
 
-    def invoke(self, context, event):
-        obj, err = self._prepare(context)
-        if err:
-            _set_feedback(context, err, error=True)
-            self.report({"WARNING"}, err)
+        props = context.scene.tss_settings
+        lay_res = resolve_modeling_layout(context.scene, obj)
+        layout = lay_res["layout"] if lay_res.get("ok") else None
+        res = execute_bevel_with_params(
+            obj,
+            targets,
+            _bevel_params(context),
+            layout,
+            fallback_region_id=int(props.active_region_id),
+            image=props.active_image,
+            uv_layer_name=props.target_uv_layer,
+            repeat_mode=props.repeat_mode,
+            anchor_mode=props.anchor_mode,
+            strip_scale_mode=props.strip_scale_mode,
+            keep_uv_in_01=props.effective_uv_limit,
+        )
+        if not res.get("ok"):
+            if captured_now and not _session.get("bevel_applied"):
+                _free_bevel_snapshot()
+            msg = res.get("error") or "执行倒角失败"
+            _set_feedback(context, msg, error=True)
+            self.report({"WARNING"}, msg)
             return {"CANCELLED"}
-        # Must invoke inside VIEW_3D WINDOW region when triggered from the N-panel button.
-        win = context.window
-        area = context.area
-        win_region = next((r for r in area.regions if r.type == "WINDOW"), None) if area else None
-        if bpy.app.background or not win_region:
-            ret = bpy.ops.mesh.bevel("EXEC_DEFAULT", True, offset=0.05, segments=1)
-            if "FINISHED" in ret:
-                _process_confirmed_native_bevel(context, _last(context.window_manager))
-            return ret
-        with context.temp_override(window=win, area=area, region=win_region):
-            return bpy.ops.mesh.bevel("INVOKE_DEFAULT", True)
+
+        _session["bevel_applied"] = True
+        _session["bevel_preview_topo"] = None
+        context.tool_settings.mesh_select_mode = (False, False, True)
+        set_preview_state(False)
+        set_selected_guide_ids(set())
+        refresh_guides(obj, force=True)
+
+        warns = res.get("warnings") or []
+        if warns:
+            _set_feedback(context, warns[0], error=True)
+            self.report({"WARNING"}, warns[0])
+        elif not lay_res.get("ok"):
+            _set_feedback(context, lay_res.get("error", "布局不可读"), error=True)
+            self.report({"WARNING"}, lay_res.get("error", "布局不可读"))
+        elif layout is None:
+            msg = f"倒角完成（{res['count']} 面，未配置 Trim 图组）"
+            _set_feedback(context, msg, error=False)
+            self.report({"INFO"}, msg)
+        else:
+            msg = f"倒角完成（{res['count']} 面，UV 已打直）"
+            _set_feedback(context, msg, error=False)
+            self.report({"INFO"}, msg)
+        mark_dirty(immediate=True)
+        tag_redraw_all(context)
+        return {"FINISHED"}
+
+
+class TSS_OT_cancel_bevel_preview(bpy.types.Operator):
+    bl_idname = "tss.cancel_bevel_preview"
+    bl_label = "取消预览"
+    bl_description = "退出当前蓝色预切角预览，不改动模型"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return bevel_preview_active(context)
 
     def execute(self, context):
-        obj, err = self._prepare(context)
-        if err:
-            _set_feedback(context, err, error=True)
-            self.report({"WARNING"}, err)
-            return {"CANCELLED"}
-        ret = bpy.ops.mesh.bevel("EXEC_DEFAULT", True, offset=0.05, segments=1)
-        if "FINISHED" in ret:
-            _process_confirmed_native_bevel(context, _last(context.window_manager))
-        return ret
+        set_preview_state(False)
+        _session["bevel_preview_topo"] = None
+        if context.edit_object is not None:
+            refresh_guides(context.edit_object, force=False)
+        _set_feedback(context, "已取消倒角预切预览", error=False)
+        tag_redraw_all(context)
+        return {"FINISHED"}
+
+
+class TSS_OT_quick_bevel(bpy.types.Operator):
+    bl_idname = "tss.quick_bevel"
+    bl_label = "开始倒角"
+    bl_description = "兼容入口：启动无损蓝线预切角预览"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return TSS_OT_start_bevel.poll(context)
+
+    def invoke(self, context, event):
+        return bpy.ops.tss.start_bevel("EXEC_DEFAULT")
+
+    def execute(self, context):
+        return bpy.ops.tss.start_bevel("EXEC_DEFAULT")
 
 
 class TSS_OT_cancel_bevel(bpy.types.Operator):
@@ -403,8 +626,10 @@ class TSS_OT_cancel_bevel(bpy.types.Operator):
         context.tool_settings.mesh_select_mode = tuple(m in modes for m in ("VERT", "EDGE", "FACE"))
         _free_bevel_snapshot()
         _session["bevel_applied"] = False
-        _session["bevel_pre_state"] = None
-        _session["bevel_sig"] = _bevel_signature(_last(context.window_manager))
+        _session["bevel_preview_topo"] = None
+        set_preview_state(False)
+        set_selected_guide_ids(set())
+        refresh_guides(obj, force=True)
         _set_feedback(context, "已还原到倒角前的最初形态", error=False)
         self.report({"INFO"}, "已还原到倒角前的最初形态")
         mark_dirty(immediate=True)
@@ -462,13 +687,20 @@ class TSS_OT_quick_key(bpy.types.Operator):
         return bool(active_tool(context) and context.region and context.region.type == "WINDOW")
 
     def invoke(self, context, event):
+        tool = active_tool(context)
         if event.type == "ESC":
+            if tool == "trim_bevel" and is_preview_active():
+                set_preview_state(False)
+                _session["bevel_preview_topo"] = None
+                _set_feedback(context, "已取消倒角预切预览", error=False)
+                tag_redraw_all(context)
+                return {"FINISHED"}
             reset(restore=True)
             tag_redraw_all(context)
             return {"FINISHED"}
-        tool = active_tool(context)
         if tool == "trim_bevel":
-            return bpy.ops.tss.quick_bevel("INVOKE_DEFAULT")
+            # Bevel mode intentionally disables E-key execution so Blender's native E stays untouched.
+            return {"PASS_THROUGH"}
         # The explicit undo flag keeps the real modeling operator in F9.
         return getattr(bpy.ops.tss, tool)("INVOKE_DEFAULT", True)
 
@@ -554,6 +786,11 @@ class QuickParameters:
 
 CLASSES = (
     TSS_OT_quick_mode,
+    TSS_OT_bevel_guide_hover,
+    TSS_OT_bevel_guide_click,
+    TSS_OT_start_bevel,
+    TSS_OT_confirm_bevel,
+    TSS_OT_cancel_bevel_preview,
     TSS_OT_quick_bevel,
     TSS_OT_cancel_bevel,
     TSS_OT_select_bevel,

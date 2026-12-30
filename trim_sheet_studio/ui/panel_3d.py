@@ -12,7 +12,7 @@ import unicodedata
 
 from ..core.layout_service import get_layout, list_trim_sheet_images
 from ..core.placement import pending
-from ..operators.quick_edit import TOOLS, active_tool, feedback, settings_operator
+from ..operators.quick_edit import TOOLS, active_tool, bevel_preview_active, feedback, settings_operator
 from ..utils.uv_compat import get_scene_conflicts
 from ..viewport.batch_cache import get_cached_health_report
 from ..viewport.overlay_picker_3d import mark_dock_panel_visible, get_dock_map_rects
@@ -266,11 +266,32 @@ class TSS_PT_quick_action(bpy.types.Panel):
         col = self.layout.column(align=True)
         col.scale_y = 1.0
         if tool == "trim_bevel":
-            col.operator("tss.quick_bevel", text="执行<倒角>", icon="PLAY")
-            row = col.row(align=True)
-            row.operator("tss.select_bevel", text="选中倒角面").scope = "BEVEL"
-            row.operator("tss.select_bevel", text="同区块面").scope = "SAME_REGION"
-            col.operator("tss.cancel_bevel", text="取消倒角", icon="LOOP_BACK")
+            if bevel_preview_active(context):
+                exec_row = col.row(align=True)
+                exec_row.scale_y = 1.25
+                exec_row.operator("tss.confirm_bevel", text="执行", icon="CHECKMARK")
+                wm = context.window_manager
+                pbox = self.layout.box()
+                pcol = pbox.column(align=True)
+                pcol.label(text="倒角预切参数", icon="MOD_BEVEL")
+                pcol.prop(wm, "tss_bevel_offset_type", text="类型")
+                if wm.tss_bevel_offset_type == "PERCENT":
+                    pcol.prop(wm, "tss_bevel_offset_pct", text="百分比")
+                else:
+                    pcol.prop(wm, "tss_bevel_offset", text="宽度")
+                pcol.prop(wm, "tss_bevel_segments", text="段数")
+                pcol.prop(wm, "tss_bevel_profile", text="轮廓形状")
+                pcol.prop(wm, "tss_bevel_clamp_overlap", text="钳制重叠")
+                tail = self.layout.column(align=True)
+                tail.operator("tss.cancel_bevel_preview", text="取消预览", icon="LOOP_BACK")
+                tail.operator("tss.quick_mode", text="退出操作", icon="X").tool = "EXIT"
+            else:
+                col.operator("tss.start_bevel", text="开始<倒角>", icon="PLAY")
+                row = col.row(align=True)
+                row.operator("tss.select_bevel", text="选中倒角面").scope = "BEVEL"
+                row.operator("tss.select_bevel", text="同区块面").scope = "SAME_REGION"
+                col.operator("tss.cancel_bevel", text="取消倒角", icon="LOOP_BACK")
+                col.operator("tss.quick_mode", text="退出操作", icon="X").tool = "EXIT"
         else:
             col.operator("tss." + tool, text=f"执行<{label}>", icon="PLAY")
             settings = settings_operator(context)
@@ -282,7 +303,7 @@ class TSS_PT_quick_action(bpy.types.Panel):
                 row.operator("tss.select_rim", text="选中侧壁").part = "ALL"
                 row.operator("tss.select_rim", text="外圈").part = "OUTER"
                 row.operator("tss.select_rim", text="内圈").part = "INNER"
-        col.operator("tss.quick_mode", text="退出操作", icon="X").tool = "EXIT"
+            col.operator("tss.quick_mode", text="退出操作", icon="X").tool = "EXIT"
         message, error = feedback(context)
         box = self.layout.box().column(align=True)
         box.alert = error

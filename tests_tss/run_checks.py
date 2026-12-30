@@ -222,6 +222,7 @@ if not args.install_only:
             "test_v077_quick_edit",
             "test_v079_bevel_and_path",
             "test_v0710_spatial_phase",
+            "test_v0711_bevel_corner_guides",
             "test_assets",
         ):
             run(path / name, name, TSS_SAMPLES_DIR=str(samples_dir))

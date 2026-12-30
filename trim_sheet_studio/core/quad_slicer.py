@@ -80,6 +80,7 @@ def _quad_frame(face, mw, orient_mask, layers):
         bevel_layer=layers[ATTR_FACE_BEVEL],
         sheet_layer=layers[ATTR_FACE_SHEET_ID],
         region_layer=layers[ATTR_FACE_REGION_ID],
+        autocut_layer=layers[ATTR_EDGE_AUTOCUT],
     )
 
 
@@ -559,7 +560,11 @@ def _tile(f, layers, mw, layout, sheets, region_maps, mode, anchor, repeat, keep
         rim = f[layers[ATTR_FACE_RIM]]
         bevel = f[layers[ATTR_FACE_BEVEL]]
         adj_bevel = is_adjacent_same_region_planar_bevel(
-            f, layers[ATTR_FACE_BEVEL], layers[ATTR_FACE_SHEET_ID], layers[ATTR_FACE_REGION_ID]
+            f,
+            layers[ATTR_FACE_BEVEL],
+            layers[ATTR_FACE_SHEET_ID],
+            layers[ATTR_FACE_REGION_ID],
+            autocut_layer=layers[ATTR_EDGE_AUTOCUT],
         )
         if rim or bevel in (1, 2, 4) or adj_bevel:
             scale = "STRICT_TD"
@@ -1062,7 +1067,9 @@ def _build_continuous_strips(
             strict_strip = face is not None and (
                 face[rim_layer]
                 or face[bevel_layer] in (1, 2, 4)
-                or is_adjacent_same_region_planar_bevel(face, bevel_layer, sheet_layer, region_layer)
+                or is_adjacent_same_region_planar_bevel(
+                    face, bevel_layer, sheet_layer, region_layer, autocut_layer=layers[ATTR_EDGE_AUTOCUT]
+                )
             )
             eff_scale = "STRICT_TD" if crop_height or spatial_crop or strict_strip else strip_scale_mode
             return get_face_cut_period(reg, axis, True, eff_scale, eff_len_u, eff_len_v)
@@ -1100,9 +1107,10 @@ def _build_continuous_strips(
                 return False
             if cur_key == nf_key:
                 return True
-            # Planar 2D corner bevels (tss_bevel == 1) join seamlessly with coplanar straight bars
-            # even if a scaled bar uses KEEP_ASPECT period while the bevel defaults to STRICT_TD.
-            if (cur[bevel_layer] == 1 or nf[bevel_layer] == 1) and cur.normal.dot(nf.normal) > 0.9995:
+            # Corner bevel arcs (tss_bevel == 1, both planar fans and curved side walls) join
+            # seamlessly with straight bars/walls across smooth dihedral angles (dot > 0.35)
+            # even if a scaled bar uses KEEP_ASPECT while the bevel defaults to STRICT_TD.
+            if (cur[bevel_layer] == 1 or nf[bevel_layer] == 1) and cur.normal.dot(nf.normal) > 0.35:
                 return (
                     cur_key[:4] == nf_key[:4]
                     and cur_key[5:7] == nf_key[5:7]
@@ -1157,18 +1165,26 @@ def _build_continuous_strips(
                     and _spatial_phases_continuous(cur, cur_fr, nf, nf_fr, forward)
                 ):
                     return nf, nf_fr
-            # Auto-align unrotated horizontal/arch turns, and always align bevel/path faces along the strip
-            # (Blender's native bevel copies parent tss_orient which can jump 90 deg past 45 deg).
+            # Auto-align unrotated horizontal/arch turns, curved bevel/path faces (including rim walls),
+            # and straight bars exiting a corner bevel arc so the full strip straightens with 0 seams.
             is_bevel_or_path = nf[bevel_layer] in (1, 2, 4)
+            exiting_corner_arc = (
+                cur[bevel_layer] == 1
+                and nf[bevel_layer] == 0
+                and cur.normal.dot(nf.normal) > 0.35
+            )
             allow_auto_rot = (
-                not nf[rim_layer]
-                and nf != allow_seed
+                nf != allow_seed
                 and int(nf[phase_mode_layer]) != 2
-                and (is_bevel_or_path or (int(nf[orient_layer]) == 0 and cur_key[6] == (0, 0)))
+                and (
+                    is_bevel_or_path
+                    or exiting_corner_arc
+                    or (not nf[rim_layer] and int(nf[orient_layer]) == 0 and cur_key[6] == (0, 0))
+                )
             )
             if allow_auto_rot:
                 fu, fv = cur_key[6]
-                for rot in ((0, 1, 2, 3) if is_bevel_or_path else (1, 2, 3)):
+                for rot in ((0, 1, 2, 3) if (is_bevel_or_path or exiting_corner_arc) else (1, 2, 3)):
                     mask = encode_orient(rot, fu, fv)
                     cand_fr = _quad_frame(nf, mw, mask, layers)
                     if cand_fr is None:
@@ -1250,7 +1266,9 @@ def _build_continuous_strips(
             # planar 2D bevel corners stay 100% matched in scale with zero seams.
             ref_face, ref_fr = next(
                 ((f_c, fr_c) for f_c, fr_c in chain if f_c[bevel_layer] == 0
-                 and not is_adjacent_same_region_planar_bevel(f_c, bevel_layer, sheet_layer, region_layer)),
+                 and not is_adjacent_same_region_planar_bevel(
+                     f_c, bevel_layer, sheet_layer, region_layer, autocut_layer=layers[ATTR_EDGE_AUTOCUT]
+                 )),
                 chain[0],
             )
             reg, _lay, mode, repeat, _ = cells[ref_face]
@@ -2348,7 +2366,7 @@ def stage_sync(
                             and nb not in seen_b
                             and nb[bevel_layer] != 2
                             and (nb[sheet_layer], nb[region_layer], nb[layers[ATTR_FACE_RIM]]) == b_key
-                            and nb.normal.dot(cur_b.normal) > 0.9995
+                            and nb.normal.dot(cur_b.normal) > 0.35
                         ):
                             seen_b.add(nb)
                             stack_b.append(nb)
@@ -2464,7 +2482,9 @@ def stage_sync(
         strict_td_face = bool(
             f[layers[ATTR_FACE_RIM]]
             or f[bevel_layer] in (1, 2, 4)
-            or is_adjacent_same_region_planar_bevel(f, bevel_layer, sheet_layer, region_layer)
+            or is_adjacent_same_region_planar_bevel(
+                f, bevel_layer, sheet_layer, region_layer, autocut_layer=autocut_layer
+            )
         )
         # Ensure miter quads or standalone faces with persistent phase shifts preserve their offset in wrap mode
         if (not eff_keep) and int(f[phase_mode_layer]) > 0 and f_wrap is None and len(f.verts) == 4:

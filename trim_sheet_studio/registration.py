@@ -21,6 +21,7 @@ from .operators import (
 from .ui import panel_3d, panel_uv
 from .utils.uv_compat import tag_redraw_all
 from .viewport.batch_cache import mark_dirty, reset_cache
+from .viewport.bevel_overlay import reset_bevel_overlay
 from .viewport.uv_interact_state import reset_uv_edit_state
 from .viewport.overlay_3d import register_3d_overlay, unregister_3d_overlay
 from .viewport.overlay_uv import register_uv_overlay, unregister_uv_overlay, clear_uv_batch_cache
@@ -44,6 +45,15 @@ ALL_CLASSES = (
 _ADDON_KEYMAPS = []
 _IS_REGISTERED = False
 
+_WM_BEVEL_PROPS = (
+    "tss_bevel_offset",
+    "tss_bevel_offset_pct",
+    "tss_bevel_segments",
+    "tss_bevel_profile",
+    "tss_bevel_offset_type",
+    "tss_bevel_clamp_overlap",
+)
+
 
 def _on_policy_published(scene, img, _changed, _result):
     """Decoupled UI/viewport sync callback registered into headless core.policy."""
@@ -58,6 +68,7 @@ def _on_policy_published(scene, img, _changed, _result):
 def _on_load_pre(_dummy=None):
     """Reset all transient runtime caches and modal states across .blend file loads."""
     quick_edit.reset()
+    reset_bevel_overlay()
     clear_pending()
     clear_layout_cache()
     reset_cache()
@@ -77,10 +88,21 @@ def _register_keymaps():
     for key in ("E", "ESC"):
         _ADDON_KEYMAPS.append((mesh, mesh.keymap_items.new("tss.quick_key", key, "PRESS", head=True)))
     _ADDON_KEYMAPS.append(
-        (mesh, mesh.keymap_items.new("tss.quick_bevel", "B", "PRESS", ctrl=True, head=True))
+        (mesh, mesh.keymap_items.new("tss.start_bevel", "B", "PRESS", ctrl=True, head=True))
     )
 
     km = addon_kc.keymaps.new(name="3D View Generic", space_type="VIEW_3D")
+    kmi_guide_click = km.keymap_items.new("tss.bevel_guide_click", "LEFTMOUSE", "PRESS", head=True)
+    kmi_guide_click.properties.extend = False
+    _ADDON_KEYMAPS.append((km, kmi_guide_click))
+
+    kmi_guide_shift = km.keymap_items.new("tss.bevel_guide_click", "LEFTMOUSE", "PRESS", shift=True, head=True)
+    kmi_guide_shift.properties.extend = True
+    _ADDON_KEYMAPS.append((km, kmi_guide_shift))
+
+    kmi_guide_hover = km.keymap_items.new("tss.bevel_guide_hover", "MOUSEMOVE", "ANY", head=True)
+    _ADDON_KEYMAPS.append((km, kmi_guide_hover))
+
     kmi_click = km.keymap_items.new("tss.dock_map_click", "LEFTMOUSE", "PRESS")
     kmi_click.properties.select_mode = False
     _ADDON_KEYMAPS.append((km, kmi_click))
@@ -113,6 +135,72 @@ def register():
     bpy.types.Scene.tss_settings = bpy.props.PointerProperty(type=TSS_Settings)
     bpy.types.WindowManager.tss_end_length = bpy.props.FloatProperty(
         name="外沿总长", subtype="DISTANCE", default=1.0, min=.0001, precision=3, options={"SKIP_SAVE"})
+    bpy.types.WindowManager.tss_bevel_offset = bpy.props.FloatProperty(
+        name="宽度",
+        description="倒角预切宽度/偏移距离",
+        subtype="DISTANCE",
+        default=0.05,
+        min=0.0001,
+        soft_min=0.002,
+        soft_max=1.0,
+        precision=4,
+        step=0.5,
+        options={"SKIP_SAVE"},
+        update=quick_edit.on_bevel_param_changed,
+    )
+    bpy.types.WindowManager.tss_bevel_offset_pct = bpy.props.FloatProperty(
+        name="百分比",
+        description="按相邻边长度百分比切角",
+        subtype="PERCENTAGE",
+        default=15.0,
+        min=0.1,
+        max=100.0,
+        soft_max=50.0,
+        precision=2,
+        options={"SKIP_SAVE"},
+        update=quick_edit.on_bevel_param_changed,
+    )
+    bpy.types.WindowManager.tss_bevel_segments = bpy.props.IntProperty(
+        name="段数",
+        description="倒角弧面细分段数",
+        default=3,
+        min=1,
+        max=32,
+        soft_max=12,
+        options={"SKIP_SAVE"},
+        update=quick_edit.on_bevel_param_changed,
+    )
+    bpy.types.WindowManager.tss_bevel_profile = bpy.props.FloatProperty(
+        name="轮廓形状",
+        description="倒角弧线曲率（0.5 为标准圆弧，0.25 偏凹，0.75 偏方）",
+        subtype="FACTOR",
+        default=0.5,
+        min=0.0,
+        max=1.0,
+        precision=3,
+        options={"SKIP_SAVE"},
+        update=quick_edit.on_bevel_param_changed,
+    )
+    bpy.types.WindowManager.tss_bevel_offset_type = bpy.props.EnumProperty(
+        name="类型",
+        description="倒角宽度的度量方式",
+        items=[
+            ("OFFSET", "偏移", "沿相邻面的偏移距离"),
+            ("WIDTH", "宽度", "倒角面总宽度"),
+            ("DEPTH", "深度", "原棱边垂直到倒角面的深度"),
+            ("PERCENT", "百分比", "按邻边长度百分比"),
+        ],
+        default="OFFSET",
+        options={"SKIP_SAVE"},
+        update=quick_edit.on_bevel_param_changed,
+    )
+    bpy.types.WindowManager.tss_bevel_clamp_overlap = bpy.props.BoolProperty(
+        name="钳制重叠",
+        description="自动限制最大倒角宽度以防止相邻几何相交重叠",
+        default=True,
+        options={"SKIP_SAVE"},
+        update=quick_edit.on_bevel_param_changed,
+    )
     bpy.types.VIEW3D_HT_header.prepend(panel_3d.draw_quick_mode)
     _register_keymaps()
     register_post_publish_hook(_on_policy_published)
@@ -136,6 +224,9 @@ def unregister():
     quick_edit.reset(restore=True)
     if hasattr(bpy.types.WindowManager, "tss_end_length"):
         del bpy.types.WindowManager.tss_end_length
+    for prop_name in _WM_BEVEL_PROPS:
+        if hasattr(bpy.types.WindowManager, prop_name):
+            delattr(bpy.types.WindowManager, prop_name)
     unregister_picker_overlay()
     unregister_uv_overlay()
     unregister_3d_overlay()

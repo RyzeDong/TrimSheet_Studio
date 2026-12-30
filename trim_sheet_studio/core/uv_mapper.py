@@ -13,6 +13,7 @@ from mathutils import Vector
 
 from ..schema.layout_schema import compute_padded_rect_uv
 from ..schema.mesh_attrs import (
+    ATTR_EDGE_AUTOCUT,
     ATTR_FACE_BEVEL,
     ATTR_FACE_ORIENT,
     ATTR_FACE_PHASE_U,
@@ -76,6 +77,7 @@ def map_quad_face_uv(
         bevel_layer=layers.get(ATTR_FACE_BEVEL),
         sheet_layer=layers.get(ATTR_FACE_SHEET_ID),
         region_layer=layers.get(ATTR_FACE_REGION_ID),
+        autocut_layer=layers.get(ATTR_EDGE_AUTOCUT),
     )
     if frame is None:
         return False

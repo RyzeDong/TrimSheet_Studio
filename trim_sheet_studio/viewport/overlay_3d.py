@@ -22,6 +22,10 @@ from .batch_cache import (
     mark_dirty,
     cancel_pending_timer,
 )
+from .bevel_overlay import (
+    has_active_bevel_overlay,
+    draw_bevel_overlay_3d,
+)
 
 _DRAW_HANDLER_3D = None
 
@@ -32,7 +36,10 @@ def _draw_3d_overlay():
     props = getattr(scene, "tss_settings", None) if scene else None
     if props is None:
         return
-    if not overlays_enabled(props):
+
+    bevel_active = has_active_bevel_overlay(context)
+    std_enabled = overlays_enabled(props)
+    if not std_enabled and not bevel_active:
         return
 
     obj = getattr(context, "active_object", None)
@@ -40,20 +47,24 @@ def _draw_3d_overlay():
         return
 
     cache = get_draw_cache()
-    # Stop drawing immediately on the first edit, not after the debounce.
-    # This includes the ID overlay, cut previews, checker and diagnostic edges.
-    if cache["dirty"]:
-        if not cache["timer_scheduled"]:
-            mark_dirty(reset_debounce=False)
-        return
-    expected_key = overlay_key(scene, obj)
-    if cache["cache_key"] != expected_key:
-        # Never push back an already-pending debounce rebuild while the user orbits continuously
-        mark_dirty(reset_debounce=False)
-        return
+    draw_std = False
+    if std_enabled:
+        # Stop drawing standard overlays immediately on the first edit, not after the debounce.
+        if cache["dirty"]:
+            if not cache["timer_scheduled"]:
+                mark_dirty(reset_debounce=False)
+        else:
+            expected_key = overlay_key(scene, obj)
+            if cache["cache_key"] != expected_key:
+                # Never push back an already-pending debounce rebuild while the user orbits continuously
+                mark_dirty(reset_debounce=False)
+            else:
+                if cache["gpu_dirty"]:
+                    ensure_gpu_batches_compiled()
+                draw_std = True
 
-    if cache["gpu_dirty"]:
-        ensure_gpu_batches_compiled()
+    if not draw_std and not bevel_active:
+        return
 
     fill_shader = get_builtin_gpu_shader("UNIFORM_COLOR")
     line_shader, is_poly = get_line_shader(prefer_polyline=True)
@@ -68,49 +79,54 @@ def _draw_3d_overlay():
     gpu.state.depth_mask_set(False)
 
     try:
-        # 1. Pre-built semi-transparent Trim Region ID batches
-        if props.show_id_overlay and cache["batches_region"]:
-            alpha = float(props.id_opacity)
-            for r, g, b, batch in cache["batches_region"]:
-                fill_shader.bind()
-                fill_shader.uniform_float("color", (r, g, b, alpha))
-                batch.draw(fill_shader)
+        if draw_std:
+            # 1. Pre-built semi-transparent Trim Region ID batches
+            if props.show_id_overlay and cache["batches_region"]:
+                alpha = float(props.id_opacity)
+                for r, g, b, batch in cache["batches_region"]:
+                    fill_shader.bind()
+                    fill_shader.uniform_float("color", (r, g, b, alpha))
+                    batch.draw(fill_shader)
 
-        if props.show_density_checker and cache["batch_checker"] is not None:
-            shader = cache["checker_shader"]
-            shader.bind()
-            shader.uniform_float("viewProjection", context.region_data.perspective_matrix)
-            shader.uniform_float("cellSize", float(props.checker_size_px))
-            shader.uniform_float("opacity", props.checker_opacity)
-            cache["batch_checker"].draw(shader)
+            if props.show_density_checker and cache["batch_checker"] is not None:
+                shader = cache["checker_shader"]
+                shader.bind()
+                shader.uniform_float("viewProjection", context.region_data.perspective_matrix)
+                shader.uniform_float("cellSize", float(props.checker_size_px))
+                shader.uniform_float("opacity", props.checker_opacity)
+                cache["batch_checker"].draw(shader)
 
-        # A dark keyline keeps the inset dashes legible over both seams and texture.
-        if props.show_health_overlay and cache["batch_issue_lines"] is not None:
-            for color, width in (((0.12, 0.01, 0.01, 0.85), 4.0), ((1.0, 0.12, 0.08, 1.0), 2.4)):
-                bind_line_shader(line_shader, is_poly, color, width, vp_size)
-                cache["batch_issue_lines"].draw(line_shader)
+            # A dark keyline keeps the inset dashes legible over both seams and texture.
+            if props.show_health_overlay and cache["batch_issue_lines"] is not None:
+                for color, width in (((0.12, 0.01, 0.01, 0.85), 4.0), ((1.0, 0.12, 0.08, 1.0), 2.4)):
+                    bind_line_shader(line_shader, is_poly, color, width, vp_size)
+                    cache["batch_issue_lines"].draw(line_shader)
 
-        # 3. Pre-built bright green dashed cut preview lines
-        if props.show_cut_preview and cache["batch_cut_dashes"] is not None:
-            gpu.state.depth_test_set("NONE")
-            bind_line_shader(line_shader, is_poly, (0.18, 0.96, 0.38, 0.95), 2.8, vp_size)
-            cache["batch_cut_dashes"].draw(line_shader)
+            # 3. Pre-built bright green dashed cut preview lines
+            if props.show_cut_preview and cache["batch_cut_dashes"] is not None:
+                gpu.state.depth_test_set("NONE")
+                bind_line_shader(line_shader, is_poly, (0.18, 0.96, 0.38, 0.95), 2.8, vp_size)
+                cache["batch_cut_dashes"].draw(line_shader)
 
-        # 4. Pre-built yellow warning lines for non-quad faces
-        if props.show_cut_preview and cache["batch_non_quad"] is not None:
-            gpu.state.depth_test_set("NONE")
-            bind_line_shader(line_shader, is_poly, (1.0, 0.82, 0.12, 0.92), 2.2, vp_size)
-            cache["batch_non_quad"].draw(line_shader)
+            # 4. Pre-built yellow warning lines for non-quad faces
+            if props.show_cut_preview and cache["batch_non_quad"] is not None:
+                gpu.state.depth_test_set("NONE")
+                bind_line_shader(line_shader, is_poly, (1.0, 0.82, 0.12, 0.92), 2.2, vp_size)
+                cache["batch_non_quad"].draw(line_shader)
 
-        # 5. Pre-built cyan manual lock edges & magenta strip structure edges (always visible when overlays active)
-        if cache.get("batch_structure_lines") is not None:
-            gpu.state.depth_test_set("NONE")
-            bind_line_shader(line_shader, is_poly, (0.88, 0.30, 0.98, 0.92), 2.4, vp_size)
-            cache["batch_structure_lines"].draw(line_shader)
-        if cache.get("batch_lock_lines") is not None:
-            gpu.state.depth_test_set("NONE")
-            bind_line_shader(line_shader, is_poly, (0.12, 0.85, 1.0, 0.96), 2.8, vp_size)
-            cache["batch_lock_lines"].draw(line_shader)
+            # 5. Pre-built cyan manual lock edges & magenta strip structure edges (always visible when overlays active)
+            if cache.get("batch_structure_lines") is not None:
+                gpu.state.depth_test_set("NONE")
+                bind_line_shader(line_shader, is_poly, (0.88, 0.30, 0.98, 0.92), 2.4, vp_size)
+                cache["batch_structure_lines"].draw(line_shader)
+            if cache.get("batch_lock_lines") is not None:
+                gpu.state.depth_test_set("NONE")
+                bind_line_shader(line_shader, is_poly, (0.12, 0.85, 1.0, 0.96), 2.8, vp_size)
+                cache["batch_lock_lines"].draw(line_shader)
+
+        # 6. Bevel mode clickable blue corner guides & non-destructive wireframe preview
+        if bevel_active:
+            draw_bevel_overlay_3d(context, line_shader, is_poly, fill_shader, vp_size)
     finally:
         gpu.state.line_width_set(1.0)
         gpu.state.depth_mask_set(prev_depth_mask)

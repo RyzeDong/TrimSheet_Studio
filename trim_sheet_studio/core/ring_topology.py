@@ -28,23 +28,51 @@ from .period_math import (  # re-exported for backward compatibility
 # Local Quad Frame (world-consistent U+ right, V+ up + user orientation memory)
 # ---------------------------------------------------------------------------
 
-def is_adjacent_same_region_planar_bevel(face, bevel_layer, sheet_layer=None, region_layer=None):
-    """Return True when an ordinary face shares a contiguous coplanar edge with a same-region 2D corner bevel."""
+def is_adjacent_same_region_planar_bevel(
+    face,
+    bevel_layer,
+    sheet_layer=None,
+    region_layer=None,
+    autocut_layer=None,
+):
+    """
+    Return True when an ordinary face (or a coplanar autocut fragment of the same straight bar)
+    shares a smooth contiguous edge with a same-region corner bevel arc (`tss_bevel == 1`).
+    """
     if bevel_layer is None or face[bevel_layer]:
         return False
-    for edge in face.edges:
-        if not edge.is_contiguous:
-            continue
-        for other in edge.link_faces:
-            if other == face or other[bevel_layer] != 1:
+    ref_n = face.normal
+    ref_rid = face[region_layer] if region_layer is not None else None
+    ref_sid = face[sheet_layer] if sheet_layer is not None else None
+    visited = {face}
+    stack = [face]
+    while stack:
+        cur = stack.pop()
+        for edge in cur.edges:
+            if not edge.is_contiguous:
                 continue
-            if other.normal.dot(face.normal) <= 0.9995:
-                continue
-            if region_layer is not None and other[region_layer] != face[region_layer]:
-                continue
-            if sheet_layer is not None and other[sheet_layer] != face[sheet_layer]:
-                continue
-            return True
+            is_auto = autocut_layer is not None and int(edge[autocut_layer]) == 1
+            for other in edge.link_faces:
+                if other == cur:
+                    continue
+                if region_layer is not None and other[region_layer] != ref_rid:
+                    continue
+                if sheet_layer is not None and other[sheet_layer] != ref_sid:
+                    continue
+                if other[bevel_layer] == 1:
+                    # Smooth corner arcs (coplanar fan = 1.0, curved side wall >= 0.707) stay > 0.35;
+                    # 90-deg cap-to-wall intersections sit near 0.0 and remain strictly isolated.
+                    if other.normal.dot(cur.normal) > 0.35:
+                        return True
+                elif (
+                    is_auto
+                    and other not in visited
+                    and len(other.verts) == 4
+                    and other[bevel_layer] == 0
+                    and other.normal.dot(ref_n) > 0.995
+                ):
+                    visited.add(other)
+                    stack.append(other)
     return False
 
 
@@ -57,6 +85,7 @@ def get_quad_frame(
     bevel_layer=None,
     sheet_layer=None,
     region_layer=None,
+    autocut_layer=None,
 ):
     """
     Compute oriented corners & edges of a quad BMFace in world space.
@@ -149,7 +178,9 @@ def get_quad_frame(
     if not rectify and bevel_layer is not None:
         if face[bevel_layer] in (1, 2, 4):
             rectify = True
-        elif is_adjacent_same_region_planar_bevel(face, bevel_layer, sheet_layer, region_layer):
+        elif is_adjacent_same_region_planar_bevel(
+            face, bevel_layer, sheet_layer, region_layer, autocut_layer=autocut_layer
+        ):
             rectify = True
     if not rectify and len_bottom > 1e-6 and len_top > 1e-6 and len_left > 1e-6 and len_right > 1e-6:
         par_u = (vec_b / len_bottom).dot(vec_t / len_top) > 0.995
