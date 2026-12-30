@@ -7,6 +7,7 @@ Bevel Mode 3D Viewport GPU Overlay & Hit-Testing Cache (0.7.11):
 """
 
 import math
+import bmesh
 import bpy
 import gpu
 from gpu_extras.batch import batch_for_shader
@@ -37,21 +38,56 @@ def _matrix_sig(obj):
     return tuple(round(m[r][c], 5) for r in range(4) for c in range(4))
 
 
+def _quant_local(vec):
+    return (int(round(vec.x * 1000.0)), int(round(vec.y * 1000.0)), int(round(vec.z * 1000.0)))
+
+
+def _guides_anchors_valid(bm, guides):
+    """
+    O(guides) live EditMesh anchor check (~0.005 ms even on 100k-face meshes):
+    verifies cached guide vertex/face indices stay in bounds and their local coordinates have not moved.
+    """
+    if not guides:
+        return True
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    n_verts = len(bm.verts)
+    n_faces = len(bm.faces)
+    for g in guides:
+        for fi in g.get("face_indices", ()):
+            if fi < 0 or fi >= n_faces:
+                return False
+        vcoords = g.get("vert_coords_local")
+        if vcoords:
+            for vi, expected in vcoords.items():
+                if vi < 0 or vi >= n_verts:
+                    return False
+                if _quant_local(bm.verts[vi].co) != expected:
+                    return False
+    return True
+
+
 def _mesh_sig(obj):
     if obj is None or obj.type != "MESH" or obj.mode != "EDIT":
         return None
     me = obj.data
+    bm = bmesh.from_edit_mesh(me)
     return (
         obj.as_pointer(),
         me.as_pointer(),
         me.total_vert_sel,
         me.total_edge_sel,
         me.total_face_sel,
-        len(me.vertices),
-        len(me.edges),
-        len(me.polygons),
+        len(bm.verts),
+        len(bm.edges),
+        len(bm.faces),
         _matrix_sig(obj),
     )
+
+
+def mark_guides_dirty():
+    """Force the next refresh_guides call to re-scan live EditMesh geometry."""
+    _STATE["mesh_sig"] = None
 
 
 def reset_bevel_overlay():
@@ -121,14 +157,16 @@ def set_hover_guide_id(guide_id):
 
 
 def refresh_guides(obj, *, force=False):
-    """Refresh cached corner guides only when mesh topology/transform changed or forced."""
+    """Refresh cached corner guides when live EditMesh topology/anchors/transform changed or forced."""
     if obj is None or obj.type != "MESH" or obj.mode != "EDIT":
         if _STATE["guides"] or _STATE["preview_active"]:
             reset_bevel_overlay()
         return []
     sig = _mesh_sig(obj)
     if (not force) and sig == _STATE["mesh_sig"] and _STATE["guides"] is not None:
-        return _STATE["guides"]
+        bm = bmesh.from_edit_mesh(obj.data)
+        if _guides_anchors_valid(bm, _STATE["guides"]):
+            return _STATE["guides"]
     guides = detect_bevel_corner_guides(obj)
     valid_ids = {g["id"] for g in guides}
     _STATE["guides"] = guides

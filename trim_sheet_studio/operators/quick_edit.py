@@ -78,11 +78,48 @@ def _set_feedback(context, message, error=False):
             context.area.tag_redraw()
 
 
-def _topo_sig(obj):
+_BEVEL_READONLY_OPS = frozenset({
+    "TSS_OT_bevel_guide_hover",
+    "TSS_OT_bevel_guide_click",
+    "TSS_OT_start_bevel",
+    "TSS_OT_cancel_bevel_preview",
+    "TSS_OT_select_bevel",
+    "TSS_OT_quick_mode",
+    "TSS_OT_quick_key",
+})
+
+
+def _topo_sig(obj, targets=None):
     if obj is None or obj.type != "MESH" or obj.mode != "EDIT":
         return None
     me = obj.data
-    return (len(me.vertices), len(me.edges), len(me.polygons))
+    bm = bmesh.from_edit_mesh(me)
+    tgt = targets if targets is not None else get_preview_targets()
+    anchors = ()
+    if tgt:
+        v_idxs = set()
+        if tgt.get("source") == "GUIDES":
+            for g in tgt.get("guides", ()):
+                v_idxs.update(g.get("vert_indices", ()))
+        elif tgt.get("source") == "VERTS":
+            v_idxs.update(tgt.get("vert_indices", ()))
+        elif tgt.get("source") == "EDGES":
+            bm.edges.ensure_lookup_table()
+            n_e = len(bm.edges)
+            for ei in tgt.get("edge_indices", ())[:16]:
+                if 0 <= ei < n_e:
+                    v_idxs.add(bm.edges[ei].verts[0].index)
+                    v_idxs.add(bm.edges[ei].verts[1].index)
+        if v_idxs:
+            bm.verts.ensure_lookup_table()
+            n_v = len(bm.verts)
+            sampled = []
+            for vi in sorted(v_idxs)[:24]:
+                if 0 <= vi < n_v:
+                    co = bm.verts[vi].co
+                    sampled.append((vi, int(round(co.x * 1000.0)), int(round(co.y * 1000.0)), int(round(co.z * 1000.0))))
+            anchors = tuple(sampled)
+    return (obj.as_pointer(), me.as_pointer(), len(bm.verts), len(bm.edges), len(bm.faces), anchors)
 
 
 def _bevel_params(context):
@@ -278,15 +315,22 @@ def _check_translation():
             return .08
         if tool == "trim_bevel":
             obj = ctx.edit_object
+            last = _last(ctx.window_manager)
+            tok = _token(last)
+            op_changed = False
+            if tok != _session.get("bevel_last_op"):
+                _session["bevel_last_op"] = tok
+                if last is not None and last.bl_idname not in _BEVEL_READONLY_OPS:
+                    op_changed = True
             if is_preview_active():
-                if _topo_sig(obj) != _session.get("bevel_preview_topo"):
+                if op_changed or _topo_sig(obj) != _session.get("bevel_preview_topo"):
                     set_preview_state(False)
                     _session["bevel_preview_topo"] = None
                     refresh_guides(obj, force=True)
                     _set_feedback(ctx, "模型已手动修改，已退出预切预览", error=False)
                     area.tag_redraw()
             else:
-                force = bool(_session.pop("bevel_guides_dirty", False))
+                force = bool(_session.pop("bevel_guides_dirty", False) or op_changed)
                 prev_ids = [g["id"] for g in get_cached_guides()]
                 guides = refresh_guides(obj, force=force)
                 if force or [g["id"] for g in guides] != prev_ids:
@@ -350,6 +394,7 @@ class TSS_OT_quick_mode(bpy.types.Operator):
                 tool=self.tool,
                 auto=True,
                 last=_token(last),
+                bevel_last_op=_token(last),
                 bevel_applied=False,
                 bevel_preview_topo=None,
                 bevel_guides_dirty=False,
@@ -458,25 +503,40 @@ class TSS_OT_start_bevel(bpy.types.Operator):
         if is_preview_active():
             _refresh_bevel_preview(context)
             return {"FINISHED"}
-        guides = refresh_guides(obj, force=False)
+        # Always re-scan live EditMesh before starting bevel so stale face indices can never deadlock.
+        # Stable 3D guide IDs automatically preserve valid clicked corners across face index shifts.
+        prev_sel_ids = get_selected_guide_ids()
+        _session["bevel_guides_dirty"] = False
+        _session["bevel_last_op"] = _token(_last(context.window_manager))
+        guides = refresh_guides(obj, force=True)
+        live_sel_ids = get_selected_guide_ids()
+        if prev_sel_ids and not live_sel_ids:
+            msg = "所选转角几何已变化，蓝色虚线已自动刷新，请重新点选"
+            _set_feedback(context, msg, error=True)
+            self.report({"WARNING"}, msg)
+            tag_redraw_all(context)
+            return {"CANCELLED"}
         targets, err = collect_bevel_preview_targets(
             obj,
             guides=guides,
-            selected_guide_ids=get_selected_guide_ids(),
+            selected_guide_ids=live_sel_ids,
         )
         if err or not targets:
             msg = err or "请先点击蓝色转角虚线选圈，或选中要倒角的边/顶点"
             _set_feedback(context, msg, error=True)
             self.report({"WARNING"}, msg)
+            tag_redraw_all(context)
             return {"CANCELLED"}
-        _session["bevel_preview_topo"] = _topo_sig(obj)
+        _session["bevel_preview_topo"] = _topo_sig(obj, targets=targets)
         res = _refresh_bevel_preview(context, targets=targets)
         if not res.get("ok"):
             set_preview_state(False)
             _session["bevel_preview_topo"] = None
+            refresh_guides(obj, force=True)
             msg = res.get("warning") or "无法生成倒角预览"
             _set_feedback(context, msg, error=True)
             self.report({"WARNING"}, msg)
+            tag_redraw_all(context)
             return {"CANCELLED"}
         return {"FINISHED"}
 
@@ -499,7 +559,7 @@ class TSS_OT_confirm_bevel(bpy.types.Operator):
             _session["bevel_preview_topo"] = None
             self.report({"WARNING"}, "没有待执行的倒角预览")
             return {"CANCELLED"}
-        if _session.get("bevel_preview_topo") is not None and _topo_sig(obj) != _session.get("bevel_preview_topo"):
+        if _session.get("bevel_preview_topo") is not None and _topo_sig(obj, targets=targets) != _session.get("bevel_preview_topo"):
             set_preview_state(False)
             _session["bevel_preview_topo"] = None
             refresh_guides(obj, force=True)
@@ -534,13 +594,18 @@ class TSS_OT_confirm_bevel(bpy.types.Operator):
         if not res.get("ok"):
             if captured_now and not _session.get("bevel_applied"):
                 _free_bevel_snapshot()
+            set_preview_state(False)
+            _session["bevel_preview_topo"] = None
+            refresh_guides(obj, force=True)
             msg = res.get("error") or "执行倒角失败"
             _set_feedback(context, msg, error=True)
             self.report({"WARNING"}, msg)
+            tag_redraw_all(context)
             return {"CANCELLED"}
 
         _session["bevel_applied"] = True
         _session["bevel_preview_topo"] = None
+        _session["bevel_last_op"] = _token(_last(context.window_manager))
         context.tool_settings.mesh_select_mode = (False, False, True)
         set_preview_state(False)
         set_selected_guide_ids(set())
@@ -627,6 +692,7 @@ class TSS_OT_cancel_bevel(bpy.types.Operator):
         _free_bevel_snapshot()
         _session["bevel_applied"] = False
         _session["bevel_preview_topo"] = None
+        _session["bevel_last_op"] = _token(_last(context.window_manager))
         set_preview_state(False)
         set_selected_guide_ids(set())
         refresh_guides(obj, force=True)

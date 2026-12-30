@@ -89,6 +89,26 @@ def capture_pre_bevel_state(obj):
 # 2D & 3D Square-Corner + 45-deg Miter Ring Detection
 # ---------------------------------------------------------------------------
 
+def _is_bevel_square_corner(face, pivot, linear):
+    """
+    Square-corner validator for bevel guide detection: preserves strict topology guards
+    (exact 3 coplanar faces at pivot) while allowing up to 0.5% length / ~2.5 deg float jitter
+    so minor Edit-Mode precision drift never silently breaks clickable blue guides.
+    """
+    if sum(face.normal.dot(f.normal) > 0.999 for f in pivot.link_faces) != 3:
+        return False
+    edges = [linear @ (e.verts[0].co - e.verts[1].co) for e in face.edges]
+    width = edges[0].length
+    if width <= 1e-5:
+        return False
+    len_tol = max(1e-4, width * 5e-3)
+    orth_tol = max(1e-4, width * width * 0.03)
+    return (
+        abs(edges[0].dot(edges[1])) <= orth_tol
+        and all(abs(edge.length - width) <= len_tol for edge in edges[1:])
+    )
+
+
 def _find_square_face_spec(face, linear, lock_layer):
     """
     Detect an orthogonal 90-degree strip square corner face on either a 2D sheet (boundary outer edges)
@@ -108,7 +128,7 @@ def _find_square_face_spec(face, linear, lock_layer):
             if other is None or len(other.verts) != 4 or other.hide:
                 return None
             dot = other.normal.dot(face.normal)
-            if dot > 0.9995:
+            if dot > 0.999:
                 interior.append((e, other))
             elif abs(dot) < 0.08:
                 outer.append((e, other))
@@ -133,7 +153,7 @@ def _find_square_face_spec(face, linear, lock_layer):
     v_in = next((v for v in e_a.verts if v in e_b.verts), None)
     if v_in is None:
         return None
-    if not _is_square_corner(face, v_in, linear):
+    if not (_is_square_corner(face, v_in, linear) or _is_bevel_square_corner(face, v_in, linear)):
         return None
 
     o_e0, o_w0 = outer[0]
@@ -149,8 +169,8 @@ def _find_square_face_spec(face, linear, lock_layer):
     if v_b_out not in (o_e0.verts[0], o_e0.verts[1], o_e1.verts[0], o_e1.verts[1]):
         return None
     # Coplanar face count at outer joints must be exactly 2 (square + bar) so grid corners are excluded
-    copl_a = sum(1 for lf in v_a_out.link_faces if not lf.hide and lf.normal.dot(face.normal) > 0.9995)
-    copl_b = sum(1 for lf in v_b_out.link_faces if not lf.hide and lf.normal.dot(face.normal) > 0.9995)
+    copl_a = sum(1 for lf in v_a_out.link_faces if not lf.hide and lf.normal.dot(face.normal) > 0.999)
+    copl_b = sum(1 for lf in v_b_out.link_faces if not lf.hide and lf.normal.dot(face.normal) > 0.999)
     if copl_a != 2 or copl_b != 2:
         return None
 
@@ -217,7 +237,7 @@ def _find_perp_edge_from_vert(vert, ref_normal, linear, *, prefer_faces=None, ma
 
 
 def _build_3d_square_spec(top_spec, square_by_face, mw, linear, lock_layer):
-    """Upgrade a solidified square face spec into a full 3D corner spec (closed or open back)."""
+    """Upgrade a solidified square face spec into a full 3D corner spec (closed or open back, equal or split thickness)."""
     f_top = top_spec["face"]
     n_top = metric_face_normal(f_top, mw)
     ow_a, ow_b = top_spec["ow_a"], top_spec["ow_b"]
@@ -232,16 +252,26 @@ def _build_3d_square_spec(top_spec, square_by_face, mw, linear, lock_layer):
         return None
     out_dir_n = out_dir / out_len
 
-    # Find matching inner thickness edge leaving v_in in the same direction
+    # Find matching inner thickness edge leaving v_in in the same direction (supports unequal inner/outer thickness)
     e_in_v = None
+    best_in_score = -1.0
     for e in top_spec["v_in"].link_edges:
         if e.hide or (lock_layer is not None and e[lock_layer]):
             continue
         vec = linear @ (e.other_vert(top_spec["v_in"]).co - top_spec["v_in"].co)
         elen = vec.length
-        if elen > 1e-5 and (vec / elen).dot(out_dir_n) > 0.92 and abs(elen - out_len) <= max(1e-3, 0.25 * out_len):
+        if elen <= 1e-5:
+            continue
+        align = (vec / elen).dot(out_dir_n)
+        if align <= 0.92:
+            continue
+        # Prefer contiguous wall-junction edges whose length is closest to outer thickness
+        wall_bonus = 2.0 if len(e.link_faces) == 2 else 0.0
+        ratio_penalty = abs(elen - out_len) / max(out_len, elen, 1e-5)
+        score = wall_bonus + align - 0.1 * ratio_penalty
+        if score > best_in_score:
+            best_in_score = score
             e_in_v = e
-            break
     if e_in_v is None:
         return None
     v_in_b = e_in_v.other_vert(top_spec["v_in"])
@@ -250,15 +280,54 @@ def _build_3d_square_spec(top_spec, square_by_face, mw, linear, lock_layer):
     e_va = _find_perp_edge_from_vert(top_spec["v_a_out"], n_top, linear, prefer_faces={ow_a})
     e_vb = _find_perp_edge_from_vert(top_spec["v_b_out"], n_top, linear, prefer_faces={ow_b})
 
-    # Optional opposite (bottom) square face if solidified with closed back
+    # Optional opposite (bottom) square face if solidified with closed back (handles both equal and split thickness)
     bot_spec = None
     for cand_f in v_out_b.link_faces:
         if cand_f == f_top or cand_f.hide or cand_f not in square_by_face:
             continue
         cs = square_by_face[cand_f]
-        if cs["v_out"] == v_out_b and cs["v_in"] == v_in_b and metric_face_normal(cand_f, mw).dot(n_top) < -0.995:
+        if cs["v_out"] == v_out_b and cs["v_in"] == v_in_b and metric_face_normal(cand_f, mw).dot(n_top) < -0.99:
             bot_spec = cs
             break
+
+    if bot_spec is None and e_va is not None and e_vb is not None:
+        v_a_out_b = e_va.other_vert(top_spec["v_a_out"])
+        v_b_out_b = e_vb.other_vert(top_spec["v_b_out"])
+        target_verts = {v_in_b, v_out_b, v_a_out_b, v_b_out_b}
+        if len(target_verts) == 4:
+            for cand_f in v_out_b.link_faces:
+                if cand_f == f_top or cand_f.hide or len(cand_f.verts) != 4:
+                    continue
+                if set(cand_f.verts) != target_verts:
+                    continue
+                if metric_face_normal(cand_f, mw).dot(n_top) >= -0.35:
+                    continue
+                b_ea = next((e for e in cand_f.edges if set(e.verts) == {v_in_b, v_a_out_b}), None)
+                b_eb = next((e for e in cand_f.edges if set(e.verts) == {v_in_b, v_b_out_b}), None)
+                if b_ea is None or b_eb is None:
+                    continue
+                if lock_layer is not None and (b_ea[lock_layer] or b_eb[lock_layer]):
+                    continue
+                b_bar_a = next((lf for lf in b_ea.link_faces if lf != cand_f and not lf.hide and len(lf.verts) == 4), None)
+                b_bar_b = next((lf for lf in b_eb.link_faces if lf != cand_f and not lf.hide and len(lf.verts) == 4), None)
+                if b_bar_a is not None and b_bar_b is not None and b_bar_a != b_bar_b:
+                    bot_spec = {
+                        "face": cand_f,
+                        "bar_a": b_bar_a,
+                        "bar_b": b_bar_b,
+                        "e_a": b_ea,
+                        "e_b": b_eb,
+                        "v_in": v_in_b,
+                        "v_out": v_out_b,
+                        "v_a_out": v_a_out_b,
+                        "v_b_out": v_b_out_b,
+                        "oe_a": None,
+                        "oe_b": None,
+                        "ow_a": ow_a,
+                        "ow_b": ow_b,
+                        "is_solid": True,
+                    }
+                    break
 
     return {
         "kind": "SQUARE_3D",
@@ -359,6 +428,7 @@ def detect_bevel_corner_guides(obj):
             used_squares.add(f)
             v_in, v_out = spec["v_in"], spec["v_out"]
             p0, p1 = mw @ v_in.co, mw @ v_out.co
+            v_list = [v_in, v_out]
             guides.append({
                 "id": _stable_guide_id("SQUARE_2D", (v_in.co, v_out.co)),
                 "kind": "SQUARE_2D",
@@ -366,6 +436,7 @@ def detect_bevel_corner_guides(obj):
                 "face_indices": [f.index],
                 "edge_indices": [],
                 "vert_indices": [v_in.index, v_out.index],
+                "vert_coords_local": {v.index: _quant_pt(v.co, 1000.0) for v in v_list},
                 "center_world": 0.5 * (p0 + p1),
             })
             continue
@@ -374,10 +445,12 @@ def detect_bevel_corner_guides(obj):
         if s3d is None:
             continue
         used_squares.add(f)
+        # Keep the verified primary top face index first (critical for split-thickness closed backs)
         face_idxs = [f.index]
         if s3d["bot"] is not None:
             used_squares.add(s3d["bot"]["face"])
-            face_idxs.append(s3d["bot"]["face"].index)
+            if s3d["bot"]["face"].index != f.index:
+                face_idxs.append(s3d["bot"]["face"].index)
 
         p_it = mw @ s3d["v_in_t"].co
         p_ot = mw @ s3d["v_out_t"].co
@@ -388,14 +461,15 @@ def detect_bevel_corner_guides(obj):
             segs.append((p_ob, p_ib))
         segs.append((p_ib, p_it))
         edge_idxs = [s3d["e_out_v"].index, s3d["e_in_v"].index]
-        vert_idxs = [s3d["v_in_t"].index, s3d["v_out_t"].index, s3d["v_out_b"].index, s3d["v_in_b"].index]
+        v_list = [s3d["v_in_t"], s3d["v_out_t"], s3d["v_out_b"], s3d["v_in_b"]]
         guides.append({
             "id": _stable_guide_id("SQUARE_3D", (s3d["v_in_t"].co, s3d["v_out_t"].co, s3d["v_out_b"].co, s3d["v_in_b"].co)),
             "kind": "SQUARE_3D",
             "segments_world": segs,
-            "face_indices": sorted(face_idxs),
+            "face_indices": face_idxs,
             "edge_indices": sorted(edge_idxs),
-            "vert_indices": sorted(set(vert_idxs)),
+            "vert_indices": sorted({v.index for v in v_list}),
+            "vert_coords_local": {v.index: _quant_pt(v.co, 1000.0) for v in v_list},
             "center_world": 0.25 * (p_it + p_ot + p_ob + p_ib),
         })
 
@@ -414,7 +488,7 @@ def detect_bevel_corner_guides(obj):
         ev0 = _find_perp_edge_from_vert(v0, n_cap, linear)
         ev1 = _find_perp_edge_from_vert(v1, n_cap, linear)
 
-        # Verify ev0 and ev1 go in the same thickness direction with matching length
+        # Verify ev0 and ev1 go in the same thickness direction (supports equal or split inner/outer thickness)
         is_3d_ring = False
         if ev0 is not None and ev1 is not None and ev0 != ev1:
             if (lock_layer is None or (not ev0[lock_layer] and not ev1[lock_layer])):
@@ -422,9 +496,8 @@ def detect_bevel_corner_guides(obj):
                 vb1 = ev1.other_vert(v1)
                 d0 = linear @ (vb0.co - v0.co)
                 d1 = linear @ (vb1.co - v1.co)
-                if d0.length > 1e-5 and d1.length > 1e-5:
-                    if d0.normalized().dot(d1.normalized()) > 0.92 and abs(d0.length - d1.length) <= max(1e-3, 0.25 * max(d0.length, d1.length)):
-                        is_3d_ring = True
+                if d0.length > 1e-5 and d1.length > 1e-5 and d0.normalized().dot(d1.normalized()) > 0.92:
+                    is_3d_ring = True
 
         if is_3d_ring:
             vb0 = ev0.other_vert(v0)
@@ -432,35 +505,40 @@ def detect_bevel_corner_guides(obj):
             e_bot = bm.edges.get((vb0, vb1))
             used_miters.add(e)
             ring_edges = [e, ev1]
-            if e_bot is not None and e_bot in miter_edges:
+            has_bot = e_bot is not None and (e_bot in miter_edges or (e_bot.is_contiguous and len(e_bot.link_faces) == 2))
+            if has_bot:
                 used_miters.add(e_bot)
                 ring_edges.append(e_bot)
             ring_edges.append(ev0)
 
             p0, p1, pb1, pb0 = mw @ v0.co, mw @ v1.co, mw @ vb1.co, mw @ vb0.co
             segs = [(p0, p1), (p1, pb1)]
-            if e_bot is not None and e_bot in miter_edges:
+            if has_bot:
                 segs.append((pb1, pb0))
             segs.append((pb0, p0))
+            v_list = [v0, v1, vb0, vb1]
             guides.append({
                 "id": _stable_guide_id("MITER_3D", (v0.co, v1.co, vb1.co, vb0.co)),
                 "kind": "MITER_3D",
                 "segments_world": segs,
                 "face_indices": [],
                 "edge_indices": sorted({re.index for re in ring_edges}),
-                "vert_indices": sorted({v0.index, v1.index, vb0.index, vb1.index}),
+                "vert_indices": sorted({v.index for v in v_list}),
+                "vert_coords_local": {v.index: _quant_pt(v.co, 1000.0) for v in v_list},
                 "center_world": 0.25 * (p0 + p1 + pb1 + pb0),
             })
         else:
             used_miters.add(e)
             p0, p1 = mw @ v0.co, mw @ v1.co
+            v_list = [v0, v1]
             guides.append({
                 "id": _stable_guide_id("MITER_2D", (v0.co, v1.co)),
                 "kind": "MITER_2D",
                 "segments_world": [(p0, p1)],
                 "face_indices": [],
                 "edge_indices": [e.index],
-                "vert_indices": sorted({v0.index, v1.index}),
+                "vert_indices": sorted({v.index for v in v_list}),
+                "vert_coords_local": {v.index: _quant_pt(v.co, 1000.0) for v in v_list},
                 "center_world": 0.5 * (p0 + p1),
             })
 
@@ -846,12 +924,16 @@ def _extract_local_sub_bmesh(src_bm, seed_vert_indices, max_full_copy_faces=1500
     Extract a fast 2-ring local sub-BMesh around `seed_vert_indices` so preview updates stay <1ms
     even on dense 100k-face meshes. Returns `(sub_bm, vert_map_orig_to_sub, edge_map, face_map)`.
     """
+    src_bm.verts.index_update()
+    src_bm.edges.index_update()
+    src_bm.faces.index_update()
     src_bm.verts.ensure_lookup_table()
     src_bm.edges.ensure_lookup_table()
     src_bm.faces.ensure_lookup_table()
 
     if len(src_bm.faces) <= max_full_copy_faces:
         sub = src_bm.copy()
+        sub.normal_update()
         sub.verts.ensure_lookup_table()
         sub.edges.ensure_lookup_table()
         sub.faces.ensure_lookup_table()
@@ -889,6 +971,7 @@ def _extract_local_sub_bmesh(src_bm, seed_vert_indices, max_full_copy_faces=1500
             continue
         nf.material_index = f.material_index
         nf.smooth = f.smooth
+        nf.hide = f.hide
         for key in (*ALL_FACE_INT_ATTRS, *ALL_FACE_FLOAT_ATTRS):
             sl = src_layers.get(key)
             if sl is not None:
@@ -1531,19 +1614,21 @@ def _apply_bevel_targets_in_bm(bm, targets, params, v_map, e_map, f_map, mw, mw_
                 [(ed.verts[0], ed.verts[1]) for ed in ring_edges],
             ))
         elif kind == "SQUARE_2D":
-            f0 = f_map.get(g["face_indices"][0]) if g["face_indices"] else None
-            if f0 is None or not f0.is_valid:
-                continue
-            sp = _find_square_face_spec(f0, linear, lock_layer)
-            if sp is not None and not sp["is_solid"]:
-                ed = _convert_2d_square_in_bm(bm, sp, layers)
-                if ed is not None and ed.is_valid:
-                    converted += 1
-                    pair = (ed.verts[0], ed.verts[1])
-                    corner_entries.append((pair, [pair]))
+            for fi in g.get("face_indices", ()):
+                f0 = f_map.get(fi)
+                if f0 is None or not f0.is_valid:
+                    continue
+                sp = _find_square_face_spec(f0, linear, lock_layer)
+                if sp is not None and not sp["is_solid"]:
+                    ed = _convert_2d_square_in_bm(bm, sp, layers)
+                    if ed is not None and ed.is_valid:
+                        converted += 1
+                        pair = (ed.verts[0], ed.verts[1])
+                        corner_entries.append((pair, [pair]))
+                        break
         elif kind == "SQUARE_3D":
-            f0 = f_map.get(g["face_indices"][0]) if g["face_indices"] else None
-            if f0 is None or not f0.is_valid:
+            cand_faces = [f_map[fi] for fi in g.get("face_indices", ()) if fi in f_map and f_map[fi].is_valid]
+            if not cand_faces:
                 continue
             live_sq = {}
             for lf in bm.faces:
@@ -1551,18 +1636,20 @@ def _apply_bevel_targets_in_bm(bm, targets, params, v_map, e_map, f_map, mw, mw_
                     sp_c = _find_square_face_spec(lf, linear, lock_layer)
                     if sp_c is not None:
                         live_sq[lf] = sp_c
-            sp0 = live_sq.get(f0)
-            if sp0 is not None and sp0["is_solid"]:
-                s3d = _build_3d_square_spec(sp0, live_sq, mw, linear, lock_layer)
-                if s3d is not None:
-                    ring_eds = _convert_3d_square_in_bm(bm, s3d, layers)
-                    if ring_eds:
-                        converted += 1
-                        top_e = ring_eds[0]
-                        corner_entries.append((
-                            (top_e.verts[0], top_e.verts[1]),
-                            [(ed.verts[0], ed.verts[1]) for ed in ring_eds if ed.is_valid],
-                        ))
+            for f0 in cand_faces:
+                sp0 = live_sq.get(f0)
+                if sp0 is not None and sp0["is_solid"]:
+                    s3d = _build_3d_square_spec(sp0, live_sq, mw, linear, lock_layer)
+                    if s3d is not None:
+                        ring_eds = _convert_3d_square_in_bm(bm, s3d, layers)
+                        if ring_eds:
+                            converted += 1
+                            top_e = ring_eds[0]
+                            corner_entries.append((
+                                (top_e.verts[0], top_e.verts[1]),
+                                [(ed.verts[0], ed.verts[1]) for ed in ring_eds if ed.is_valid],
+                            ))
+                            break
 
     if not corner_entries:
         return [], converted, [], "所选转角已发生变化，请重新点选蓝色虚线"
@@ -2214,6 +2301,10 @@ def execute_bevel_with_params(
         return {"ok": False, "error": "倒角宽度过小，请调大宽度后再执行"}
 
     bm = bmesh.from_edit_mesh(obj.data)
+    bm.normal_update()
+    bm.verts.index_update()
+    bm.edges.index_update()
+    bm.faces.index_update()
     bm.verts.ensure_lookup_table()
     bm.edges.ensure_lookup_table()
     bm.faces.ensure_lookup_table()
