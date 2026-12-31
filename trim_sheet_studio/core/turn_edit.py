@@ -24,8 +24,10 @@ def inspect_tip(obj):
         return None
     bm = bmesh.from_edit_mesh(obj.data)
     tip = bm.select_history.active
-    if not isinstance(tip, bmesh.types.BMEdge) or not tip.is_boundary or not tip.select:
-        return None
+    if not isinstance(tip, bmesh.types.BMEdge) or not tip.is_boundary or not tip.select or tip.hide:
+        tip = next((e for e in bm.edges if e.select and not e.hide and e.is_boundary), None)
+        if tip is None:
+            return None
     cut = bm.edges.layers.int.get(ATTR_EDGE_AUTOCUT)
     linear = metric_matrix(obj).to_3x3()
     a, b = tip.verts
@@ -71,8 +73,9 @@ def _terminal_run(bm, layers, linear):
     base, c, d = _find_opposite_edge_oriented(face, edge, a, b)
     step = linear @ (a.co - c.co)
     span = linear @ (b.co - a.co)
-    if (step.length < 1e-5 or span.length < 1e-5 or abs(step.normalized().dot(span)) > 1e-5
-            or (linear @ (b.co - d.co) - step).length > 1e-5
+    ortho_tol = max(1e-4, span.length * 1e-4)
+    if (step.length < 1e-5 or span.length < 1e-5 or abs(step.normalized().dot(span)) > ortho_tol
+            or (linear @ (b.co - d.co) - step).length > ortho_tol
             or any(not e.is_boundary for e in face.edges if e != base)):
         raise ValueError("末端已倾斜或退化，请沿条带轴向移动")
     return edge, face, base, step, span.length
@@ -109,7 +112,9 @@ def _join_if_reached(bm, layers, mw, edge, face, base, step, width):
         return None
     tolerance = min(.001, width * .01)
     delta = step.length - closure["gap"]
-    if delta < -tolerance or delta > width + tolerance:
+    # Match F9 AUTO closure: once the dragged end reaches or crosses past the
+    # starting strip, clamp back to the inset corner and weld seamlessly.
+    if delta < -tolerance:
         return None
     path = closure["path"]
     if any(f.material_index != face.material_index or any(f[layers[key]] != face[layers[key]]

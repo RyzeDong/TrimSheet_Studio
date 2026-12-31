@@ -235,28 +235,43 @@ def _token(op):
     return (op.bl_idname, op.as_pointer()) if op else None
 
 
-def _remember_undo(*_):
-    if _session:
-        last = _last(bpy.context.window_manager)
-        _session["last"] = _token(last)
-        _session["skip_history"] = True
-        if _session.get("tool") == "trim_bevel":
-            if is_preview_active():
-                set_preview_state(False)
-                _session["bevel_preview_topo"] = None
-            _session["bevel_guides_dirty"] = True
+def _translate_sig(op):
+    if not op or op.bl_idname != "TRANSFORM_OT_translate":
+        return None
+    props = getattr(op, "properties", None)
+    val = getattr(props, "value", None)
+    if val is None:
+        return None
+    try:
+        return tuple(round(float(c), 6) for c in val)
+    except (TypeError, ValueError):
+        return None
 
 
-def _remember_redo(*_):
-    if _session:
-        last = _last(bpy.context.window_manager)
-        _session["last"] = _token(last)
-        _session["skip_history"] = True
-        if _session.get("tool") == "trim_bevel":
-            if is_preview_active():
-                set_preview_state(False)
-                _session["bevel_preview_topo"] = None
-            _session["bevel_guides_dirty"] = True
+def _remember_history(*_):
+    if not _session:
+        return
+    last = _last(bpy.context.window_manager)
+    tok = _token(last)
+    tsig = _translate_sig(last)
+    # During Blender F9 Move redo (ED_undo_operator_repeat), undo_post fires
+    # while the same translate operator already holds the edited translation vector.
+    if not (tok == _session.get("last") and tsig is not None and tsig != _session.get("last_tsig")):
+        _session["last"] = tok
+        _session["last_tsig"] = tsig
+    if _session.get("tool") == "trim_bevel":
+        if is_preview_active():
+            set_preview_state(False)
+            _session["bevel_preview_topo"] = None
+        _session["bevel_guides_dirty"] = True
+
+
+def _remember_undo(*args):
+    _remember_history(*args)
+
+
+def _remember_redo(*args):
+    _remember_history(*args)
 
 
 def _move_tool(name):
@@ -338,23 +353,31 @@ def _check_translation():
             return .12 if _session else None
         last = _last(ctx.window_manager)
         token = _token(last)
-        if _session.pop("skip_history", False):
+        tsig = _translate_sig(last)
+        if token != _session.get("last") or (tsig is not None and tsig != _session.get("last_tsig")):
             _session["last"] = token
-        if token != _session["last"]:
-            _session["last"] = token
+            _session["last_tsig"] = tsig
+            if (token, tsig) != _session.get("suppressed_translate"):
+                _session["suppressed_translate"] = None
             if last and last.bl_idname == "TRANSFORM_OT_translate":
                 info = inspect_tip(ctx.edit_object)
                 if info:
                     ctx.window_manager.tss_end_length = info[0]
-                    if info[1] and _session["auto"]:
-                        bpy.ops.tss.finish_turn_move("EXEC_DEFAULT", True)
+                    if (info[1] and _session["auto"]
+                            and (token, tsig) != _session.get("suppressed_translate")):
+                        if bpy.ops.tss.finish_turn_move("EXEC_DEFAULT", True) == {"FINISHED"}:
+                            _session["suppressed_translate"] = (token, tsig)
+                            after = _last(ctx.window_manager)
+                            _session["last"] = _token(after)
+                            _session["last_tsig"] = _translate_sig(after)
     return .10 if _session else None
 
 
 def record_turn(context, operator, result):
     if active_tool(context) == "strip_turn":
-        _session["auto"] = (not result["closed"] and operator.closure_mode != "OPEN"
+        _session["auto"] = (operator.closure_mode != "OPEN"
                             and operator.turn_style == "SQUARE_CORNER" and operator.corner_placement == "INSET")
+        _session["suppressed_translate"] = None
         context.window_manager.tss_end_length = result["outer_length_m"]
 
 
@@ -394,6 +417,8 @@ class TSS_OT_quick_mode(bpy.types.Operator):
                 tool=self.tool,
                 auto=True,
                 last=_token(last),
+                last_tsig=_translate_sig(last),
+                suppressed_translate=None,
                 bevel_last_op=_token(last),
                 bevel_applied=False,
                 bevel_preview_topo=None,

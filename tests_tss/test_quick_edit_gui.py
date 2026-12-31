@@ -123,6 +123,17 @@ def scenario():
     assert bpy.ops.ed.redo() == {"FINISHED"}
     yield
     assert len(bmesh.from_edit_mesh(ctx.object.data).faces) == 8
+    # Undo back to pre-close tip and overshoot well past the start strip (delta >> width): must clamp & weld
+    assert bpy.ops.ed.undo() == {"FINISHED"}
+    assert bpy.ops.ed.undo() == {"FINISHED"}
+    yield
+    for key in ("G", "Y", "THREE", "RET"):
+        event(key)
+    yield
+    status()
+    bm = bmesh.from_edit_mesh(mesh)
+    assert len(bm.faces) == 8 and bm.select_history.active.is_contiguous, "Overshoot drag must auto-weld"
+    assert abs(ctx.window_manager.tss_end_length - 3.0) < 1e-4
     event("ESC")
     yield
     assert not active_tool(ctx)

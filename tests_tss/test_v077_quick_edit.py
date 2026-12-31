@@ -154,6 +154,119 @@ class QuickEdit(unittest.TestCase):
         self.assertEqual(geometry(), before)
         self.assertTrue(selected(bm).is_boundary)
 
+    def test_drag_overshoot_and_multistep_clamps_and_welds(self):
+        self.start("CONTINUOUS")
+        self.turn(5)
+        self.turn(12)
+        self.assertTrue(self.turn(5))
+        self.check_closed()
+        reference = geometry()
+
+        # Single overshoot drag well past the starting strip (delta >> width)
+        self.start("CONTINUOUS")
+        self.turn(1)
+        move(y=-4)
+        self.turn(1)
+        move(x=-11)
+        self.turn(1)
+        move(y=5.5)
+        info = inspect_tip(self.obj)
+        self.assertIsNotNone(info)
+        self.assertTrue(info[1])
+        self.assertAlmostEqual(self.finish(), 5.0, places=5)
+        self.check_closed()
+        self.assertEqual(geometry(), reference)
+        for _ in range(2):
+            self.sync()
+            self.assertEqual(geometry(), reference)
+
+        # Two-step drag: first short (does not weld), second crosses past start strip (clamps & welds)
+        self.start("CONTINUOUS")
+        self.turn(1)
+        move(y=-4)
+        self.turn(1)
+        move(x=-11)
+        self.turn(1)
+        move(y=2.5)
+        self.assertIs(self.finish(), False)
+        move(y=2.5)
+        self.assertAlmostEqual(self.finish(), 5.0, places=5)
+        self.check_closed()
+        self.assertEqual(geometry(), reference)
+
+    def test_inspect_tip_without_select_history_and_vertex_mode(self):
+        self.start()
+        self.turn(5)
+        self.turn(12)
+        self.turn(1)
+        move(y=4.8)
+
+        # Cleared select_history (e.g. box-select or post-sync)
+        bm = live()
+        bm.select_history.clear()
+        bmesh.update_edit_mesh(self.obj.data)
+        info = inspect_tip(self.obj)
+        self.assertIsNotNone(info)
+        self.assertTrue(info[1])
+
+        # Vertex select mode where active history item is a BMVert, not BMEdge
+        bpy.ops.mesh.select_mode(type="VERT")
+        bm = live()
+        tip = next(e for e in bm.edges if e.select)
+        bm.select_history.clear()
+        bm.select_history.add(tip.verts[0])
+        bmesh.update_edit_mesh(self.obj.data)
+        info_v = inspect_tip(self.obj)
+        self.assertIsNotNone(info_v)
+        self.assertTrue(info_v[1])
+        self.assertAlmostEqual(self.finish(), 5.0, places=5)
+        self.check_closed()
+
+    def test_translate_f9_redo_history_tracking(self):
+        from trim_sheet_studio.operators import quick_edit
+
+        class _DummyProps:
+            def __init__(self, val):
+                self.value = val
+
+        class _DummyOp:
+            bl_idname = "TRANSFORM_OT_translate"
+
+            def __init__(self, ptr, val):
+                self._ptr = ptr
+                self.properties = _DummyProps(val)
+
+            def as_pointer(self):
+                return self._ptr
+
+        op_drag = _DummyOp(1001, (0.0, 5.0, 0.0))
+        old_session = dict(quick_edit._session)
+        old_last = quick_edit._last
+        try:
+            quick_edit._session.clear()
+            quick_edit._session.update(
+                tool="strip_turn",
+                last=quick_edit._token(op_drag),
+                last_tsig=quick_edit._translate_sig(op_drag),
+            )
+            # Simulate F9 Move panel edit: same operator pointer, edited vector during undo_post
+            op_drag.properties.value = (0.0, 6.0, 0.0)
+            quick_edit._last = lambda _wm: op_drag
+            quick_edit._remember_undo()
+            # Must NOT swallow the new vector as already processed
+            self.assertEqual(quick_edit._session["last_tsig"], (0.0, 5.0, 0.0))
+
+            # Simulate plain Ctrl+Z back to an earlier translate operator (different pointer)
+            op_prev = _DummyOp(999, (0.0, 2.0, 0.0))
+            quick_edit._last = lambda _wm: op_prev
+            quick_edit._remember_undo()
+            self.assertEqual(quick_edit._session["last"], ("TRANSFORM_OT_translate", 999))
+            self.assertEqual(quick_edit._session["last_tsig"], (0.0, 2.0, 0.0))
+        finally:
+            quick_edit._last = old_last
+            quick_edit._session.clear()
+            quick_edit._session.update(old_session)
+
 
 if __name__ == "__main__":
     unittest.main(argv=[__file__], verbosity=2)

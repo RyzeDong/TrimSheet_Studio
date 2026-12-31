@@ -225,9 +225,10 @@ class TSS_PT_modeling_3d(bpy.types.Panel):
         grid.scale_y = 1.25
         for key, label, hint, icon in TOOLS:
             grid.operator("tss.quick_mode", text=label, icon=icon, depress=key == tool).tool = key
-        row_path = ui.row(align=True)
+        row_path = ui.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
         row_path.scale_y = 1.1
         row_path.operator("tss.path_strip", text="路径条带", icon="OUTLINER_OB_CURVE")
+        row_path.label(text="")
 
 
 def _message_lines(message, width):
