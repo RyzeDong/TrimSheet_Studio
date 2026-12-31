@@ -69,6 +69,7 @@ from .uv_mapper import (
     map_non_quad_face_uv,
     map_spatial_polygon_face_uv,
 )
+from .circle_uv import CircleSync, sync_circular_disc_islands, sync_circular_ring_islands
 from .solid_rim import adopt_legacy_rims
 from .transaction import metric_matrix, has_active_links
 
@@ -2712,53 +2713,20 @@ def stage_sync(
                 report["mapped_faces"] += 1
 
     if valid_ring_targets or valid_disc_targets:
-        from .circle_modeling import sync_circular_disc_islands, sync_circular_ring_islands
-
+        sync = CircleSync(
+            bm=bm, layers=layers, layout=layout, sheets=sheets, region_maps=region_maps,
+            mw=mw, channels=channels, fallback=uv, uv_name=uv_layer_name,
+            prefer_bindings=prefer_bindings, keep_uv_in_01=keep_uv_in_01, report=report,
+        )
         if valid_ring_targets:
-            ring_rep = {"added_cuts": 0, "removed_cuts": 0, "warnings": report["warnings"]}
             ring_mapped, ring_cuts = sync_circular_ring_islands(
-                obj,
-                bm,
-                valid_ring_targets,
-                layers,
-                layout,
-                sheets,
-                region_maps,
-                mw,
-                channels,
-                uv,
-                uv_layer_name,
-                prefer_bindings,
-                repeat_mode=repeat_mode,
-                strip_scale_mode=strip_scale_mode,
-                keep_uv_in_01=keep_uv_in_01,
-                dissolve=dissolve,
-                allow_cuts=allow_cuts,
-                report=ring_rep,
+                sync, valid_ring_targets, repeat_mode=repeat_mode, strip_scale_mode=strip_scale_mode,
+                dissolve=dissolve, allow_cuts=allow_cuts,
             )
             report["mapped_faces"] += ring_mapped
-            report["new_cut_edges"] += int(ring_rep.get("added_cuts", 0))
-            report["dissolved_old_cuts"] += int(ring_rep.get("removed_cuts", 0))
             edges.update(e for e in ring_cuts if e.is_valid)
-
         if valid_disc_targets:
-            disc_mapped = sync_circular_disc_islands(
-                obj,
-                bm,
-                valid_disc_targets,
-                layers,
-                layout,
-                sheets,
-                region_maps,
-                mw,
-                channels,
-                uv,
-                uv_layer_name,
-                prefer_bindings,
-                keep_uv_in_01=keep_uv_in_01,
-                report=report,
-            )
-            report["mapped_faces"] += disc_mapped
+            report["mapped_faces"] += sync_circular_disc_islands(sync, valid_disc_targets)
 
     report["segments"] = [tuple(obj.matrix_world @ v.co for v in e.verts) for e in edges]
     if tip_pair and all(v.is_valid for v in tip_pair):

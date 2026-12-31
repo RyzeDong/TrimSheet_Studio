@@ -108,9 +108,7 @@ def compute_circular_ring_recipe(
         per = float(period_m)
         min_circ = 2.0 * math.pi * min_mid_r
         raw_circ = 2.0 * math.pi * mid_r
-        repeats = max(1, int(round(raw_circ / per)))
-        while repeats * per < min_circ - 1e-6:
-            repeats += 1
+        repeats = max(1, round(raw_circ / per), math.ceil((min_circ - 1e-6) / per))
         mid_r = (repeats * per) / (2.0 * math.pi)
 
     inner_r = mid_r - 0.5 * width
@@ -122,11 +120,11 @@ def compute_circular_ring_recipe(
     n_ring = segs if closed else segs + 1
     verts_2d = []
     for i in range(n_ring):
-        t = (i / float(segs)) if closed else (i / float(segs))
+        t = i / float(segs)
         theta = start_angle_rad + angle_rad * t
         verts_2d.append((inner_r * math.cos(theta), inner_r * math.sin(theta)))
     for i in range(n_ring):
-        t = (i / float(segs)) if closed else (i / float(segs))
+        t = i / float(segs)
         theta = start_angle_rad + angle_rad * t
         verts_2d.append((outer_r * math.cos(theta), outer_r * math.sin(theta)))
 
@@ -137,12 +135,6 @@ def compute_circular_ring_recipe(
         j_in = j
         i_out = n_ring + i
         j_out = n_ring + j
-        # Counter-clockwise (+Z normal): (i_out, j_out, j_in, i_in) or (i_in, i_out, j_out, j_in)
-        # Check cross product of (i_out - i_in) x (j_out - i_out):
-        # radial (+r) x tangent (+theta) = +Z!
-        # Wait: (i_in -> i_out) is +r, (i_out -> j_out) is +theta => cross = +Z!
-        # Let's check vertex order: (i_in, i_out, j_out, j_in) -> edges: +r, +theta, -r, -theta => +Z normal!
-        # And tangent runs from (i_in, i_out) -> (j_in, j_out) along +theta!
         if flip_normal:
             faces.append((i_in, j_in, j_out, i_out))
         else:

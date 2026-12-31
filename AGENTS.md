@@ -19,6 +19,9 @@ TrimSheet_Studio/
 │   │   ├── gap_solver.py            # 纯 Python：空白矩形求解与磁吸对齐
 │   │   ├── period_math.py           # 纯 Python：周期取样、零漂移锚定与斜接断点计算
 │   │   ├── trim_modeling_math.py    # 纯 Python：快速转折、弦长圆管展开、内外边界环分类与框体配方
+│   │   ├── circle_math.py        # 纯 Python 圆环、圆片与拟合数学
+│   │   ├── circle_uv.py          # 连通面岛解析、径向切线与圆形 UV 同步，不依赖建模入口
+│   │   ├── circle_modeling.py    # 圆形建模及环圆匹配
 │   │   ├── calibration.py           # 纯 Python + NumPy：标定贴图绘制
 │   │   ├── quad_slicer.py           # 底层四边面环带切分、Follow Strip、闭合圆管环带与安全拆线
 │   │   ├── slice_engine.py          # 高层切分/同步协调器（重导出 quad_slicer）
@@ -31,7 +34,7 @@ TrimSheet_Studio/
 │   │   └── ...                      # placement, layout_service, health_checker 等
 │   ├── viewport/                    # 3D/UV/底图叠加绘制（dock_layout 负责纯几何布局）
 │   ├── operators/                   # Blender Operators（含 Ctrl+Z 撤销栈保护与 Redo Panel 浮窗）
-│   ├── ui/                          # 3D 主面板、极简 4 按钮快速建模子面板（停靠图下方）与 UV 面板
+│   ├── ui/                          # 3D 主面板、3×2 六按钮快速建模子面板（停靠图下方）与 UV 面板
 │   ├── ai_bridge/                   # 17 个纯 JSON API（api.py ↔ mcp_tools.json 双向同步）
 │   └── registration.py              # 集中注册、快捷键、@persistent load_pre 与 policy 钩子
 ├── tests_tss/                       # 纯 Python 单元测试 + Blender 自动化回归套件
@@ -42,7 +45,7 @@ TrimSheet_Studio/
 ```
 
 ### 硬性架构约束（由 `tests_tss/test_unit_pure.py` 自动守护）
-- **纯 Python 模块隔离**：`schema/*`、`core/gap_solver.py`、`core/period_math.py`、`core/trim_modeling_math.py`、`core/calibration.py` 禁止导入 `bpy`、`bmesh`、`gpu`、`blf`、`mathutils`。
+- **纯 Python 模块隔离**：`schema/*`、`core/gap_solver.py`、`core/period_math.py`、`core/trim_modeling_math.py`、`core/circle_math.py`、`core/calibration.py` 禁止导入 `bpy`、`bmesh`、`gpu`、`blf`、`mathutils`。
 - **无头核心层**：`core/policy.py` 禁止导入 `properties`、`viewport`、`ui`；发布后的 UI/视口刷新一律通过 `registration.py` 中的 `register_post_publish_hook` 挂载。
 - **单向依赖 DAG**：底层切分留在 `core/quad_slicer.py`，禁止重新引入 `slice_engine ↔ assembly` 循环导入。
 - **AI Bridge 双向契约**：增删改 `ai_bridge/api.py` 的公开函数名、参数列表、必填项或默认值时，必须同步更新 `ai_bridge/mcp_tools.json`（保留 `additionalProperties: false`）与 `ai_bridge/SKILL.md`。
@@ -67,6 +70,9 @@ TrimSheet_Studio/
 - 快速转折保留 `tss.strip_turn`，开口时选中新端边，闭合时选中两面共用的接缝。卷成圆管、增加厚度、Trim 倒角选中结果面。四者通过 `select_modeling_result` 和 `_finish_modeling` 对齐选区、活动元素与 Blender 选择模式。
 - 正交方角 + 末端内切默认按外沿总长计量，新增直段扣一次带宽。`include_corner=False` 沿用净延伸。矩形收口仅沿当前四边面链查找起边，复用起边方角的两个顶点，禁止全局按距离合并。`closure_mode` 支持 `AUTO`、`CLOSE`、`OPEN`，只影响本次转折。
 - 加厚和倒角在建模阶段只映射 UV，调用 `stage_sync` 时关闭拆线与切线。显式“更新模型与UV”保留规则切线。长条转折与圆管继续支持按周期切分。
+
+- 圆形操作使用米制几何与 `unit_scale` 转换游标。替换面岛复用 `remove_replaced_island`，只删除本次产生的孤立元素。部分选面同步应沿同一类型、生成区和绑定解析完整面岛，禁止局部重置相位。
+- 闭环吸附保留中径半径，`tss_ring_periods` 记录目标周期数，0 表示未记录或未吸附。半径或有效周期变化后按实时弦长更新。新增回归在 `tests_tss/test_v085_circle_safety.py`。
 
 ## 3. 构建与测试命令
 

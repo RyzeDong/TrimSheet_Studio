@@ -1408,6 +1408,19 @@ def turn_trim_strip(
         return {"ok": False, "error": str(exc)}
 
 
+def remove_replaced_island(bm, island):
+    """Remove only geometry orphaned by this replacement, preserving loose guide wires."""
+    old_verts = {v for f in island for v in f.verts}
+    old_edges = {e for f in island for e in f.edges}
+    bmesh.ops.delete(bm, geom=list(island), context="FACES_ONLY")
+    orphan_edges = [e for e in old_edges if e.is_valid and not e.link_faces]
+    if orphan_edges:
+        bmesh.ops.delete(bm, geom=orphan_edges, context="EDGES")
+    orphan_verts = [v for v in old_verts if v.is_valid and not v.link_edges and not v.link_faces]
+    if orphan_verts:
+        bmesh.ops.delete(bm, geom=orphan_verts, context="VERTS")
+
+
 def _build_tube_for_island(
     bm,
     island,
@@ -1480,15 +1493,7 @@ def _build_tube_for_island(
         cap_ends=cap_ends,
     )
 
-    # Remove ONLY this island's faces and its own orphaned edges/verts
-    old_edges = {e for f in island for e in f.edges}
-    bmesh.ops.delete(bm, geom=list(island), context="FACES_ONLY")
-    orphan_edges = [e for e in old_edges if e.is_valid and not e.link_faces]
-    if orphan_edges:
-        bmesh.ops.delete(bm, geom=orphan_edges, context="EDGES")
-    orphan_verts = [v for v in info["all_verts"] if v.is_valid and not v.link_edges and not v.link_faces]
-    if orphan_verts:
-        bmesh.ops.delete(bm, geom=orphan_verts, context="VERTS")
+    remove_replaced_island(bm, island)
 
     bm_verts = [bm.verts.new(mw_inv @ Vector(pt)) for pt in recipe["verts"]]
     barrel_faces = []

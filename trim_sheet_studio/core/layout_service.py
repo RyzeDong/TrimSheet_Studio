@@ -413,8 +413,13 @@ def split_region(layout_dict, region_id, direction="HORIZONTAL", image=None, sce
         inherit["rules"]["height_m"] = 0.0
         inherit["locks"] = [k for k in inherit.get("locks", []) if k != "height_m"]
 
-    updated_a = dict(reg)
+    # Newly introduced cut sides have no inherited contour treatment.
+    updated_a = deepcopy(reg)
     updated_a["rect_uv"] = rect_a
+    cut_sides = ("RIGHT", "LEFT") if direction == "HORIZONTAL" else ("TOP", "BOTTOM")
+    for part, side in zip((updated_a, inherit), cut_sides):
+        meta = part["ai_meta"]
+        meta["bevel_edges"] = [edge for edge in meta["bevel_edges"] if edge != side]
     layout["regions"][idx] = normalize_region(
         updated_a,
         layout["resolution"],

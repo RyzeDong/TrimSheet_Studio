@@ -17,6 +17,8 @@ from ..utils.uv_compat import bound_uv, uv_channels
 from ..schema.mesh_attrs import (
     ATTR_EDGE_AUTOCUT,
     ATTR_FACE_BEVEL,
+    BEVEL_KIND_RING,
+    BEVEL_KIND_DISC,
     ATTR_FACE_RIM,
     ATTR_FACE_SHEET_ID,
     ATTR_FACE_REGION_ID,
@@ -240,7 +242,7 @@ def check_object_trim_health(
                     # so a smaller circle centered inside a 1:1 single block is not an incomplete_fit error.
                     bevel_val_pre = int(f[bevel_layer]) if bevel_layer is not None else 0
                     fit_key = None
-                    if tile_mode == "FIT_LOCKED" and bevel_val_pre != 6:
+                    if tile_mode == "FIT_LOCKED" and bevel_val_pre != BEVEL_KIND_DISC:
                         zone = f[zone_layer] if zone_layer is not None else 0
                         fit_key = (sid, rid, zone or -1 - f_idx, uv_layer.name)
                         if fit_key not in fit_groups:
@@ -300,7 +302,7 @@ def check_object_trim_health(
                         )
                         is_planar_miter_bevel = (
                             tile_mode in ("TILE_U", "TILE_V")
-                            and (bevel_val in (1, 4, 5) or adj_planar_bevel)
+                            and (bevel_val in (1, 4, BEVEL_KIND_RING) or adj_planar_bevel)
                         )
                         if is_planar_miter_bevel:
                             along, across = (adj_td_u, adj_td_v) if tile_mode == "TILE_U" else (adj_td_v, adj_td_u)

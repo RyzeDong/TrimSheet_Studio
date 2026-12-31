@@ -1013,7 +1013,7 @@ class TSS_OT_path_strip(bpy.types.Operator):
 class TSS_OT_circular_ring(quick_edit.QuickParameters, bpy.types.Operator):
     bl_idname = "tss.circular_ring"
     bl_label = "圆环"
-    bl_description = "将选中的平面条带原地弯成纯四边圆环条带（或沿选中圆边续接同心环 / 空选新建），保持圆环形态并匹配二方平铺像素密度"
+    bl_description = "将选中的平面条带原地弯成纯四边圆环条带（或沿选中圆边生成独立同心环，不焊接 / 空选新建），保持圆环形态并匹配二方平铺像素密度"
     bl_options = {"REGISTER", "UNDO"}
 
     segments: IntProperty(
@@ -1030,7 +1030,6 @@ class TSS_OT_circular_ring(quick_edit.QuickParameters, bpy.types.Operator):
         min=5.0,
         max=360.0,
         precision=1,
-        subtype="ANGLE" if False else "NONE",
     )
     snap_to_period: BoolProperty(
         name="周长吸附贴图周期",
@@ -1168,7 +1167,7 @@ class TSS_OT_circular_ring(quick_edit.QuickParameters, bpy.types.Operator):
 class TSS_OT_circular_disc(quick_edit.QuickParameters, bpy.types.Operator):
     bl_idname = "tss.circular_disc"
     bl_label = "圆形"
-    bl_description = "将独立面片转为纯四边网格填充圆形面片（或沿闭合圆边封口 / 空选新建），按半径/直径匹配像素密度 UV"
+    bl_description = "将独立面片转为纯四边网格填充圆形面片（或沿闭合圆边生成独立圆片，不焊接 / 空选新建），按半径/直径匹配像素密度 UV"
     bl_options = {"REGISTER", "UNDO"}
 
     segments: IntProperty(
@@ -1292,30 +1291,42 @@ class TSS_OT_match_ring_disc(quick_edit.QuickParameters, bpy.types.Operator):
         default=True,
     )
 
+    make_single_user: BoolProperty(
+        name="仅修改匹配对象（独立网格）",
+        description="复制要修改的共享网格，保留其他关联实例",
+        default=False,
+    )
+
+    @staticmethod
+    def _meshes(context):
+        source = context.objects_in_mode if context.mode == "EDIT_MESH" else context.selected_objects
+        objs = [ob for ob in source if ob.type == "MESH"]
+        if not objs and context.active_object and context.active_object.type == "MESH":
+            objs = [context.active_object]
+        return objs
+
     @classmethod
     def poll(cls, context):
-        objs = [ob for ob in getattr(context, "objects_in_mode", ()) if ob and ob.type == "MESH"]
-        if objs:
-            return True
-        sel = [ob for ob in getattr(context, "selected_objects", ()) if ob and ob.type == "MESH"]
-        return bool(sel or (context.active_object and context.active_object.type == "MESH"))
+        return bool(cls._meshes(context))
+
+    def invoke(self, context, event):
+        if any(obj.data.users > 1 for obj in self._meshes(context)):
+            return context.window_manager.invoke_props_dialog(self, width=390)
+        return self.execute(context)
 
     def draw(self, context):
         col = self.layout.column(align=True)
         row = col.row(align=True)
         row.prop(self, "direction", expand=True)
         col.prop(self, "align_plane")
+        shared = [ob for ob in self._meshes(context) if ob.data.users > 1]
+        if shared or self.make_single_user:
+            for ob in shared:
+                col.label(text=f"{ob.name} 共用网格，修改会影响 {ob.data.users} 个实例", icon="LINKED")
+            col.prop(self, "make_single_user")
 
     def execute(self, context):
-        if context.mode == "EDIT_MESH":
-            objs = [ob for ob in getattr(context, "objects_in_mode", ()) if ob and ob.type == "MESH"]
-            if not objs and context.edit_object and context.edit_object.type == "MESH":
-                objs = [context.edit_object]
-        else:
-            objs = [ob for ob in getattr(context, "selected_objects", ()) if ob and ob.type == "MESH"]
-            if not objs and context.active_object and context.active_object.type == "MESH":
-                objs = [context.active_object]
-
+        objs = self._meshes(context)
         props = context.scene.tss_settings
         ref_obj = objs[0] if objs else None
         lay_res = resolve_modeling_layout(context.scene, ref_obj)
@@ -1330,6 +1341,7 @@ class TSS_OT_match_ring_disc(quick_edit.QuickParameters, bpy.types.Operator):
             layout,
             direction=self.direction,
             align_plane=self.align_plane,
+            make_single_user=self.make_single_user,
             uv_layer_name=props.target_uv_layer,
             repeat_mode=props.repeat_mode,
             anchor_mode=props.anchor_mode,
@@ -1343,12 +1355,13 @@ class TSS_OT_match_ring_disc(quick_edit.QuickParameters, bpy.types.Operator):
         for ob in objs:
             _finish_modeling(context, ob)
         dir_txt = "圆片已匹配到圆环内径" if self.direction == "DISC_TO_RING" else "圆环内径已匹配到圆片"
-        warn_txt = f" | {res['warnings'][0]}" if res.get("warnings") else ""
+        warn_txt = "".join(f" | {msg}" for msg in res["warnings"])
+        uv_txt = "UV 已按像素密度同步" if res["mapped_uv"] else "未绑定区块，未更新 UV"
         quick_edit.report(
             self,
             context,
             {"INFO"},
-            f"{dir_txt}（匹配直径 {res['matched_diameter_m']:g}m，UV 已按像素密度同步）{warn_txt}",
+            f"{dir_txt}（匹配直径 {res['matched_diameter_m']:g}m，{uv_txt}）{warn_txt}",
         )
         return {"FINISHED"}
 
