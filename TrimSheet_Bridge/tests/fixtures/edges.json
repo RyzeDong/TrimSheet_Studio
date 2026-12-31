@@ -1,0 +1,47 @@
+{
+  "contract_version": "1.0",
+  "sheet_uuid": "dab77862-b693-415d-970e-ba4532d21204",
+  "revision": 1,
+  "region_code": {
+    "left": 1,
+    "right": 2
+  },
+  "height_mm": {
+    "black": -3,
+    "white": 0
+  },
+  "layout_sha256": "c53f173257526b37adf47a1a9b9fddc6fe1a9dd9581540bcffde06fb509f5856",
+  "default": "NONE",
+  "boundaries": [
+    {
+      "id": "join-ab",
+      "owner": "left",
+      "members": [
+        {
+          "uuid": "left",
+          "side": "RIGHT"
+        },
+        {
+          "uuid": "right",
+          "side": "LEFT"
+        }
+      ],
+      "axis": "V",
+      "direction": "+V",
+      "interval": "[t0,t1)",
+      "segments": [
+        {
+          "id": "e2",
+          "kind": "GAP_BEVEL",
+          "t0": 0.25,
+          "t1": 0.625,
+          "gap_width_mm": 4,
+          "depth_mm": 3,
+          "bevel_run_each_side_mm": 3,
+          "profile": "LINEAR",
+          "cap": "BUTT"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "background": 0,
+  "channels": {
+    "bevel.png": "L8",
+    "dust_add.png": "L8",
+    "dust_exclude.png": "L8",
+    "gap.png": "L8",
+    "height16.png": "L16",
+    "region_id.png": "L8"
+  },
+  "color_space": "data",
+  "contract_version": "2.0",
+  "files_sha256": {
+    "bevel.png": "0d4dc87e69074a092b571a21a20ba90c88c84b1a944ea5774a4a04bca9574178",
+    "dust_add.png": "e5c2862570e12a903a374fcf3e36a2cc3d63ff7f473fdfebba49bcc53654c510",
+    "dust_exclude.png": "3933237aefd4f4bf623dc3bf9b264e5afb70680c93e4ccdc1abd62d42e4bb556",
+    "edges.json": "a7098f63eb66731735b8f9929fd3a357bcb8c2a501a29ce5ac4f4de989fd4a1e",
+    "gap.png": "75ab3bbe883f6aee64117f2f24bbff57133e1eefb357ab9b82fd3baf6637e81e",
+    "height16.png": "28937c77f0ca314a8940ce51ff668e3500a2b700ccff921be8787f90c00b35bf",
+    "layout.json": "fe75e6864c5c0261b691c72b7acd07ae3b00698414dda774d945bcf05ea8aeb0",
+    "region_id.png": "f475a07df3558420a74a72e5d4a795b453eb820b92cf87732ee52719f470f314"
+  },
+  "generator": "trimsheet_bridge/0.8.6",
+  "grid": "UV bottom-left; texel centers; PNG top first",
+  "height_mm": {
+    "black": -3.0,
+    "white": 0
+  },
+  "layout_version": "1.3",
+  "region_code": {
+    "rgn_0": 1
+  },
+  "resolution": [
+    1024,
+    1024
+  ],
+  "revision": 1,
+  "scale_mm": [
+    1024.0,
+    1024.0
+  ],
+  "sheet_uuid": "a68241c2-74dc-4cfc-a9cd-7d95c7c47452",
+  "tile_modes": {
+    "rgn_0": "FIT_LOCKED"
+  },
+  "warnings": []
+}

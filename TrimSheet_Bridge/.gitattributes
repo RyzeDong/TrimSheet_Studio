@@ -1,0 +1,5 @@
+seed/** -text
+# The legacy JSON coupon is byte-hashed with its original Windows line endings.
+seed/bridge/*.json -text whitespace=cr-at-eol
+tests/fixtures/** -text
+examples/panel/** -text

@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.3",
+  "resolution": [
+    640,
+    320
+  ],
+  "texel_density_px_per_m": 1000,
+  "regions": [
+    {
+      "uuid": "left",
+      "rect_uv": [
+        0,
+        0,
+        0.5,
+        1
+      ],
+      "tile_mode": "TILE_V",
+      "physical_size_m": [
+        0.32,
+        0.32
+      ]
+    },
+    {
+      "uuid": "right",
+      "rect_uv": [
+        0.5,
+        0.25,
+        1,
+        0.75
+      ],
+      "tile_mode": "NONE",
+      "physical_size_m": [
+        0.32,
+        0.16
+      ]
+    }
+  ]
+}

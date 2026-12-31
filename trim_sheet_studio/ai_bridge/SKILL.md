@@ -37,6 +37,65 @@ change. A write can update unselected objects in the current file. Always check 
 `blocked`, `updated` and `skipped`. Respect per-field locks. Do not submit a replacement
 layout for a single-field change. The API runs locally and does not start a model or service.
 
+## Processing marks and the SD handoff (0.8.6)
+
+Use a named Image with a known layout. `enable_processing(image_name)` opts in once and returns
+`sheet_uuid` and `edit_revision`. A copied Image initially shares the original UUID. Have the
+artist assign a new identity to the copy before editing it. That action clears its SD binding.
+Do not modify Image properties directly. Only the Studio sync action publishes to Designer.
+
+1. Call `list_processing_targets(sheet_uuid)`. Match the requested region by UUID and semantics.
+   Check `effective_rect_uv`, `atlas_size_mm`, `neighbours`, `locked`, `manual` and `unresolved`.
+   Neighbours describe raw shared intervals. Padding can prevent a shared cut.
+2. Call `get_processing_marks(sheet_uuid, region_uuid=None)` before editing. Omit the region
+   filter to see conflicts on deleted regions. Each conflict retains the original mark, region
+   data, reason and candidate rebindings. A split edge may have new IDs linked by `source_id`.
+3. Prepare a batch with unique, stable mark IDs. Use `add` with full `values`, `update` with
+   changed values or `delete` with only the ID. To change shape or anchor, use `replace: true`
+   and supply every needed field. Use `resolve` for an explicitly reviewed conflict or
+   `disable` to discard its stored mark after review. Never write `id`, `origin`, `source_id`
+   or `locked` inside `values`. Only artists can lock, unlock or modify manual marks.
+   `skip_locked: true` explicitly leaves protected marks untouched. Check the returned `skipped`.
+4. Run `preview_processing_patch(sheet_uuid, expected_revision, operations)`. Check `ok`,
+   `changed`, `skipped` and remaining `conflicts`. Invalid batches leave the entire sheet intact.
+   After approval, pass the exact operations, revision, `preview_hash` and a new `operation_id`
+   to `apply_processing_patch`. Reuse those same arguments for a network retry. A prior success
+   returns `replayed: true`. A stale revision or changed hash requires a fresh read and preview.
+   Never silently discard a manual change. Each successful batch is one Blender undo step.
+
+Example for an identified 1024 mm wide panel with clear interior space
+
+```python
+from uuid import uuid4
+
+state = tss_api.list_processing_targets(sheet_uuid)
+revision = state["edit_revision"]
+ops = [{"op": "add", "id": "panel-seam-01", "values": {
+    "anchor": "REGION", "region": region_uuid, "shape": "H_LINE",
+    "start": [0.25, 0.5], "end": [0.75, 0.5],
+    "kind": "GAP_BEVEL", "gap_mm": 4, "bevel_mm": 3, "depth_mm": 3,
+    "dust": "ADD", "dust_mm": 8, "strength": 0.7
+}}]
+check = tss_api.preview_processing_patch(sheet_uuid, revision, ops)
+if check["ok"] and not check["skipped"] and not check["conflicts"]:
+    request_id = str(uuid4())
+    result = tss_api.apply_processing_patch(sheet_uuid, revision, ops, check["preview_hash"], request_id)
+```
+
+Coordinates use the region's full rectangle with a lower-left origin. Keep the complete
+effect inside the effective rectangle. Use `start` and `end` for `H_LINE`, `V_LINE` and
+`LINE`. Use `center` and `radius_mm` for `CIRCLE` or `ARC`. An arc also takes `start_deg`
+and positive `sweep_deg` up to 360, counterclockwise from +U. Use `center`, `width_mm`
+and `height_mm` for `RECT` and add `radius_mm` for `ROUND_RECT`. A single mark describes
+one half-open interval `[t0, t1)` along the path, defaulting to the entire path.
+
+For `BORDER` and `SHARED`, supply `side` (`LEFT`, `RIGHT`, `BOTTOM`, `TOP`) and the matching
+vertical or horizontal shape. Omit endpoints. A shared edge also requires `other` (neighbour UUID).
+Both use fractions of the owner's entire edge increasing toward +U or +V. Avoid duplicate
+geometry bevels. Use `kind` = `GAP`, `BEVEL`, `GAP_BEVEL` or `NONE`. Use `dust` = `AUTO`,
+`ADD`, `EXCLUDE` or `ONLY` with `dust_side` = `LEFT`, `RIGHT` or `BOTH`. Dust-only effects
+leave the height unchanged. Use positive widths in millimetres and a strength in (0, 1].
+
 ## Assignment workflow
 
 1. **Read or Define the Trim Sheet Layout**

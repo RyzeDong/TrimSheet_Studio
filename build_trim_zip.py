@@ -106,9 +106,14 @@ def build_zip(skip_changelog_check=False):
                     rel_path = os.path.relpath(full_path, ROOT).replace(os.sep, "/")
                     zinfo = zipfile.ZipInfo(rel_path, date_time=_FIXED_ZIP_TIME)
                     zinfo.compress_type = zipfile.ZIP_DEFLATED
+                    zinfo.create_system = 3  # Fixed platform for reproducible Unix permissions.
                     zinfo.external_attr = 0o644 << 16
                     with open(full_path, "rb") as src:
-                        zf.writestr(zinfo, src.read())
+                        data = src.read()
+                    if fname.endswith((".py", ".toml", ".json", ".md")):
+                        # Git for Windows may check out a mixture of LF and CRLF.
+                        data = data.replace(b"\r\n", b"\n")
+                    zf.writestr(zinfo, data)
         os.replace(tmp_path, zip_path)
     except Exception:
         if os.path.exists(tmp_path):

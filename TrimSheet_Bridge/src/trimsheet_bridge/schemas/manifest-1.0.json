@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "contract_version": {
+      "enum": [
+        "1.0"
+      ]
+    },
+    "sheet_uuid": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "region_code": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 255
+      }
+    },
+    "height_mm": {
+      "type": "object",
+      "properties": {
+        "black": {
+          "type": "number",
+          "exclusiveMaximum": 0
+        },
+        "white": {
+          "enum": [
+            0
+          ]
+        }
+      },
+      "required": [
+        "black",
+        "white"
+      ],
+      "additionalProperties": false
+    },
+    "generator": {
+      "type": "string",
+      "minLength": 1
+    },
+    "layout_version": {
+      "enum": [
+        "1.3"
+      ]
+    },
+    "resolution": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "tile_modes": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "grid": {
+      "type": "string",
+      "minLength": 1
+    },
+    "background": {
+      "enum": [
+        0
+      ]
+    },
+    "color_space": {
+      "enum": [
+        "data"
+      ]
+    },
+    "files_sha256": {
+      "type": "object",
+      "properties": {
+        "layout.json": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "edges.json": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "gap.png": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "bevel.png": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "height16.png": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "region_id.png": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "layout.json",
+        "edges.json",
+        "gap.png",
+        "bevel.png",
+        "height16.png",
+        "region_id.png"
+      ],
+      "additionalProperties": false
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 0
+    }
+  },
+  "required": [
+    "contract_version",
+    "sheet_uuid",
+    "revision",
+    "region_code",
+    "height_mm",
+    "generator",
+    "layout_version",
+    "resolution",
+    "tile_modes",
+    "grid",
+    "background",
+    "color_space",
+    "files_sha256",
+    "warnings"
+  ],
+  "additionalProperties": false
+}

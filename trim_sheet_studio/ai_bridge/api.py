@@ -22,6 +22,8 @@ from copy import deepcopy
 from functools import wraps
 from inspect import signature
 import bpy
+from ..core import processing as _processing
+from ..schema import marks as _marks
 
 from ..schema.layout_schema import get_region_by_id
 from ..schema.rules import effective_rules
@@ -54,6 +56,13 @@ from ..viewport.batch_cache import mark_dirty
 from ..utils.uv_compat import tag_redraw_all
 
 
+def _processing_image(sheet_uuid):
+    images = list(_processing.images_for(sheet_uuid))
+    if len(images) != 1:
+        raise ValueError("图组不存在或身份重复")
+    return images[0]
+
+
 def _get_mesh_obj(obj_name):
     obj = bpy.data.objects.get(obj_name)
     if obj is None or obj.type != "MESH":
@@ -79,10 +88,79 @@ def _checked_target(fn):
                 if name and not bpy.data.images.get(name):
                     return {"ok": False, "error": f"指定图组不存在 {name}"}
             return fn(*args, **kwargs)
-        except (KeyError, TypeError, ValueError, IndexError, RuntimeError) as exc:
+        except (KeyError, TypeError, ValueError, IndexError, RuntimeError, OverflowError) as exc:
             return {"ok": False, "error": str(exc)}
 
     return checked
+
+
+@_checked_target
+def enable_processing(image_name):
+    images = [i for i in bpy.data.images if i.name == image_name]
+    if len(images) != 1:
+        raise ValueError("需要明确指定唯一 Image")
+    image = images[0]
+    layout = get_layout(image=image)
+    if _processing.KEY in image:
+        st = _processing.state_for(image, layout)
+    else:
+        st = _processing.initialize(image, layout)
+        if bpy.ops.ed.undo_push.poll():
+            bpy.ops.ed.undo_push(message="启用加工标记")
+    return dict(ok=True, sheet_uuid=st["sheet_uuid"], edit_revision=st["edit_revision"])
+
+
+@_checked_target
+def list_processing_targets(sheet_uuid):
+    image = _processing_image(sheet_uuid)
+    layout = get_layout(image=image)
+    state = _processing.state_for(image, layout)
+    targets = []
+    for r in layout["regions"]:
+        uid = r["uuid"]
+        targets.append(dict(region=uid, name=r["name"], rect=r["rect_uv"],
+                            effective_rect_uv=_marks.effective(r, layout["resolution"]),
+                            physical_size_m=r["physical_size_m"], tile_mode=r["tile_mode"],
+                            ai_meta=r["ai_meta"], neighbours=list(_marks.neighbours(layout, uid))))
+    paths = state["paths"] + [c["mark"] for c in state["conflicts"]]
+    return dict(ok=True, edit_revision=state["edit_revision"], shapes=list(_marks.SHAPES),
+                targets=targets, resolution=layout["resolution"], atlas_size_mm=list(_marks.dimensions(layout)),
+                locked=[m["id"] for m in paths if m.get("locked")],
+                manual=[m["id"] for m in paths if m.get("origin") == "MANUAL"],
+                unresolved=[c["mark"]["id"] for c in state["conflicts"]])
+
+
+@_checked_target
+def get_processing_marks(sheet_uuid, region_uuid=None):
+    image = _processing_image(sheet_uuid)
+    state = _processing.state_for(image, get_layout(image=image))
+
+    def matches(p):
+        return region_uuid is None or region_uuid in (p["region"], p.get("other"))
+
+    return dict(ok=True, edit_revision=state["edit_revision"],
+                conflicts=[c for c in state["conflicts"] if matches(c["mark"])],
+                paths=[p for p in state["paths"] if matches(p)])
+
+
+@_checked_target
+def preview_processing_patch(sheet_uuid, expected_revision, operations):
+    image = _processing_image(sheet_uuid)
+    return _processing.patch(image, get_layout(image=image), expected_revision, operations)
+
+
+@_checked_target
+def apply_processing_patch(sheet_uuid, expected_revision, operations, preview_hash, operation_id):
+    image = _processing_image(sheet_uuid)
+    if not preview_hash or not operation_id:
+        raise ValueError("提交需要预检摘要和操作 ID")
+    result = _processing.patch(image, get_layout(image=image), expected_revision, operations,
+                               preview=preview_hash, operation_id=operation_id)
+    if not result.get("replayed") and result["changed"]:
+        if bpy.ops.ed.undo_push.poll():
+            bpy.ops.ed.undo_push(message="AI 批量修改加工标记")
+        tag_redraw_all()
+    return result
 
 
 def _serialize_sheet_result(res):

@@ -17,6 +17,8 @@ from .operators import (
     sheet_ops,
     modeling_ops,
     quick_edit,
+    processing_ops,
+    sd_sync,
 )
 from .ui import panel_3d, panel_uv
 from .utils.uv_compat import tag_redraw_all
@@ -38,6 +40,8 @@ ALL_CLASSES = (
     *sheet_ops.CLASSES,
     *modeling_ops.CLASSES,
     *quick_edit.CLASSES,
+    *processing_ops.CLASSES,
+    *sd_sync.CLASSES,
     *panel_3d.CLASSES,
     *panel_uv.CLASSES,
 )
@@ -68,6 +72,8 @@ def _on_policy_published(scene, img, _changed, _result):
 def _on_load_pre(_dummy=None):
     """Reset all transient runtime caches and modal states across .blend file loads."""
     quick_edit.reset()
+    processing_ops.reset()
+    sd_sync.reset()
     reset_bevel_overlay()
     clear_pending()
     clear_layout_cache()
@@ -133,6 +139,7 @@ def register():
     for cls in ALL_CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.tss_settings = bpy.props.PointerProperty(type=TSS_Settings)
+    processing_ops.register()
     bpy.types.WindowManager.tss_end_length = bpy.props.FloatProperty(
         name="外沿总长", subtype="DISTANCE", default=1.0, min=.0001, precision=3, options={"SKIP_SAVE"})
     bpy.types.WindowManager.tss_bevel_offset = bpy.props.FloatProperty(
@@ -222,6 +229,7 @@ def unregister():
     global _IS_REGISTERED
     bpy.types.VIEW3D_HT_header.remove(panel_3d.draw_quick_mode)
     quick_edit.reset(restore=True)
+    processing_ops.unregister()
     if hasattr(bpy.types.WindowManager, "tss_end_length"):
         del bpy.types.WindowManager.tss_end_length
     for prop_name in _WM_BEVEL_PROPS:

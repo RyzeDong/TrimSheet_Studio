@@ -592,6 +592,212 @@
         ],
         "additionalProperties": false
       }
+    },
+    {
+      "name": "enable_processing",
+      "description": "Enable or look up processing for a named Image.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "image_name": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "image_name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_processing_targets",
+      "description": "List eligible regions, current revision and shared edges.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "sheet_uuid": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "sheet_uuid"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_processing_marks",
+      "description": "Read processing marks, locks and unresolved conflicts.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "sheet_uuid": {
+            "type": "string",
+            "minLength": 1
+          },
+          "region_uuid": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "sheet_uuid"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "preview_processing_patch",
+      "description": "Validate an atomic batch without modifying the sheet.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "sheet_uuid": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "operations": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["op", "id"],
+              "additionalProperties": false,
+              "properties": {
+                "op": {"enum": ["add", "update", "delete", "resolve", "disable"]},
+                "id": {"type": "string", "minLength": 1},
+                "skip_locked": {"type": "boolean"},
+                "replace": {"type": "boolean"},
+                "values": {
+                  "type": "object",
+                  "description": "For add, update and resolve. Coordinates use region-local UVs, dimensions use mm.",
+                  "additionalProperties": false,
+                  "minProperties": 1,
+                  "properties": {
+                    "region": {"type": "string", "minLength": 1},
+                    "other": {"type": "string", "minLength": 1},
+                    "anchor": {"enum": ["REGION", "BORDER", "SHARED"]},
+                    "side": {"enum": ["LEFT", "BOTTOM", "RIGHT", "TOP"]},
+                    "shape": {"enum": ["H_LINE", "V_LINE", "LINE", "CIRCLE", "ARC", "RECT", "ROUND_RECT"]},
+                    "start": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}},
+                    "end": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}},
+                    "center": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}},
+                    "radius_mm": {"type": "number", "exclusiveMinimum": 0},
+                    "width_mm": {"type": "number", "exclusiveMinimum": 0},
+                    "height_mm": {"type": "number", "exclusiveMinimum": 0},
+                    "start_deg": {"type": "number"},
+                    "sweep_deg": {"type": "number", "exclusiveMinimum": 0, "maximum": 360},
+                    "t0": {"type": "number", "minimum": 0, "maximum": 1},
+                    "t1": {"type": "number", "minimum": 0, "maximum": 1},
+                    "kind": {"enum": ["GAP", "BEVEL", "GAP_BEVEL", "NONE"]},
+                    "gap_mm": {"type": "number", "minimum": 0},
+                    "bevel_mm": {"type": "number", "minimum": 0},
+                    "depth_mm": {"type": "number", "minimum": 0},
+                    "dust": {"enum": ["AUTO", "ADD", "EXCLUDE", "ONLY"]},
+                    "dust_side": {"enum": ["BOTH", "LEFT", "RIGHT"]},
+                    "dust_mm": {"type": "number", "minimum": 0},
+                    "strength": {"type": "number", "minimum": 0, "maximum": 1}
+                  }
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "sheet_uuid",
+          "expected_revision",
+          "operations"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "apply_processing_patch",
+      "description": "Commit a previously checked processing batch once.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "sheet_uuid": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "operations": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["op", "id"],
+              "additionalProperties": false,
+              "properties": {
+                "op": {"enum": ["add", "update", "delete", "resolve", "disable"]},
+                "id": {"type": "string", "minLength": 1},
+                "skip_locked": {"type": "boolean"},
+                "replace": {"type": "boolean"},
+                "values": {
+                  "type": "object",
+                  "description": "For add, update and resolve. Coordinates use region-local UVs, dimensions use mm.",
+                  "additionalProperties": false,
+                  "minProperties": 1,
+                  "properties": {
+                    "region": {"type": "string", "minLength": 1},
+                    "other": {"type": "string", "minLength": 1},
+                    "anchor": {"enum": ["REGION", "BORDER", "SHARED"]},
+                    "side": {"enum": ["LEFT", "BOTTOM", "RIGHT", "TOP"]},
+                    "shape": {"enum": ["H_LINE", "V_LINE", "LINE", "CIRCLE", "ARC", "RECT", "ROUND_RECT"]},
+                    "start": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}},
+                    "end": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}},
+                    "center": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}},
+                    "radius_mm": {"type": "number", "exclusiveMinimum": 0},
+                    "width_mm": {"type": "number", "exclusiveMinimum": 0},
+                    "height_mm": {"type": "number", "exclusiveMinimum": 0},
+                    "start_deg": {"type": "number"},
+                    "sweep_deg": {"type": "number", "exclusiveMinimum": 0, "maximum": 360},
+                    "t0": {"type": "number", "minimum": 0, "maximum": 1},
+                    "t1": {"type": "number", "minimum": 0, "maximum": 1},
+                    "kind": {"enum": ["GAP", "BEVEL", "GAP_BEVEL", "NONE"]},
+                    "gap_mm": {"type": "number", "minimum": 0},
+                    "bevel_mm": {"type": "number", "minimum": 0},
+                    "depth_mm": {"type": "number", "minimum": 0},
+                    "dust": {"enum": ["AUTO", "ADD", "EXCLUDE", "ONLY"]},
+                    "dust_side": {"enum": ["BOTH", "LEFT", "RIGHT"]},
+                    "dust_mm": {"type": "number", "minimum": 0},
+                    "strength": {"type": "number", "minimum": 0, "maximum": 1}
+                  }
+                }
+              }
+            }
+          },
+          "preview_hash": {
+            "type": "string",
+            "minLength": 1
+          },
+          "operation_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "sheet_uuid",
+          "expected_revision",
+          "operations",
+          "preview_hash",
+          "operation_id"
+        ],
+        "additionalProperties": false
+      }
     }
   ]
 }

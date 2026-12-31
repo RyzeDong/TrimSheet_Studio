@@ -1,0 +1,199 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "contract_version": {
+      "enum": [
+        "1.0"
+      ]
+    },
+    "sheet_uuid": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "region_code": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 255
+      }
+    },
+    "height_mm": {
+      "type": "object",
+      "properties": {
+        "black": {
+          "type": "number",
+          "exclusiveMaximum": 0
+        },
+        "white": {
+          "enum": [
+            0
+          ]
+        }
+      },
+      "required": [
+        "black",
+        "white"
+      ],
+      "additionalProperties": false
+    },
+    "layout_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "default": {
+      "enum": [
+        "NONE"
+      ]
+    },
+    "boundaries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "owner": {
+            "type": "string",
+            "minLength": 1
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "uuid": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "side": {
+                  "enum": [
+                    "LEFT",
+                    "RIGHT",
+                    "TOP",
+                    "BOTTOM"
+                  ]
+                }
+              },
+              "required": [
+                "uuid",
+                "side"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "axis": {
+            "enum": [
+              "U",
+              "V"
+            ]
+          },
+          "direction": {
+            "enum": [
+              "+U",
+              "+V"
+            ]
+          },
+          "interval": {
+            "enum": [
+              "[t0,t1)"
+            ]
+          },
+          "segments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "kind": {
+                  "enum": [
+                    "GAP",
+                    "BEVEL",
+                    "GAP_BEVEL"
+                  ]
+                },
+                "t0": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "t1": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "gap_width_mm": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "depth_mm": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "bevel_run_each_side_mm": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "profile": {
+                  "enum": [
+                    "LINEAR"
+                  ]
+                },
+                "cap": {
+                  "enum": [
+                    "BUTT"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "kind",
+                "t0",
+                "t1",
+                "gap_width_mm",
+                "depth_mm",
+                "bevel_run_each_side_mm",
+                "profile",
+                "cap"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1
+          }
+        },
+        "required": [
+          "id",
+          "owner",
+          "members",
+          "axis",
+          "direction",
+          "interval",
+          "segments"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 0
+    }
+  },
+  "required": [
+    "contract_version",
+    "sheet_uuid",
+    "revision",
+    "region_code",
+    "height_mm",
+    "layout_sha256",
+    "default",
+    "boundaries"
+  ],
+  "additionalProperties": false
+}

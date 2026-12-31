@@ -1,0 +1,18 @@
+{
+  "revision": 1,
+  "sheet_uuid": "09b53978-613c-4153-8b83-b85cd0ae210a",
+  "files_sha256": {
+    "layout.json": "a2d7bcdf84fae5072ecd6759e563fb4e185546df3b5ad90beaeb3f689eeaffc2",
+    "edges.json": "4f46a3a1150ce786516493469f2350da0dcac29408c2f2aa2fd4e8f4b0a42179",
+    "region_id.png": "cf0201d36098cc5fbb40d5f1672ddc637f5d01101bccbc47d4a8a173eba62462",
+    "gap.png": "4a2caf7941831f1c2c106c95e7ef7eaaef77941304fb932b22d7dfb37f7c2588",
+    "bevel.png": "f958e435bb0c8eff23ef68aa8abeab5908d185b69058e684bdacad74d9c9af91",
+    "height16.png": "85b61cfcef46e53124fb862eb3e2f976056e172376cc3bb28af2444b651a44db"
+  },
+  "gap_pixels": 2048,
+  "bevel_pixels": 3072,
+  "overlap_pixels": 0,
+  "origin_checked": true,
+  "U_wrap_checked": true,
+  "png_roundtrip_checked": true
+}

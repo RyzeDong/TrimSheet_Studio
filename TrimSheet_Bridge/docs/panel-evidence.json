@@ -1,0 +1,104 @@
+{
+  "designer": "16.1.1",
+  "normal_format": "DirectX",
+  "protected_material": {
+    "connections": 28,
+    "nodes": 24,
+    "roughness": 0.423
+  },
+  "raw_sha256": {
+    "1": {
+      "inputs": {
+        "bevel": "ed7455513bd1cace01438905d231c80733b3ad95b6861451414c87baababc4cf",
+        "dust_add": "0423d4f2f5237a7519ce8e8f105d6be258ad696080a654432f41845bea37d176",
+        "dust_exclude": "b67738ac99a5d6e4498a97e8ad1fdc2aef424efe4b903edee8e85744ee9d1561",
+        "gap": "e0d8979779dd98478711ce7463dae87724fecb4a41950da002da59c21df0fe78",
+        "height16": "a398693f27f43f58664b5bf47b24d397063a5fbe70485ec45d109ee5d0c0ae95",
+        "region_id": "ee78cd29d3a534713b36e6ff6fa3668c8a8f851a542d5eb2401c25ca4e057d02"
+      },
+      "manifest": "a2f966cce541a466a671fcdd30d6efdb723e386cc4e36d1b3de6efb79c97a8bf",
+      "outputs": {
+        "ao": "4d5626e2e35c2d492d755b3e2baf17e8263034b51556b57e8b790d61f4e4c22b",
+        "bevel": "ed7455513bd1cace01438905d231c80733b3ad95b6861451414c87baababc4cf",
+        "concavity": "9c4eb6885a11de9b7c15763d01d6e0c7da270a2dddfd38560117d767b40c7a46",
+        "convexity": "c91d9bd9137ad9a5d3f929210eef77aedc7ce46ed8a6e155a5054683746adfe5",
+        "curvature": "73ddef43624d0ef66f2744546d7f3e929c63b45f265fd046f21b13ccb29fe7df",
+        "dust_mask": "5a0e5032f999bdeb8d07c2b4e6a8da85931b8b0215eabfdf9202c8a0a78e900b",
+        "gap": "e0d8979779dd98478711ce7463dae87724fecb4a41950da002da59c21df0fe78",
+        "height": "a398693f27f43f58664b5bf47b24d397063a5fbe70485ec45d109ee5d0c0ae95",
+        "normal": "2aed5959069214896e45d1803224fa6a9045924931aae28db9d5ec5e20e6ebda",
+        "region_id": "ee78cd29d3a534713b36e6ff6fa3668c8a8f851a542d5eb2401c25ca4e057d02"
+      }
+    },
+    "2": {
+      "inputs": {
+        "bevel": "1e5a2ee530b24bd66cf1d1a20c1215ac1e10e4c0919d5d8b32975dda2dca5af4",
+        "dust_add": "0423d4f2f5237a7519ce8e8f105d6be258ad696080a654432f41845bea37d176",
+        "dust_exclude": "b67738ac99a5d6e4498a97e8ad1fdc2aef424efe4b903edee8e85744ee9d1561",
+        "gap": "afaea7cf4f078660f108f260e3594019232a25f252274d54b6eed71cf6ce0de3",
+        "height16": "cfc1e4969855c3ca7e61019bb99f7bfd50fa9072c1d69d870249902b8a13d5e6",
+        "region_id": "ee78cd29d3a534713b36e6ff6fa3668c8a8f851a542d5eb2401c25ca4e057d02"
+      },
+      "manifest": "2d9c5652332516e41f290b57ac9cf1cacce8d3cebb04bcc5c8b0ed91447f648a",
+      "outputs": {
+        "ao": "b0c6a4c5772d368cf8f76ddd07514a702fbbe7c174f0f13404c1d66932e62b06",
+        "bevel": "1e5a2ee530b24bd66cf1d1a20c1215ac1e10e4c0919d5d8b32975dda2dca5af4",
+        "concavity": "e30b37fa5bd1a0326e03dbea5a8a00122ec9c6e9aa9103bd5184e9430898d5e6",
+        "convexity": "39ac24b47db0ed086b337f1dcadbf2400b4bd88f3f4a0db6987000f1824f7cb5",
+        "curvature": "0362277ba1da45f7a94fb190fd8d956d2769615aaec69264b6a6569195edfcf3",
+        "dust_mask": "05e0c9cf4e03dbe76185d4f05faa4206a533f6c0a97b5794ceb2c3d8a5407fce",
+        "gap": "afaea7cf4f078660f108f260e3594019232a25f252274d54b6eed71cf6ce0de3",
+        "height": "cfc1e4969855c3ca7e61019bb99f7bfd50fa9072c1d69d870249902b8a13d5e6",
+        "normal": "39fe63dfca4700ac9fc0d0625d3b24de32576d8c4d19220ffd5a4f597efe924e",
+        "region_id": "ee78cd29d3a534713b36e6ff6fa3668c8a8f851a542d5eb2401c25ca4e057d02"
+      }
+    },
+    "3": {
+      "inputs": {
+        "bevel": "ed7455513bd1cace01438905d231c80733b3ad95b6861451414c87baababc4cf",
+        "dust_add": "0423d4f2f5237a7519ce8e8f105d6be258ad696080a654432f41845bea37d176",
+        "dust_exclude": "b67738ac99a5d6e4498a97e8ad1fdc2aef424efe4b903edee8e85744ee9d1561",
+        "gap": "e0d8979779dd98478711ce7463dae87724fecb4a41950da002da59c21df0fe78",
+        "height16": "a398693f27f43f58664b5bf47b24d397063a5fbe70485ec45d109ee5d0c0ae95",
+        "region_id": "ee78cd29d3a534713b36e6ff6fa3668c8a8f851a542d5eb2401c25ca4e057d02"
+      },
+      "manifest": "402fbe3fbec7754ed588575ea0ead56c3c9f83519e29a8683fe5b3a6fda3b018",
+      "outputs": {
+        "ao": "4d5626e2e35c2d492d755b3e2baf17e8263034b51556b57e8b790d61f4e4c22b",
+        "bevel": "ed7455513bd1cace01438905d231c80733b3ad95b6861451414c87baababc4cf",
+        "concavity": "9c4eb6885a11de9b7c15763d01d6e0c7da270a2dddfd38560117d767b40c7a46",
+        "convexity": "c91d9bd9137ad9a5d3f929210eef77aedc7ce46ed8a6e155a5054683746adfe5",
+        "curvature": "73ddef43624d0ef66f2744546d7f3e929c63b45f265fd046f21b13ccb29fe7df",
+        "dust_mask": "5a0e5032f999bdeb8d07c2b4e6a8da85931b8b0215eabfdf9202c8a0a78e900b",
+        "gap": "e0d8979779dd98478711ce7463dae87724fecb4a41950da002da59c21df0fe78",
+        "height": "a398693f27f43f58664b5bf47b24d397063a5fbe70485ec45d109ee5d0c0ae95",
+        "normal": "2aed5959069214896e45d1803224fa6a9045924931aae28db9d5ec5e20e6ebda",
+        "region_id": "ee78cd29d3a534713b36e6ff6fa3668c8a8f851a542d5eb2401c25ca4e057d02"
+      }
+    }
+  },
+  "status": "VERIFIED",
+  "steps": [
+    {
+      "revision": 1,
+      "switched": 6,
+      "width_mm": 4
+    },
+    {
+      "revision": 2,
+      "switched": 3,
+      "width_mm": 8
+    },
+    {
+      "revision": 2,
+      "switched": 0,
+      "width_mm": 8
+    },
+    {
+      "revision": 3,
+      "switched": 3,
+      "width_mm": 4
+    }
+  ],
+  "version": "0.8.6"
+}

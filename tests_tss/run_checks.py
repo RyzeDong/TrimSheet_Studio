@@ -228,6 +228,8 @@ if not args.install_only:
             "test_v081_mixed_region_bevel",
             "test_v084_circular_modeling",
             "test_v085_circle_safety",
+            "test_v086_processing",
+            "test_v086_processing_ui",
             "test_assets",
         ):
             run(path / name, name, TSS_SAMPLES_DIR=str(samples_dir))

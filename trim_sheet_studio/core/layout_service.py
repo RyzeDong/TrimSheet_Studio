@@ -19,6 +19,7 @@ from ..schema.layout_schema import (
     get_region_by_id,
 )
 from ..schema.presets import get_preset_layout
+from . import processing
 from .gap_solver import (  # re-exported for backward compatibility
     find_empty_gap_rect,
     find_largest_empty_gap,
@@ -30,7 +31,7 @@ from .blockout_generator import (  # re-exported for backward compatibility
     ensure_material_slot_on_object,
 )
 
-IMAGE_SHEET_ID_KEY = "tss_sheet_id"
+IMAGE_SHEET_ID_KEY = processing.LEGACY_ID
 
 # Multi-slot bounded in-memory deserialization cache (eliminates multi-sheet thrashing)
 _LAYOUT_CACHE_MAX = 32
@@ -255,6 +256,11 @@ def save_layout(layout_dict, image=None, scene=None):
     serialized = layout_to_json(clean, normalized=True)
 
     if img is not None:
+        if processing.KEY in img:
+            current = processing.identify(img)
+            next_marks = processing.encode(processing.reconcile(current, clean))
+            if next_marks != img[processing.KEY]:
+                img[processing.KEY] = next_marks
         img[IMAGE_PROP_KEY] = serialized
         get_image_sheet_id(img, persist=True)
         res_sig = (int(img.size[0]), int(img.size[1])) if (img.size[0] > 0 and img.size[1] > 0) else None
@@ -523,7 +529,10 @@ def import_layout_file(filepath, image=None, scene=None):
             _merge_imported_layout_locks(current, parsed, settings=settings)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
-    saved = save_layout(parsed, image=image, scene=sc)
+    try:
+        saved = save_layout(parsed, image=image, scene=sc)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     return {"ok": True, "layout": saved}
 
 
@@ -613,7 +622,10 @@ def import_trim_sheet_image_group(filepath, preset_key="ULTIMATE_TRIM", scene=No
 
     loaded_layout["image_name"] = img.name
     loaded_layout["resolution"] = res
-    saved = save_layout(loaded_layout, image=img, scene=sc)
+    try:
+        saved = save_layout(loaded_layout, image=img, scene=sc)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     mat = ensure_trim_material_for_image(img)
     if settings is not None:
         settings.active_image = img

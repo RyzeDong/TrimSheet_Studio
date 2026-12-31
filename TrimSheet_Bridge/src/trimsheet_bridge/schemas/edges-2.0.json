@@ -1,0 +1,360 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "contract_version": {
+      "const": "2.0"
+    },
+    "sheet_uuid": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "region_code": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 255
+      }
+    },
+    "height_mm": {
+      "type": "object",
+      "properties": {
+        "black": {
+          "type": "number",
+          "exclusiveMaximum": 0
+        },
+        "white": {
+          "enum": [
+            0
+          ]
+        }
+      },
+      "required": [
+        "black",
+        "white"
+      ],
+      "additionalProperties": false
+    },
+    "layout_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "default": {
+      "enum": [
+        "NONE"
+      ]
+    },
+    "paths": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "region": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "other": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "source_id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "t0": {
+            "type": "number",
+            "minimum": 0,
+            "exclusiveMaximum": 1
+          },
+          "t1": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1
+          },
+          "radius_mm": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "sweep_deg": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 360
+          },
+          "start_deg": {
+            "type": "number"
+          },
+          "width_mm": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "height_mm": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "gap_mm": {
+            "type": "number",
+            "minimum": 0
+          },
+          "bevel_mm": {
+            "type": "number",
+            "minimum": 0
+          },
+          "depth_mm": {
+            "type": "number",
+            "minimum": 0
+          },
+          "dust_mm": {
+            "type": "number",
+            "minimum": 0
+          },
+          "strength": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "locked": {
+            "type": "boolean"
+          },
+          "origin": {
+            "enum": [
+              "MANUAL",
+              "AI"
+            ]
+          },
+          "start": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "end": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "center": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "shape": {
+            "enum": [
+              "H_LINE",
+              "V_LINE",
+              "LINE",
+              "CIRCLE",
+              "ARC",
+              "RECT",
+              "ROUND_RECT"
+            ]
+          },
+          "anchor": {
+            "enum": [
+              "REGION",
+              "SHARED",
+              "BORDER"
+            ]
+          },
+          "side": {
+            "enum": [
+              "LEFT",
+              "RIGHT",
+              "BOTTOM",
+              "TOP"
+            ]
+          },
+          "kind": {
+            "enum": [
+              "GAP",
+              "BEVEL",
+              "GAP_BEVEL",
+              "NONE"
+            ]
+          },
+          "dust": {
+            "enum": [
+              "AUTO",
+              "ADD",
+              "EXCLUDE",
+              "ONLY"
+            ]
+          },
+          "dust_side": {
+            "enum": [
+              "BOTH",
+              "LEFT",
+              "RIGHT"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "region",
+          "shape"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "required": [
+                "anchor"
+              ],
+              "properties": {
+                "anchor": {
+                  "enum": [
+                    "SHARED",
+                    "BORDER"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "side"
+              ],
+              "properties": {
+                "shape": {
+                  "enum": [
+                    "H_LINE",
+                    "V_LINE"
+                  ]
+                }
+              }
+            },
+            "else": {
+              "if": {
+                "properties": {
+                  "shape": {
+                    "enum": [
+                      "H_LINE",
+                      "V_LINE",
+                      "LINE"
+                    ]
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "start",
+                  "end"
+                ]
+              },
+              "else": {
+                "required": [
+                  "center"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "required": [
+                "anchor"
+              ],
+              "properties": {
+                "anchor": {
+                  "const": "SHARED"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "other"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "shape": {
+                  "enum": [
+                    "ARC",
+                    "CIRCLE",
+                    "ROUND_RECT"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "radius_mm"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "shape": {
+                  "enum": [
+                    "RECT",
+                    "ROUND_RECT"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "width_mm",
+                "height_mm"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "shape": {
+                  "enum": [
+                    "ARC"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "sweep_deg"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "required": [
+    "contract_version",
+    "sheet_uuid",
+    "revision",
+    "region_code",
+    "height_mm",
+    "layout_sha256",
+    "default",
+    "paths"
+  ],
+  "additionalProperties": false
+}

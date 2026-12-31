@@ -1,0 +1,68 @@
+{
+  "contract_version": "0.1-draft",
+  "sheet_uuid": "09b53978-613c-4153-8b83-b85cd0ae210a",
+  "revision": 1,
+  "layout": "layout.json",
+  "grid": "UV bottom-left, texel centers, PNG row 0 = TOP",
+  "region_code": {
+    "rgn_7b512811": 64,
+    "rgn_85023a99": 192
+  },
+  "height_mm": {
+    "black": -3,
+    "white": 0
+  },
+  "default": "NONE",
+  "boundary": {
+    "id": "join-ab",
+    "owner": "rgn_7b512811",
+    "members": [
+      {
+        "uuid": "rgn_7b512811",
+        "side": "BOTTOM"
+      },
+      {
+        "uuid": "rgn_85023a99",
+        "side": "TOP"
+      }
+    ],
+    "axis": "U",
+    "direction": "+U",
+    "interval": "[t0,t1)",
+    "segments": [
+      {
+        "id": "e1",
+        "kind": "GAP",
+        "t0": 0.125,
+        "t1": 0.375,
+        "gap_width_mm": 4,
+        "depth_mm": 3,
+        "bevel_run_each_side_mm": 0,
+        "profile": "LINEAR",
+        "cap": "BUTT"
+      },
+      {
+        "id": "e2",
+        "kind": "GAP_BEVEL",
+        "t0": 0.375,
+        "t1": 0.625,
+        "gap_width_mm": 4,
+        "depth_mm": 3,
+        "bevel_run_each_side_mm": 3,
+        "profile": "LINEAR",
+        "cap": "BUTT"
+      },
+      {
+        "id": "e3",
+        "kind": "BEVEL",
+        "t0": 0.625,
+        "t1": 0.875,
+        "gap_width_mm": 0,
+        "depth_mm": 3,
+        "bevel_run_each_side_mm": 3,
+        "profile": "LINEAR",
+        "cap": "BUTT"
+      }
+    ]
+  }
+}
