@@ -25,6 +25,11 @@ from ..core.trim_modeling import (
     turn_trim_strip,
     wrap_strip_to_tube,
 )
+from ..core.circle_modeling import (
+    build_circular_disc,
+    build_circular_ring,
+    match_ring_and_disc,
+)
 from ..core.region_assign import select_faces_by_indices
 from ..core.solid_rim import legacy_rim_fronts
 from ..core.trim_modeling_math import resolve_region_strip_width
@@ -889,7 +894,7 @@ class TSS_OT_trim_solidify(quick_edit.QuickParameters, bpy.types.Operator):
 
 class TSS_OT_path_strip(bpy.types.Operator):
     bl_idname = "tss.path_strip"
-    bl_label = "路径条带"
+    bl_label = "曲线"
     bl_description = "沿选中的曲线物体或编辑模式连续边链一键生成等宽纯四边 Trim 条带（支持拱门/S 形曲线/闭合环，UV 自动打直无接缝）"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -988,7 +993,7 @@ class TSS_OT_path_strip(bpy.types.Operator):
         if not res.get("ok"):
             if detached:
                 restore_linked_mesh_copy(obj, orig_data)
-            self.report({"WARNING"}, res.get("error", "路径条带生成失败"))
+            self.report({"WARNING"}, res.get("error", "曲线条带生成失败"))
             return {"CANCELLED"}
 
         if context.active_object is not None and context.active_object.type == "MESH":
@@ -1000,7 +1005,350 @@ class TSS_OT_path_strip(bpy.types.Operator):
         inst_txt = _format_instance_suffix(detached, affected)
         self.report(
             {"INFO"},
-            f"已沿路径生成 {res['face_count']} 面条带（宽 {res['width_m']*100:g}cm，总长 {res['total_length_m']:g}m，{uv_txt}{inst_txt}）",
+            f"已沿曲线生成 {res['face_count']} 面条带（宽 {res['width_m']*100:g}cm，总长 {res['total_length_m']:g}m，{uv_txt}{inst_txt}）",
+        )
+        return {"FINISHED"}
+
+
+class TSS_OT_circular_ring(quick_edit.QuickParameters, bpy.types.Operator):
+    bl_idname = "tss.circular_ring"
+    bl_label = "圆环"
+    bl_description = "将选中的平面条带原地弯成纯四边圆环条带（或沿选中圆边续接同心环 / 空选新建），保持圆环形态并匹配二方平铺像素密度"
+    bl_options = {"REGISTER", "UNDO"}
+
+    segments: IntProperty(
+        name="圆周分段",
+        description="圆环圆周方向的四边面段数",
+        default=32,
+        min=6,
+        max=256,
+    )
+    angle_deg: FloatProperty(
+        name="圆心角",
+        description="360° 时自动首尾焊接闭合，小于 360° 时生成圆弧条带（如 180° 圆拱正立面）",
+        default=360.0,
+        min=5.0,
+        max=360.0,
+        precision=1,
+        subtype="ANGLE" if False else "NONE",
+    )
+    snap_to_period: BoolProperty(
+        name="周长吸附贴图周期",
+        description="360° 闭合时自动将中径周长微调为贴图周期整数倍，确保首尾接缝花纹零错位",
+        default=True,
+    )
+    override_radius: BoolProperty(
+        name="自定义中径半径",
+        description="开启后手动指定圆环中径半径，而非沿用原条带长度",
+        default=False,
+    )
+    radius_m: FloatProperty(
+        name="中径半径",
+        default=0.75,
+        min=0.02,
+        max=50.0,
+        precision=3,
+        subtype="DISTANCE",
+        unit="LENGTH",
+    )
+    override_width: BoolProperty(
+        name="自定义环宽",
+        description="开启后手动指定圆环宽度，而非沿用原条带或区块物理宽度",
+        default=False,
+    )
+    width_m: FloatProperty(
+        name="环宽",
+        default=0.25,
+        min=0.005,
+        max=10.0,
+        precision=3,
+        subtype="DISTANCE",
+        unit="LENGTH",
+    )
+    extend_side: EnumProperty(
+        name="续接方向",
+        description="选中已有圆边续接同心圆环时的延伸方向",
+        items=[
+            ("AUTO", "自动", "内圈向内、外圈向外自动判断"),
+            ("OUTWARD", "向外", "沿所选圆边向外扩一圈"),
+            ("INWARD", "向内", "沿所选圆边向内缩一圈"),
+        ],
+        default="AUTO",
+    )
+    flip_normal: BoolProperty(name="翻转法线", default=False)
+    make_single_user: BoolProperty(
+        name="仅作用于当前物体（独立网格）",
+        description="编辑模式下共用网格时，勾选后先复制为独立网格再修改",
+        default=False,
+    )
+    region_id: IntProperty(name="区块 ID", default=0, min=0, options={"HIDDEN"})
+
+    @classmethod
+    def poll(cls, context):
+        return bool(context.scene is not None)
+
+    def draw(self, context):
+        col = self.layout.column(align=True)
+        col.prop(self, "segments")
+        col.prop(self, "angle_deg", text="角度 (°)")
+        if abs(self.angle_deg - 360.0) < 1e-3:
+            col.prop(self, "snap_to_period")
+        col.prop(self, "override_radius")
+        if self.override_radius:
+            col.prop(self, "radius_m")
+        col.prop(self, "override_width")
+        if self.override_width:
+            col.prop(self, "width_m")
+        row_side = col.row(align=True)
+        row_side.prop(self, "extend_side", expand=True)
+        col.prop(self, "flip_normal")
+        obj = getattr(context, "active_object", None)
+        if obj is not None and obj.type == "MESH" and obj.mode == "EDIT":
+            _draw_linked_mesh_notice(col, context, self)
+
+    def execute(self, context):
+        obj = evaluated_active_object(context)
+        props = context.scene.tss_settings
+        lay_res = resolve_modeling_layout(context.scene, obj if (obj and obj.type == "MESH") else None)
+        if not lay_res.get("ok"):
+            quick_edit.report(self, context, {"WARNING"}, lay_res.get("error", "贴图布局不可读"))
+            return {"CANCELLED"}
+        layout = lay_res["layout"]
+        has_trim = lay_res["has_trim"]
+
+        detached, affected, orig_data = (
+            detach_linked_mesh_if_requested(obj, self.make_single_user)
+            if (obj and obj.type == "MESH" and obj.mode == "EDIT")
+            else (False, 1, None)
+        )
+        rid = int(self.region_id) if int(self.region_id) > 0 else int(props.active_region_id)
+        res = build_circular_ring(
+            context,
+            obj,
+            layout,
+            segments=self.segments,
+            angle_deg=self.angle_deg,
+            snap_to_period=self.snap_to_period,
+            radius_m=self.radius_m if self.override_radius else None,
+            width_m=self.width_m if self.override_width else None,
+            extend_side=self.extend_side,
+            flip_normal=self.flip_normal,
+            region_id=rid,
+            image=props.active_image,
+            uv_layer_name=props.target_uv_layer,
+            repeat_mode=props.repeat_mode,
+            anchor_mode=props.anchor_mode,
+            strip_scale_mode=props.strip_scale_mode,
+            keep_uv_in_01=props.effective_uv_limit,
+            auto_assign_material=props.auto_assign_material,
+        )
+        if not res.get("ok"):
+            if detached:
+                restore_linked_mesh_copy(obj, orig_data)
+            quick_edit.report(self, context, {"WARNING"}, res.get("error", "圆环生成失败"))
+            return {"CANCELLED"}
+
+        active_ob = context.active_object
+        if active_ob is not None and active_ob.type == "MESH":
+            _finish_modeling(context, active_ob)
+        else:
+            mark_dirty(immediate=True)
+            tag_redraw_all(context)
+        uv_txt = _format_uv_status(res.get("mapped_uv"), has_trim, label="UV 已同步")
+        inst_txt = _format_instance_suffix(detached, affected)
+        quick_edit.report(
+            self,
+            context,
+            {"INFO"},
+            f"已生成圆环（内径 {res['inner_radius_m']*2:g}m / 外径 {res['outer_radius_m']*2:g}m，{res['segments']} 段，{uv_txt}{inst_txt}）",
+        )
+        return {"FINISHED"}
+
+
+class TSS_OT_circular_disc(quick_edit.QuickParameters, bpy.types.Operator):
+    bl_idname = "tss.circular_disc"
+    bl_label = "圆形"
+    bl_description = "将独立面片转为纯四边网格填充圆形面片（或沿闭合圆边封口 / 空选新建），按半径/直径匹配像素密度 UV"
+    bl_options = {"REGISTER", "UNDO"}
+
+    segments: IntProperty(
+        name="圆周分段",
+        description="外圈顶点数（自动取偶数以生成 0 三角极点纯四边网格）",
+        default=32,
+        min=8,
+        max=256,
+        step=2,
+    )
+    override_radius: BoolProperty(
+        name="自定义半径",
+        description="开启后手动指定圆形半径，而非自动内切于原面片或区块尺寸",
+        default=False,
+    )
+    radius_m: FloatProperty(
+        name="半径",
+        default=0.5,
+        min=0.01,
+        max=50.0,
+        precision=3,
+        subtype="DISTANCE",
+        unit="LENGTH",
+    )
+    flip_normal: BoolProperty(name="翻转法线", default=False)
+    make_single_user: BoolProperty(
+        name="仅作用于当前物体（独立网格）",
+        description="编辑模式下共用网格时，勾选后先复制为独立网格再修改",
+        default=False,
+    )
+    region_id: IntProperty(name="区块 ID", default=0, min=0, options={"HIDDEN"})
+
+    @classmethod
+    def poll(cls, context):
+        return bool(context.scene is not None)
+
+    def draw(self, context):
+        col = self.layout.column(align=True)
+        col.prop(self, "segments")
+        col.prop(self, "override_radius")
+        if self.override_radius:
+            col.prop(self, "radius_m")
+        col.prop(self, "flip_normal")
+        obj = getattr(context, "active_object", None)
+        if obj is not None and obj.type == "MESH" and obj.mode == "EDIT":
+            _draw_linked_mesh_notice(col, context, self)
+
+    def execute(self, context):
+        obj = evaluated_active_object(context)
+        props = context.scene.tss_settings
+        lay_res = resolve_modeling_layout(context.scene, obj if (obj and obj.type == "MESH") else None)
+        if not lay_res.get("ok"):
+            quick_edit.report(self, context, {"WARNING"}, lay_res.get("error", "贴图布局不可读"))
+            return {"CANCELLED"}
+        layout = lay_res["layout"]
+        has_trim = lay_res["has_trim"]
+
+        detached, affected, orig_data = (
+            detach_linked_mesh_if_requested(obj, self.make_single_user)
+            if (obj and obj.type == "MESH" and obj.mode == "EDIT")
+            else (False, 1, None)
+        )
+        rid = int(self.region_id) if int(self.region_id) > 0 else int(props.active_region_id)
+        res = build_circular_disc(
+            context,
+            obj,
+            layout,
+            segments=self.segments,
+            radius_m=self.radius_m if self.override_radius else None,
+            flip_normal=self.flip_normal,
+            region_id=rid,
+            image=props.active_image,
+            uv_layer_name=props.target_uv_layer,
+            repeat_mode=props.repeat_mode,
+            anchor_mode=props.anchor_mode,
+            strip_scale_mode=props.strip_scale_mode,
+            keep_uv_in_01=props.effective_uv_limit,
+            auto_assign_material=props.auto_assign_material,
+        )
+        if not res.get("ok"):
+            if detached:
+                restore_linked_mesh_copy(obj, orig_data)
+            quick_edit.report(self, context, {"WARNING"}, res.get("error", "圆形面片生成失败"))
+            return {"CANCELLED"}
+
+        active_ob = context.active_object
+        if active_ob is not None and active_ob.type == "MESH":
+            _finish_modeling(context, active_ob)
+        else:
+            mark_dirty(immediate=True)
+            tag_redraw_all(context)
+        uv_txt = _format_uv_status(res.get("mapped_uv"), has_trim, label="UV 已按像素密度同步")
+        inst_txt = _format_instance_suffix(detached, affected)
+        warn_txt = f" | {res['warnings'][0]}" if res.get("warnings") else ""
+        quick_edit.report(
+            self,
+            context,
+            {"INFO"},
+            f"已生成圆形面片（直径 {res['diameter_m']:g}m，{res['face_count']} 纯四边面，{uv_txt}{inst_txt}）{warn_txt}",
+        )
+        return {"FINISHED"}
+
+
+class TSS_OT_match_ring_disc(quick_edit.QuickParameters, bpy.types.Operator):
+    bl_idname = "tss.match_ring_disc"
+    bl_label = "匹配环圆"
+    bl_description = "一键将圆片匹配到圆环内径（圆环及二方UV不动）或将圆环内径匹配到圆片外径（保持环宽并重算像素密度UV），支持同物体两岛或双物体"
+    bl_options = {"REGISTER", "UNDO"}
+
+    direction: EnumProperty(
+        name="匹配方向",
+        items=[
+            ("DISC_TO_RING", "圆片 → 圆环", "移动并缩放圆片贴合圆环内径，圆环与二方UV保持不变"),
+            ("RING_TO_DISC", "圆环 → 圆片", "移动并调整圆环内径贴合圆片外径（保持环宽），重算圆环与圆片像素密度UV"),
+        ],
+        default="DISC_TO_RING",
+    )
+    align_plane: BoolProperty(
+        name="对齐中心与平面",
+        description="同时对齐圆心坐标与法线平面；关闭时仅原地缩放尺寸",
+        default=True,
+    )
+
+    @classmethod
+    def poll(cls, context):
+        objs = [ob for ob in getattr(context, "objects_in_mode", ()) if ob and ob.type == "MESH"]
+        if objs:
+            return True
+        sel = [ob for ob in getattr(context, "selected_objects", ()) if ob and ob.type == "MESH"]
+        return bool(sel or (context.active_object and context.active_object.type == "MESH"))
+
+    def draw(self, context):
+        col = self.layout.column(align=True)
+        row = col.row(align=True)
+        row.prop(self, "direction", expand=True)
+        col.prop(self, "align_plane")
+
+    def execute(self, context):
+        if context.mode == "EDIT_MESH":
+            objs = [ob for ob in getattr(context, "objects_in_mode", ()) if ob and ob.type == "MESH"]
+            if not objs and context.edit_object and context.edit_object.type == "MESH":
+                objs = [context.edit_object]
+        else:
+            objs = [ob for ob in getattr(context, "selected_objects", ()) if ob and ob.type == "MESH"]
+            if not objs and context.active_object and context.active_object.type == "MESH":
+                objs = [context.active_object]
+
+        props = context.scene.tss_settings
+        ref_obj = objs[0] if objs else None
+        lay_res = resolve_modeling_layout(context.scene, ref_obj)
+        if not lay_res.get("ok"):
+            quick_edit.report(self, context, {"WARNING"}, lay_res.get("error", "贴图布局不可读"))
+            return {"CANCELLED"}
+        layout = lay_res["layout"]
+
+        res = match_ring_and_disc(
+            context,
+            objs,
+            layout,
+            direction=self.direction,
+            align_plane=self.align_plane,
+            uv_layer_name=props.target_uv_layer,
+            repeat_mode=props.repeat_mode,
+            anchor_mode=props.anchor_mode,
+            strip_scale_mode=props.strip_scale_mode,
+            keep_uv_in_01=props.effective_uv_limit,
+        )
+        if not res.get("ok"):
+            quick_edit.report(self, context, {"WARNING"}, res.get("error", "环圆匹配失败"))
+            return {"CANCELLED"}
+
+        for ob in objs:
+            _finish_modeling(context, ob)
+        dir_txt = "圆片已匹配到圆环内径" if self.direction == "DISC_TO_RING" else "圆环内径已匹配到圆片"
+        warn_txt = f" | {res['warnings'][0]}" if res.get("warnings") else ""
+        quick_edit.report(
+            self,
+            context,
+            {"INFO"},
+            f"{dir_txt}（匹配直径 {res['matched_diameter_m']:g}m，UV 已按像素密度同步）{warn_txt}",
         )
         return {"FINISHED"}
 
@@ -1012,6 +1360,9 @@ CLASSES = (
     TSS_OT_trim_solidify,
     TSS_OT_trim_bevel,
     TSS_OT_path_strip,
+    TSS_OT_circular_ring,
+    TSS_OT_circular_disc,
+    TSS_OT_match_ring_disc,
     TSS_OT_create_trim_frame,
     TSS_OT_snap_rotate,
     TSS_OT_mirror_trim,

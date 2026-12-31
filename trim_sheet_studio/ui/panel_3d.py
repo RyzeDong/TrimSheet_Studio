@@ -224,11 +224,13 @@ class TSS_PT_modeling_3d(bpy.types.Panel):
         grid = col.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
         grid.scale_y = 1.25
         for key, label, hint, icon in TOOLS:
+            if key == "trim_circle":
+                continue
             grid.operator("tss.quick_mode", text=label, icon=icon, depress=key == tool).tool = key
-        row_path = ui.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
-        row_path.scale_y = 1.1
-        row_path.operator("tss.path_strip", text="路径条带", icon="OUTLINER_OB_CURVE")
-        row_path.label(text="")
+        grid.operator("tss.path_strip", text="曲线", icon="OUTLINER_OB_CURVE")
+        grid.operator(
+            "tss.quick_mode", text="圆形", icon="MESH_CIRCLE", depress=(tool == "trim_circle")
+        ).tool = "trim_circle"
 
 
 def _message_lines(message, width):
@@ -263,7 +265,7 @@ class TSS_PT_quick_action(bpy.types.Panel):
     def draw(self, context):
         tool = active_tool(context)
         label = {"strip_turn": "转折", "strip_to_tube": "圆管",
-                 "trim_solidify": "厚度", "trim_bevel": "倒角"}[tool]
+                 "trim_solidify": "厚度", "trim_bevel": "倒角", "trim_circle": "圆形"}[tool]
         col = self.layout.column(align=True)
         col.scale_y = 1.0
         if tool == "trim_bevel":
@@ -293,6 +295,18 @@ class TSS_PT_quick_action(bpy.types.Panel):
                 row.operator("tss.select_bevel", text="同区块面").scope = "SAME_REGION"
                 col.operator("tss.cancel_bevel", text="取消倒角", icon="LOOP_BACK")
                 col.operator("tss.quick_mode", text="退出操作", icon="X").tool = "EXIT"
+        elif tool == "trim_circle":
+            row_exec = col.row(align=True)
+            row_exec.operator("tss.circular_ring", text="执行<圆环>", icon="MESH_TORUS")
+            row_exec.operator("tss.circular_disc", text="执行<圆形>", icon="MESH_CIRCLE")
+            row_match = col.row(align=True)
+            row_match.operator("tss.match_ring_disc", text="圆片→圆环", icon="SNAP_ON").direction = "DISC_TO_RING"
+            row_match.operator("tss.match_ring_disc", text="圆环→圆片", icon="SNAP_ON").direction = "RING_TO_DISC"
+            settings = settings_operator(context)
+            button = col.operator(settings, text="参数设置", icon="PREFERENCES")
+            if settings in {"tss.circular_ring", "tss.circular_disc", "tss.match_ring_disc"}:
+                button.show_settings = True
+            col.operator("tss.quick_mode", text="退出操作", icon="X").tool = "EXIT"
         else:
             col.operator("tss." + tool, text=f"执行<{label}>", icon="PLAY")
             settings = settings_operator(context)

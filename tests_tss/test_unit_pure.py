@@ -810,6 +810,7 @@ class TestContractsAndArchitecture(unittest.TestCase):
             PKG_ROOT / "core" / "period_math.py",
             PKG_ROOT / "core" / "calibration.py",
             PKG_ROOT / "core" / "trim_modeling_math.py",
+            PKG_ROOT / "core" / "circle_math.py",
         ]
         forbidden = {"bpy", "bmesh", "gpu", "blf", "mathutils"}
         for path in pure_files:
@@ -963,6 +964,85 @@ class TestContractsAndArchitecture(unittest.TestCase):
         r_clamped, was_clamped = tmm.resolve_concentric_inner_radius(0.90, "OFFSET", math.pi * 0.5, 0.35, True)
         self.assertAlmostEqual(r_clamped, 0.35, places=6)
         self.assertTrue(was_clamped)
+
+    def test_v084_circular_ring_and_disc_math(self):
+        cm = _load_module_direct("circle_math_v084", PKG_ROOT / "core" / "circle_math.py")
+
+        # 1. Strip-to-ring 360 deg with integer period snap and inner-radius self-intersection guard
+        ring = cm.compute_ring_from_strip_params(3.9, 0.5, segments=32, angle_deg=360.0, snap_to_period=True, period_m=4.0)
+        self.assertTrue(ring["closed"])
+        self.assertEqual(len(ring["faces"]), 32)
+        self.assertEqual(ring["repeats"], 1)
+        self.assertAlmostEqual(ring["outer_radius_m"] - ring["inner_radius_m"], 0.5, places=6)
+        self.assertAlmostEqual(2.0 * math.pi * ring["mid_radius_m"], 4.0, places=6)
+
+        # Tiny strip must still clamp inner radius safely above zero
+        tiny = cm.compute_ring_from_strip_params(0.1, 0.5, segments=16, angle_deg=360.0, snap_to_period=False)
+        self.assertGreater(tiny["inner_radius_m"], 0.004)
+        self.assertAlmostEqual(tiny["outer_radius_m"] - tiny["inner_radius_m"], 0.5, places=6)
+
+        # Open 180-deg arc
+        arc = cm.compute_circular_ring_recipe(1.0, 0.25, segments=16, angle_deg=180.0, radius_mode="INNER")
+        self.assertFalse(arc["closed"])
+        self.assertAlmostEqual(arc["inner_radius_m"], 1.0, places=6)
+        self.assertAlmostEqual(arc["outer_radius_m"], 1.25, places=6)
+        self.assertEqual(len(arc["faces"]), 16)
+
+        # 2. Pure-quad Coons disc across multiple even segment counts (0 triangles, 0 N-gons, positive quad areas)
+        for segs in (8, 18, 24, 32, 48):
+            disc = cm.compute_quad_disc_recipe(0.6, segments=segs)
+            self.assertEqual(disc["segments"], segs)
+            self.assertEqual(len(disc["boundary_indices"]), segs)
+            pts = disc["verts_2d"]
+            for bi in disc["boundary_indices"]:
+                self.assertAlmostEqual(math.hypot(pts[bi][0], pts[bi][1]), 0.6, places=6)
+            for f in disc["faces"]:
+                self.assertEqual(len(f), 4)
+                area2 = sum(
+                    pts[f[i]][0] * pts[f[(i + 1) % 4]][1] - pts[f[(i + 1) % 4]][0] * pts[f[i]][1]
+                    for i in range(4)
+                )
+                self.assertGreater(area2, 1e-6)
+
+        # 3. 3D tilted circle fitting
+        tilted = []
+        n_pts = 24
+        for i in range(n_pts):
+            th = 2.0 * math.pi * i / n_pts
+            x = 0.75 * math.cos(th)
+            y = 0.75 * math.sin(th)
+            # Tilt 45 deg around X and shift to (1, 2, 3)
+            tilted.append((1.0 + x, 2.0 + y * math.sqrt(0.5), 3.0 + y * math.sqrt(0.5)))
+        fit = cm.fit_circle_from_loop_points(tilted)
+        self.assertAlmostEqual(fit["radius_m"], 0.75, places=6)
+        self.assertLess(fit["max_rel_dev"], 1e-6)
+        self.assertAlmostEqual(fit["center"][0], 1.0, places=6)
+        self.assertAlmostEqual(fit["center"][1], 2.0, places=6)
+        self.assertAlmostEqual(fit["center"][2], 3.0, places=6)
+
+        # 4. Exact pixel-density planar disc UV & isotropic non-wrapping clamp
+        sample_pts = [(0.4, 0.0), (-0.4, 0.0), (0.0, 0.4), (0.0, -0.4)]
+        res_fit = cm.compute_planar_disc_uvs(sample_pts, 0.4, (0.5, 0.75, 0.75, 1.0), (1.0, 1.0))
+        self.assertFalse(res_fit["clamped"])
+        us = [p[0] for p in res_fit["uvs"]]
+        vs = [p[1] for p in res_fit["uvs"]]
+        self.assertAlmostEqual(max(us) - min(us), 0.20, places=6)
+        self.assertAlmostEqual(max(vs) - min(vs), 0.20, places=6)
+
+        big_pts = [(0.8, 0.0), (-0.8, 0.0), (0.0, 0.8), (0.0, -0.8)]
+        res_clamp = cm.compute_planar_disc_uvs(big_pts, 0.8, (0.5, 0.75, 0.75, 1.0), (1.0, 1.0))
+        self.assertTrue(res_clamp["clamped"])
+        us_c = [p[0] for p in res_clamp["uvs"]]
+        vs_c = [p[1] for p in res_clamp["uvs"]]
+        self.assertAlmostEqual(max(us_c) - min(us_c), 0.25, places=6)
+        self.assertAlmostEqual(max(vs_c) - min(vs_c), 0.25, places=6)
+
+        res_wrap = cm.compute_planar_disc_uvs(
+            big_pts, 0.8, (0.5, 0.75, 0.75, 1.0), (1.0, 1.0), allow_u_wrap=True, allow_v_wrap=True
+        )
+        self.assertFalse(res_wrap["clamped"])
+        us_w = [p[0] for p in res_wrap["uvs"]]
+        self.assertAlmostEqual(max(us_w) - min(us_w), 0.40, places=6)
 
 
 if __name__ == "__main__":

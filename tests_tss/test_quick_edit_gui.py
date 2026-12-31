@@ -269,6 +269,30 @@ def scenario():
     yield
     assert not active_tool(ctx)
     assert not bevel_overlay.get_cached_guides()
+
+    # 0.8.4 Circle quick mode: enter trim_circle, create ring + disc, match DISC_TO_RING, and exit cleanly
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.ops.object.select_all(action="SELECT")
+    bpy.ops.object.delete()
+    settings.active_region_id = 3
+    assert bpy.ops.tss.circular_ring(segments=24, override_radius=True, radius_m=0.65, override_width=True, width_m=0.5) == {"FINISHED"}
+    ring_gui = ctx.active_object
+    ctx.scene.cursor.location = (2.5, 0.0, 0.0)
+    settings.active_region_id = 9
+    assert bpy.ops.tss.circular_disc(segments=24, override_radius=True, radius_m=0.25) == {"FINISHED"}
+    disc_gui = ctx.active_object
+    ring_gui.select_set(True)
+    disc_gui.select_set(True)
+    ctx.view_layer.objects.active = disc_gui
+    assert bpy.ops.tss.quick_mode(tool="trim_circle") == {"FINISHED"}
+    yield
+    assert active_tool(ctx) == "trim_circle"
+    assert bpy.ops.tss.match_ring_disc(direction="DISC_TO_RING") == {"FINISHED"}
+    yield
+    event("ESC")
+    yield
+    assert not active_tool(ctx)
+
     plugin.unregister()
     log("END")
     bpy.ops.wm.quit_blender()

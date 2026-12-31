@@ -15,6 +15,8 @@ from mathutils import Vector
 
 from ..schema.mesh_attrs import (
     ATTR_FACE_BEVEL,
+    BEVEL_KIND_RING,
+    BEVEL_KIND_DISC,
     ATTR_FACE_PHASE_MODE,
     ATTR_FACE_PHASE_U,
     ATTR_FACE_PHASE_V,
@@ -2317,6 +2319,10 @@ def stage_sync(
     quad_targets = [f for f in (targets or ()) if f not in bevel_nq_set]
     if not targets or any(f in previous and f not in spatial_nq_set for f in quad_targets):
         raise ValueError("请先选中已分配的四边面")
+    circular_ring_targets = [f for f in quad_targets if int(f[bevel_layer]) == BEVEL_KIND_RING]
+    circular_disc_targets = [f for f in quad_targets if int(f[bevel_layer]) == BEVEL_KIND_DISC]
+    circular_set = set(circular_ring_targets) | set(circular_disc_targets)
+    generic_quad_targets = [f for f in quad_targets if f not in circular_set]
     mw = metric_matrix(obj)
     channels = uv_channels(bm)
     # Batch saves can touch unrelated meshes with different UV channel names.
@@ -2324,9 +2330,13 @@ def stage_sync(
     uv = None if prefer_bindings else ensure_bmesh_uv_layer(bm, uv_layer_name)
     sheets = sheet_layouts if sheet_layouts is not None else build_sheet_layout_map()
     adopt_legacy_rims(obj, bm, layers, mw, layout, sheets)
-    if dissolve and quad_targets:
-        recover_fit_zones(obj, bm, layers, [f for f in quad_targets if len(f.verts) == 4], sheets)
-    removed, raw_scope = dissolve_autocut_edges_in_bm(bm, layers, quad_targets, mw=mw) if (dissolve and quad_targets) else (0, quad_targets)
+    if dissolve and generic_quad_targets:
+        recover_fit_zones(obj, bm, layers, [f for f in generic_quad_targets if len(f.verts) == 4], sheets)
+    removed, raw_scope = (
+        dissolve_autocut_edges_in_bm(bm, layers, generic_quad_targets, mw=mw)
+        if (dissolve and generic_quad_targets)
+        else (0, generic_quad_targets)
+    )
     check_quads(bm, previous)
     region_maps = {}
     sheet_layer = layers[ATTR_FACE_SHEET_ID]
@@ -2370,7 +2380,9 @@ def stage_sync(
         scope.add(f)
 
     valid_bevel_nq = [f for f in bevel_non_quads if f.is_valid and int(f[region_layer]) > 0]
-    if not scope and not valid_bevel_nq and not valid_spatial_nq:
+    valid_ring_targets = [f for f in circular_ring_targets if f.is_valid and int(f[region_layer]) > 0]
+    valid_disc_targets = [f for f in circular_disc_targets if f.is_valid and int(f[region_layer]) > 0]
+    if not scope and not valid_bevel_nq and not valid_spatial_nq and not valid_ring_targets and not valid_disc_targets:
         raise ValueError("请先选中已分配的四边面")
 
     if eff_resize_mode != "NONE" and scope:
@@ -2698,6 +2710,55 @@ def stage_sync(
                 keep_uv_in_01=eff_keep_sn,
             ):
                 report["mapped_faces"] += 1
+
+    if valid_ring_targets or valid_disc_targets:
+        from .circle_modeling import sync_circular_disc_islands, sync_circular_ring_islands
+
+        if valid_ring_targets:
+            ring_rep = {"added_cuts": 0, "removed_cuts": 0, "warnings": report["warnings"]}
+            ring_mapped, ring_cuts = sync_circular_ring_islands(
+                obj,
+                bm,
+                valid_ring_targets,
+                layers,
+                layout,
+                sheets,
+                region_maps,
+                mw,
+                channels,
+                uv,
+                uv_layer_name,
+                prefer_bindings,
+                repeat_mode=repeat_mode,
+                strip_scale_mode=strip_scale_mode,
+                keep_uv_in_01=keep_uv_in_01,
+                dissolve=dissolve,
+                allow_cuts=allow_cuts,
+                report=ring_rep,
+            )
+            report["mapped_faces"] += ring_mapped
+            report["new_cut_edges"] += int(ring_rep.get("added_cuts", 0))
+            report["dissolved_old_cuts"] += int(ring_rep.get("removed_cuts", 0))
+            edges.update(e for e in ring_cuts if e.is_valid)
+
+        if valid_disc_targets:
+            disc_mapped = sync_circular_disc_islands(
+                obj,
+                bm,
+                valid_disc_targets,
+                layers,
+                layout,
+                sheets,
+                region_maps,
+                mw,
+                channels,
+                uv,
+                uv_layer_name,
+                prefer_bindings,
+                keep_uv_in_01=keep_uv_in_01,
+                report=report,
+            )
+            report["mapped_faces"] += disc_mapped
 
     report["segments"] = [tuple(obj.matrix_world @ v.co for v in e.verts) for e in edges]
     if tip_pair and all(v.is_valid for v in tip_pair):

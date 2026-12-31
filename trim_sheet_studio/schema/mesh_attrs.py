@@ -20,7 +20,9 @@ FIT_MODE_TO_INT = {
 INT_TO_FIT_MODE = {v: k for k, v in FIT_MODE_TO_INT.items()}
 
 ATTR_FACE_RIM = "tss_rim"             # INT: 0 ordinary, 1 outer, 2 inner, 3 legacy rim
-ATTR_FACE_BEVEL = "tss_bevel"         # INT: 0 ordinary, 1 planar corner bevel, 2 3D edge bevel, 3 bevel cap, 4 path strip
+ATTR_FACE_BEVEL = "tss_bevel"         # INT: 0 ordinary, 1 planar corner bevel, 2 3D edge bevel, 3 bevel cap, 4 path strip, 5 circular ring, 6 circular disc
+BEVEL_KIND_RING = 5
+BEVEL_KIND_DISC = 6
 ATTR_FACE_PHASE_MODE = "tss_phase_mode"  # INT: 0 none, 1 relative nudge, 2 spatial phase lock
 ATTR_FACE_PHASE_U = "tss_phase_u"     # FLOAT: persistent U phase shift in texture cycles
 ATTR_FACE_PHASE_V = "tss_phase_v"     # FLOAT: persistent V phase shift in texture cycles

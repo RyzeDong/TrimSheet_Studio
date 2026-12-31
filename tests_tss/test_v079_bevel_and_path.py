@@ -113,7 +113,7 @@ class TestV079BevelAndPath(unittest.TestCase):
 
     def test_1_simplified_labels_and_bevel_panel_contract(self):
         labels = tuple(t[1] for t in quick_edit.TOOLS)
-        self.assertEqual(labels, ("转折", "圆管", "厚度", "倒角"))
+        self.assertEqual(labels, ("转折", "圆管", "厚度", "倒角", "圆形"))
         # Verify operators exist and are registered
         for op_name in ("quick_bevel", "cancel_bevel", "select_bevel", "path_strip"):
             self.assertTrue(hasattr(bpy.ops.tss, op_name), op_name)

@@ -235,9 +235,12 @@ def check_object_trim_health(
                         padded_cache[pad_key] = pad_rect
                     x0, y0, x1, y1 = pad_rect
 
-                    # Register FIT_LOCKED fragment even if drifted so siblings are not falsely marked incomplete
+                    # Register FIT_LOCKED fragment even if drifted so siblings are not falsely marked incomplete.
+                    # Circular discs (bevel == 6) scale UV strictly by physical diameter/pixel density,
+                    # so a smaller circle centered inside a 1:1 single block is not an incomplete_fit error.
+                    bevel_val_pre = int(f[bevel_layer]) if bevel_layer is not None else 0
                     fit_key = None
-                    if tile_mode == "FIT_LOCKED":
+                    if tile_mode == "FIT_LOCKED" and bevel_val_pre != 6:
                         zone = f[zone_layer] if zone_layer is not None else 0
                         fit_key = (sid, rid, zone or -1 - f_idx, uv_layer.name)
                         if fit_key not in fit_groups:
@@ -297,7 +300,7 @@ def check_object_trim_health(
                         )
                         is_planar_miter_bevel = (
                             tile_mode in ("TILE_U", "TILE_V")
-                            and (bevel_val in (1, 4) or adj_planar_bevel)
+                            and (bevel_val in (1, 4, 5) or adj_planar_bevel)
                         )
                         if is_planar_miter_bevel:
                             along, across = (adj_td_u, adj_td_v) if tile_mode == "TILE_U" else (adj_td_v, adj_td_u)
@@ -328,7 +331,7 @@ def check_object_trim_health(
                         else:
                             off_target = max(abs(adj_td_u / target - 1.0), abs(adj_td_v / target - 1.0)) > tol
 
-                        if tile_mode == "FIT_LOCKED":
+                        if fit_key is not None:
                             fit_groups[fit_key][3].append((f_idx, uvs, off_target))
                         elif off_target:
                             density_errors.append(f_idx)

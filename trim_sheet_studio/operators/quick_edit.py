@@ -37,6 +37,7 @@ TOOLS = (
     ("strip_to_tube", "圆管", "选面", "MESH_CYLINDER"),
     ("trim_solidify", "厚度", "选面", "MOD_SOLIDIFY"),
     ("trim_bevel", "倒角", "点蓝线或选边", "MOD_BEVEL"),
+    ("trim_circle", "圆形", "圆环/圆形/匹配", "MESH_CIRCLE"),
 )
 _session = {}
 
@@ -401,7 +402,12 @@ class TSS_OT_quick_mode(bpy.types.Operator):
         if context.mode == "OBJECT":
             if self.tool == "EXIT":
                 return {"CANCELLED"}
-            if len(context.selected_objects) != 1:
+            sel_meshes = [o for o in context.selected_objects if o.type == "MESH"]
+            if self.tool == "trim_circle":
+                if not (1 <= len(sel_meshes) <= 2) or len(sel_meshes) != len(context.selected_objects):
+                    self.report({"WARNING"}, "请先选择 1 个网格物体（或同时选择圆环与圆片 2 个网格物体）")
+                    return {"CANCELLED"}
+            elif len(context.selected_objects) != 1:
                 self.report({"WARNING"}, "请先选择一个网格物体")
                 return {"CANCELLED"}
             if bpy.ops.object.mode_set(mode="EDIT") != {"FINISHED"}:
@@ -424,6 +430,8 @@ class TSS_OT_quick_mode(bpy.types.Operator):
                 bevel_preview_topo=None,
                 bevel_guides_dirty=False,
             )
+            if self.tool == "trim_circle":
+                _session["message"] = ("选条带执行<圆环>、选面执行<圆形>，或同时选中环与圆一键匹配", False)
             if self.tool == "strip_turn" and not bpy.app.background:
                 current = context.workspace.tools.from_space_view3d_mode("EDIT_MESH")
                 if current and current.idname != "builtin.move":
@@ -789,8 +797,8 @@ class TSS_OT_quick_key(bpy.types.Operator):
             reset(restore=True)
             tag_redraw_all(context)
             return {"FINISHED"}
-        if tool == "trim_bevel":
-            # Bevel mode intentionally disables E-key execution so Blender's native E stays untouched.
+        if tool in {"trim_bevel", "trim_circle"}:
+            # Bevel and Circle modes keep Blender's native E untouched so users click the explicit action button.
             return {"PASS_THROUGH"}
         # The explicit undo flag keeps the real modeling operator in F9.
         return getattr(bpy.ops.tss, tool)("INVOKE_DEFAULT", True)
@@ -855,6 +863,10 @@ class TSS_OT_set_turn_length(_Tip, bpy.types.Operator):
 def settings_operator(context):
     tool = active_tool(context)
     last = _last(context.window_manager)
+    if tool == "trim_circle":
+        if last and last.bl_idname in {"TSS_OT_circular_ring", "TSS_OT_circular_disc", "TSS_OT_match_ring_disc"}:
+            return "screen.redo_last"
+        return "tss.circular_ring"
     if last and (last.bl_idname == "TSS_OT_" + tool or
                  (tool == "strip_turn" and last.bl_idname == "TSS_OT_set_turn_length")):
         return "screen.redo_last"
